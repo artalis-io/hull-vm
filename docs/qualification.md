@@ -21,7 +21,8 @@ on a real KVM host. Every check went through the normal CLI.
 
 The tree was shipped clean. Everything above was built from it with no edits, installed, and
 checked byte-for-byte against the build. The qualification ran once on that install. The full
-log, with every command and result, is `docs/qualification/kvm-2026-12-12.log`.
+log, with every command and result, is kept on the qualification host (not published: it
+holds host names and paths).
 
 Command: `RESTART=1 runner/tests/e2e_kvm.sh WORK` (see `docs/runbook.md`). **Result: 39 passed, 0 failed.**
 
@@ -123,7 +124,7 @@ then published, and the pushed commit was qualified on its own:
 - **Run:** `RESTART=1 runner/tests/e2e_kvm.sh`, once. **40 passed, 0 failed**: the 39 checks
   above, plus "build intermediates removed, `built/` kept".
 
-Log: `docs/qualification/kvm-2026-12-12-212b423.log`. On the same commit,
+The log is kept on the qualification host, as above. On the same commit,
 `runner/tests/e2e_process.sh` passed 31/31 on macOS.
 
 "Not verified" above still applies, unchanged.

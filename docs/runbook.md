@@ -60,8 +60,8 @@ hull-vm stop RUN
 hull-vm dev-key init | show                    # the local developer identity (for source runs)
 ```
 
-What these looked like when qualified on core-1 (abridged from
-`docs/qualification/kvm-2026-12-12.log`):
+What these looked like when qualified on core-1 (abridged from the run log,
+which stays on the host):
 
 ```
 $ hull-vm check ./pkg --input data.csv
