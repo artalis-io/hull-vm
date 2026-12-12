@@ -187,6 +187,7 @@ typedef struct Run {
     int torn_down, finalized;
     uint64_t boot_deadline;
     int64_t probe_timer, kill_timer;
+    HvLogSink *sink;
     Reply *launch_reply;
     Reply *end_waiters;
     Reply *log_waiters;
@@ -214,6 +215,8 @@ struct HvManager {
     Build *builds;
     unsigned char *slots;
     int64_t log_tick;
+    int64_t gc_timer;
+    struct { uid_t uid; int n; } building[64];   /* builds in flight, per owner */
 };
 
 static HvManager *g_m;
@@ -291,6 +294,67 @@ static void gc_builds(HvManager *m)
             pp = &b->next;
         }
     }
+}
+
+/* ── quotas ─────────────────────────────────────────────────────────────── */
+
+static int stage_bytes(const Stage *s)
+{
+    int64_t b = s->has_input ? s->input_size : 0;
+    for (int i = 0; i < s->files.n; i++) b += s->files.f[i].size;
+    return (int)(b >> 20);
+}
+
+static int quota_stage(HvManager *m, uid_t uid, HvErr *e)
+{
+    int n = 0, mib = 0;
+    for (Stage *s = m->stages; s; s = s->next)
+        if (s->owner == uid) {
+            n++;
+            mib += stage_bytes(s);
+        }
+    if (n >= m->c->limits.max_stages_per_user) {
+        hv_err_set(e, HV_BUSY, "quota_stages", "you have %d staged reviews (limit %d); they expire "
+                   "after an hour", n, m->c->limits.max_stages_per_user);
+        return -1;
+    }
+    if (mib >= m->c->limits.max_stage_mib_per_user) {
+        hv_err_set(e, HV_BUSY, "quota_stage_bytes", "your staged reviews hold %d MiB (limit %d MiB)",
+                   mib, m->c->limits.max_stage_mib_per_user);
+        return -1;
+    }
+    return 0;
+}
+
+static int active(const char *status)
+{
+    return !strcmp(status, "starting") || !strcmp(status, "ready") || !strcmp(status, "stopping");
+}
+
+static int quota_run(HvManager *m, uid_t uid, HvErr *e);
+
+static int building_count(HvManager *m, uid_t uid)
+{
+    for (int i = 0; i < 64; i++)
+        if (m->building[i].n && m->building[i].uid == uid) return m->building[i].n;
+    return 0;
+}
+
+static int building_add(HvManager *m, uid_t uid, int d)
+{
+    for (int i = 0; i < 64; i++)
+        if (m->building[i].n && m->building[i].uid == uid) {
+            m->building[i].n += d;
+            return 0;
+        }
+    if (d <= 0) return 0;
+    for (int i = 0; i < 64; i++)
+        if (!m->building[i].n) {
+            m->building[i].uid = uid;
+            m->building[i].n = d;
+            return 0;
+        }
+    return -1;
 }
 
 /* ── JSON views ─────────────────────────────────────────────────────────── */
@@ -549,10 +613,14 @@ static void run_persist(HvManager *m, Run *r)
 static void run_event(void *ud, const char *json)
 {
     Run *r = ud;
-    int fd = open(r->log, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0640);
-    if (fd < 0) return;
-    dprintf(fd, "hull-vm: %s\n", json);
-    close(fd);
+    char line[4200];
+    int n = snprintf(line, sizeof line, "hull-vm: %s\n", json);
+    if (n < 0) return;
+    if ((size_t)n >= sizeof line) {
+        n = (int)sizeof line - 1;
+        line[n - 1] = '\n';
+    }
+    hv_logsink_write(r->sink, line, (size_t)n);
 }
 
 static void run_eventf(Run *r, const char *event, const char *kv_fmt, ...)
@@ -811,6 +879,15 @@ static void stage_done(void *ud)
 {
     StageJob *j = ud;
     HvManager *m = j->m;
+    if (!j->err.code) {
+        int mib = stage_bytes(j->st);
+        for (Stage *s = m->stages; s; s = s->next)
+            if (s->owner == j->uid) mib += stage_bytes(s);
+        if (mib > m->c->limits.max_stage_mib_per_user)
+            hv_err_set(&j->err, HV_BUSY, "quota_stage_bytes",
+                       "staging this would hold %d MiB for you (limit %d MiB)", mib,
+                       m->c->limits.max_stage_mib_per_user);
+    }
     if (j->err.code) {
         stage_free(j->st);
         reply_err(j->reply, &j->err);
@@ -862,6 +939,7 @@ static void finalize(HvManager *m, Run *r)
     r->ended_at = hv_wall();
     r->url[0] = 0;
     run_eventf(r, "teardown", "\"status\":\"%s\"", r->status);
+    hv_logsink_close(r->sink);
     run_persist(m, r);
     answer_waiters(m, r);
 }
@@ -1175,6 +1253,8 @@ static void launch_done(void *ud)
         goto out;
     }
     r->vm_started = 1;
+    hv_logsink_attach(r->sink, r->vm.console_fd);
+    r->vm.console_fd = -1;
     hv_children_watch(r->vm.pid, on_vm_exit, r);
     run_eventf(r, "vmm_started", "\"pid\":%d,\"backend\":\"%s\"", (int)r->vm.pid, m->be->name);
     run_persist(m, r);
@@ -1185,6 +1265,27 @@ out:
     hv_sigreport_free(&j->sig);
     hv_review_free(&j->review);
     free(j);
+}
+
+static int quota_run(HvManager *m, uid_t uid, HvErr *e)
+{
+    int mine = 0, all = 0;
+    for (Run *r = m->runs; r; r = r->next) {
+        if (!active(r->status)) continue;
+        all++;
+        if (r->owner == uid) mine++;
+    }
+    if (mine >= m->c->limits.max_runs_per_user) {
+        hv_err_set(e, HV_BUSY, "quota_runs", "you have %d active runs (limit %d)", mine,
+                   m->c->limits.max_runs_per_user);
+        return -1;
+    }
+    if (all >= m->c->limits.max_runs) {
+        hv_err_set(e, HV_BUSY, "quota_runs_total", "the host runs %d VMs (limit %d)", all,
+                   m->c->limits.max_runs);
+        return -1;
+    }
+    return 0;
 }
 
 static Run *run_new(HvManager *m, Stage *st, uid_t owner)
@@ -1199,6 +1300,8 @@ static Run *run_new(HvManager *m, Stage *st, uid_t owner)
     hv_mkdirs(r->dir, 0711);
     chmod(r->dir, 0711);
     snprintf(r->log, sizeof r->log, "%s/run.log", r->dir);
+    r->vm.console_fd = -1;
+    r->sink = hv_logsink_new(m->ev, r->log, (uint64_t)m->c->vm.max_log_mib << 20);
     snprintf(r->status, sizeof r->status, "starting");
     r->created = hv_wall();
     snprintf(r->artifact, sizeof r->artifact, "%s", st->artifact);
@@ -1227,6 +1330,7 @@ typedef struct {
     int64_t timer;
     HvFileSet built;
     char *sig_text, *result_text;
+    HvLogSink *sink;
     HvErr err;
 } BuildJob;
 
@@ -1411,6 +1515,8 @@ static void build_prep_done(void *ud)
         return;
     }
     b->vm_started = 1;
+    hv_logsink_attach(b->sink, b->vm.console_fd);
+    b->vm.console_fd = -1;
     hv_children_watch(b->vm.pid, build_vm_exit, b);
     b->timer = kl_timer_add(m->ev, (uint64_t)m->c->vm.build_timeout_s * 1000u, build_timeout, b);
 }
@@ -1421,6 +1527,7 @@ static void build_vm_exit(pid_t pid, int status, void *ud)
     (void)status;
     BuildJob *b = ud;
     b->vm.exited = 1;
+    hv_logsink_close(b->sink);
     if (b->timer >= 0) kl_timer_cancel(b->m->ev, b->timer);
     b->timer = -1;
     if (b->err.code) {
@@ -1453,7 +1560,9 @@ static void build_fail(BuildJob *b, int keep_dir)
     hv_err_extra(&b->err, x.p);
     hv_buf_free(&x);
     build_cleanup_vm(b);
+    building_add(b->m, b->uid, -1);
     reply_err(b->reply, &b->err);
+    hv_logsink_free(b->sink);
     if (!keep_dir) hv_rmtree(b->dir);
     hv_files_free(&b->built);
     free(b->sig_text);
@@ -1510,7 +1619,9 @@ static void build_extract_done(void *ud)
     hv_buf_str(&o, tail);
     hv_buf_str(&o, "}");
     free(tail);
+    building_add(m, b->uid, -1);
     reply_finish(b->reply, 200, hv_buf_take(&o));
+    hv_logsink_free(b->sink);
     free(b->sig_text);
     free(b->result_text);
     free(b);
@@ -1693,6 +1804,8 @@ static void sign_done(void *ud)
 
 static char *log_chunk_json(const char *path, uint64_t off, int ended, uint64_t *next)
 {
+    struct stat lst;
+    if (stat(path, &lst) == 0 && off > (uint64_t)lst.st_size) off = 0;   /* rotated */
     int fd = open(path, O_RDONLY | O_CLOEXEC);
     char *buf = malloc(LOG_CHUNK + 1);
     ssize_t n = 0;
@@ -1743,7 +1856,7 @@ static void log_service(HvManager *m)
             struct stat st;
             uint64_t size = stat(r->log, &st) == 0 ? (uint64_t)st.st_size : 0;
             int ended = r->finalized;
-            if (w->cancelled || size > w->offset || ended || now >= w->deadline_ms) {
+            if (w->cancelled || size != w->offset || ended || now >= w->deadline_ms) {
                 *pp = w->next;
                 uint64_t next;
                 reply_finish(w, 200, log_chunk_json(r->log, w->offset, ended, &next));
@@ -1918,6 +2031,10 @@ static void h_stage(KlHttpRequest *req, KlHttpResponse *res, void *ud)
     }
     gc_stages(m);
     gc_builds(m);
+    if (quota_stage(m, c.uid, &e) != 0) {
+        if (a) sh_arena_free(a);
+        return respond_err(res, &e);
+    }
     StageJob *j = calloc(1, sizeof *j);
     j->m = m;
     j->uid = c.uid;
@@ -1973,6 +2090,9 @@ static void h_build(KlHttpRequest *req, KlHttpResponse *res, void *ud)
         hv_err_set(&e, HV_USAGE, "not_source", "stage %s is a package, not a source tree", sid);
     if (!e.code && strcmp(rd, st->review_digest))
         hv_err_set(&e, HV_REFUSED, "review_stale", "the build review changed; review it again");
+    if (!e.code && building_count(m, c.uid) >= m->c->limits.max_builds_per_user)
+        hv_err_set(&e, HV_BUSY, "quota_builds", "you have %d builds running (limit %d)",
+                   building_count(m, c.uid), m->c->limits.max_builds_per_user);
     if (a) sh_arena_free(a);
     if (e.code) return respond_err(res, &e);
     BuildJob *b = calloc(1, sizeof *b);
@@ -1985,10 +2105,19 @@ static void h_build(KlHttpRequest *req, KlHttpResponse *res, void *ud)
     hv_state(m->c, b->dir, sizeof b->dir, "builds", b->id);
     hv_mkdirs(b->dir, 0711);
     chmod(b->dir, 0711);
+    b->vm.console_fd = -1;
+    building_add(m, c.uid, 1);
+    {
+        char lp[700];
+        snprintf(lp, sizeof lp, "%s/build.log", b->dir);
+        b->sink = hv_logsink_new(m->ev, lp, (uint64_t)m->c->vm.max_log_mib << 20);
+    }
     b->reply = reply_suspend(m->srv, req);
     if (!b->reply || submit(m, build_prep_work, build_prep_done, b) != 0) {
         hv_err_set(&e, HV_BUSY, "busy", "the runner is busy; retry");
         if (b->reply) reply_err(b->reply, &e); else respond_err(res, &e);
+        building_add(m, c.uid, -1);
+        hv_logsink_free(b->sink);
         hv_rmtree(b->dir);
         free(b);
     }
@@ -2055,6 +2184,7 @@ static void h_run_create(KlHttpRequest *req, KlHttpResponse *res, void *ud)
         snprintf(x, sizeof x, "\"approved\":\"%s\",\"current\":\"%s\"", rd, st->review_digest);
         hv_err_extra(&e, x);
     }
+    if (!e.code) quota_run(m, c.uid, &e);
     char approved[72] = "";
     if (!e.code) snprintf(approved, sizeof approved, "%s", rd);
     if (a) sh_arena_free(a);
@@ -2357,6 +2487,76 @@ static void h_stop(KlHttpRequest *req, KlHttpResponse *res, void *ud)
 
 /* ── lifecycle ──────────────────────────────────────────────────────────── */
 
+/* An ended run, with nothing still waiting on it, leaves memory and disk. */
+static void run_free(Run *r)
+{
+    hv_broker_free(r->broker);
+    hv_ingress_free(r->ingress);
+    hv_logsink_free(r->sink);
+    if (r->manifest_arena) sh_arena_free(r->manifest_arena);
+    free(r->signer_json);
+    free(r->provenance);
+    free(r->effective);
+    free(r->manifest_text);
+    hv_rmtree(r->dir);
+    free(r);
+}
+
+static void gc_runs(HvManager *m)
+{
+    double cutoff = hv_wall() - (double)m->c->limits.run_retention_hours * 3600.0;
+    /* In memory: ended long enough ago, or beyond the per-user count. */
+    for (Run **pp = &m->runs; *pp;) {
+        Run *r = *pp;
+        int drop = 0;
+        if (r->finalized && !r->log_waiters && !r->end_waiters && !r->launch_reply) {
+            if (r->ended_at > 0 && r->ended_at < cutoff) drop = 1;
+            int newer = 0;
+            for (Run *o = m->runs; o; o = o->next)
+                if (o != r && o->owner == r->owner && o->finalized && o->ended_at > r->ended_at)
+                    newer++;
+            if (newer >= m->c->limits.max_ended_runs_per_user) drop = 1;
+        }
+        if (drop) {
+            *pp = r->next;
+            run_free(r);
+        } else {
+            pp = &r->next;
+        }
+    }
+    /* On disk only (ended under an earlier runner): by age. */
+    char dir[700], p[900];
+    DIR *d = opendir(hv_state(m->c, dir, sizeof dir, "runs", NULL));
+    struct dirent *de;
+    while (d && (de = readdir(d))) {
+        if (de->d_name[0] != 'r' || find_run(m, de->d_name, 0)) continue;
+        snprintf(p, sizeof p, "%s/%s/state.json", dir, de->d_name);
+        char *t = NULL;
+        size_t n = 0;
+        if (hv_read_file(p, 1u << 20, &t, &n) != 0) continue;
+        SHArena *a = NULL;
+        ShJsonValue *v = hv_json_parse(t, n, &a);
+        double ended = v ? sh_json_as_double(sh_json_get(v, "ended_at"), 0) : 0;
+        const char *st = v ? hv_json_str(v, "status") : NULL;
+        if (st && !active(st) && ended > 0 && ended < cutoff) {
+            snprintf(p, sizeof p, "%s/%s", dir, de->d_name);
+            hv_rmtree(p);
+        }
+        if (a) sh_arena_free(a);
+        free(t);
+    }
+    if (d) closedir(d);
+}
+
+static void gc_tick(void *ud)
+{
+    HvManager *m = ud;
+    gc_stages(m);
+    gc_builds(m);
+    gc_runs(m);
+    m->gc_timer = kl_timer_add(m->ev, 60000, gc_tick, m);
+}
+
 HvManager *hv_manager_new(HvConfig *c, const HvBackend *be, KlHttpServer *srv, KlThreadPool *pool)
 {
     HvManager *m = calloc(1, sizeof *m);
@@ -2367,6 +2567,7 @@ HvManager *hv_manager_new(HvConfig *c, const HvBackend *be, KlHttpServer *srv, K
     m->pool = pool;
     m->slots = calloc((size_t)c->vm.jail_uid_count, 1);
     m->log_tick = -1;
+    m->gc_timer = kl_timer_add(m->ev, 60000, gc_tick, m);
     g_m = m;
     g_cfg_for_build_policy = c;
     ensure_dirs(m);

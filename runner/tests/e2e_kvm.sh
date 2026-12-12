@@ -84,6 +84,17 @@ fetch "${U1}read?name=host-secret.txt" | grep -q not_found && ok "another host f
 fetch "${U1}etc-hosts" | grep -q 'hull-vm guest' && ok "/etc/hosts in the app is the guest's, not the host's" || bad "guest /etc/hosts"
 [ -z "$(ss -ltn | awk '{print $4}' | grep ":${U1##*:}\$" | grep -v '^127.0.0.1:')" ] && ok "published on 127.0.0.1 only" || bad "loopback only"
 
+sec "per-VM cgroup with limits"
+FCP=$(pgrep -f "firecracker --id $R1" | head -1)
+CG=$(sed -n 's/^0:://p' /proc/$FCP/cgroup 2>/dev/null)
+case "$CG" in */hull-vm-runner.service/vms/$R1)
+    ok "VMM in its own cgroup $CG"
+    MM=$(cat /sys/fs/cgroup$CG/memory.max); CM=$(cat /sys/fs/cgroup$CG/cpu.max); PM=$(cat /sys/fs/cgroup$CG/pids.max)
+    [ "$MM" = $(( (512 + 128) * 1048576 )) ] && [ "$CM" = "100000 100000" ] && [ "$PM" = 256 ] \
+        && ok "limits: memory.max $MM, cpu.max $CM, pids.max $PM" || bad "cgroup limits" "$MM / $CM / $PM";;
+  *) bad "VMM cgroup" "$CG";;
+esac
+
 sec "HTTPS through the broker (real origin, end-to-end TLS)"
 F="${U1}fetch?url=https://example.com/"
 fetch "$F" | grep -q '"ok":false' && ok "denied before any grant" || bad "denied before grant"
@@ -156,6 +167,8 @@ hv logs "$R1" --tail 40 | grep -q 'hull-vm-init: powering off' && ok "stop: gues
 for u in "$U1" "$U2" "$U3" "$U4"; do curl -s --max-time 2 "$u" >/dev/null && bad "listener still up: $u"; done; ok "all loopback listeners closed"
 left=0; for r in $R1 $R2 $R3 $R4; do [ -e "/srv/hull-vm/jail/firecracker/$r" ] && left=1; done
 [ $left = 0 ] && ok "jails removed" || bad "jails left"
+cgl=0; for r in $R1 $R2 $R3 $R4; do ls -d /sys/fs/cgroup/system.slice/hull-vm-runner.service/vms/$r >/dev/null 2>&1 && cgl=1; done
+[ $cgl = 0 ] && ok "per-VM cgroups removed" || bad "cgroups left"
 hv status "$R1" | grep -q 'run_ended\|revoked\|expired' && ok "grants ended with the run" || bad "grants ended"
 
 if command -v docker >/dev/null; then

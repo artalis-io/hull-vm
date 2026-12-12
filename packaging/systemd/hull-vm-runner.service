@@ -18,6 +18,9 @@ ExecStart=/usr/local/lib/hull-vm/hull-vm-runner --config /etc/hull-vm/runner.jso
 Restart=on-failure
 RestartSec=2
 KillMode=mixed
+# The runner creates <this unit>/runner (itself) and <this unit>/vms/<run> (one
+# bounded cgroup per VM); systemd still kills every VM with the unit.
+Delegate=yes
 TimeoutStopSec=30
 UMask=0077
 NoNewPrivileges=no

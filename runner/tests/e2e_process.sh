@@ -73,7 +73,8 @@ echo '{"default_grant_ttl_s":300,"max_grant_ttl_s":600}' > "$W/policy.json"
 cat > "$W/runner.json" <<EOF
 {"mode":"dev","state_dir":"$W/state","socket":"$S","trust_file":"$W/trust.json",
  "policy_file":"$W/policy.json","hull":"$HULL",
- "vm":{"backend":"process","isolation":"none","boot_timeout_s":20,"stop_grace_s":2}}
+ "vm":{"backend":"process","isolation":"none","boot_timeout_s":20,"stop_grace_s":2},
+ "limits":{"max_runs_per_user":2,"max_stages_per_user":200}}
 EOF
 chmod 600 "$W"/*.json
 start_runner
@@ -162,6 +163,16 @@ if "$HULL" build --sign "$W/keys/dev.key" --platform-sig "$W/keys/platform.sig" 
 else
     ok "failed startup: hull build refuses an app that throws at load (no package to launch)"
 fi
+
+echo "== quotas"
+stage "$W/pkg"; launch; QA=$(jq -r .run.run_id "$W/run.json")
+stage "$W/pkg"; launch; QB=$(jq -r .run.run_id "$W/run.json")
+stage "$W/pkg"; launch
+[ "$(jq -r .reason "$W/run.json")" = quota_runs ] && ok "third active run refused (max_runs_per_user 2)" || bad "run quota" "$(jq -c . "$W/run.json")"
+api -X POST -d '{}' "http://x/v1/runs/$QA/stop" >/dev/null; api -X POST -d '{}' "http://x/v1/runs/$QB/stop" >/dev/null
+stage "$W/pkg"; launch
+[ "$(jq -r '.run.status // empty' "$W/run.json")" = ready ] && ok "after stopping, a run starts again" || bad "run after quota" "$(jq -c . "$W/run.json")"
+api -X POST -d '{}' "http://x/v1/runs/$(jq -r .run.run_id "$W/run.json")/stop" >/dev/null
 
 echo "== source build: intermediates removed, only built/ kept"
 mkdir -p "$W/src" && cp "$SAMPLE/app.ts" "$W/src/"

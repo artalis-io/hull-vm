@@ -121,13 +121,20 @@ typedef struct {
     char trust_file[512], policy_file[512], hull[512], hull_sha256[65], helper_user[64];
     uid_t helper_uid; gid_t helper_gid;
     char exe[4096];                   /* this binary, for worker re-exec */
+    char cgroup_vms[400];             /* "<service>/vms" under /sys/fs/cgroup, or "" */
     struct {
         char backend[32], firecracker[512], jailer[512], kernel[512], rootfs[512],
              build_rootfs[512], isolation[16], jail_base[512], mkfs[512], debugfs[512];
         int jail_uid_base, jail_uid_count, vcpus, mem_mib, build_vcpus, build_mem_mib,
-            data_mib, boot_timeout_s, build_timeout_s, stop_grace_s;
+            data_mib, boot_timeout_s, build_timeout_s, stop_grace_s, max_log_mib,
+            mem_overhead_mib, pids_max;
+        char cgroups[8];                    /* "auto" | "off" */
         char *jailer_args[16]; int jailer_argc;
     } vm;
+    struct {
+        int max_runs, max_runs_per_user, max_builds_per_user, max_stages_per_user;
+        int max_stage_mib_per_user, run_retention_hours, max_ended_runs_per_user;
+    } limits;
     struct {
         char *override_host[16], *override_addr[16]; int override_port[16]; int overrides;
         int allow_private, max_conns, hello_timeout_s, connect_timeout_s;
@@ -242,6 +249,7 @@ typedef struct HvVm {
     char root[512];                         /* jail root / workdir */
     uid_t uid; gid_t gid; int jailed;
     pid_t pid; uint64_t starttime; int exited, exit_status;
+    int console_fd;                         /* read end of the VMM's stdout/stderr, or -1 */
     int proc_port;                          /* process backend: app port */
     char drive_paths[4][512];               /* process backend: drive dirs */
 } HvVm;
@@ -314,6 +322,22 @@ void hv_ingress_free(HvIngress *in);
 typedef void (*HvProbeCb)(int ok, void *ud);
 int hv_probe_start(KlEventCtx *ev, const HvBackend *be, HvVm *vm, int timeout_ms,
                    HvProbeCb cb, void *ud);
+
+/* ── cgroups (system mode) ──────────────────────────────────────────────── */
+
+int  hv_cgroup_setup(HvConfig *c, HvErr *e);
+int  hv_cgroup_jailer_args(const HvConfig *c, int mem_mib, int vcpus, char store[4][96],
+                           const char **argv, int max);
+void hv_cgroup_remove(const HvConfig *c, const char *run_id);
+
+/* ── capped logs ────────────────────────────────────────────────────────── */
+
+typedef struct HvLogSink HvLogSink;
+HvLogSink *hv_logsink_new(KlEventCtx *ev, const char *path, uint64_t cap);
+int  hv_logsink_attach(HvLogSink *s, int fd);    /* read fd (takes ownership) until EOF */
+void hv_logsink_write(HvLogSink *s, const char *d, size_t n);
+void hv_logsink_close(HvLogSink *s);             /* drain and stop reading */
+void hv_logsink_free(HvLogSink *s);
 
 /* ── manager & api ──────────────────────────────────────────────────────── */
 

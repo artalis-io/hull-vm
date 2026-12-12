@@ -138,11 +138,15 @@ static int free_port(void)
 
 static int p_start(const HvConfig *c, HvVm *vm, HvErr *e)
 {
-    int log = open(vm->spec.log_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0640);
-    if (log < 0) {
-        hv_err_set(e, HV_FAILED, "log", "cannot open %s", vm->spec.log_path);
+    /* The VMM's output goes to the runner through a pipe (a capped log sink),
+     * never straight to a file the guest could fill. */
+    int cp[2];
+    if (pipe(cp) != 0) {
+        hv_err_set(e, HV_FAILED, "log", "cannot create the console pipe");
         return -1;
     }
+    hv_set_cloexec(cp[0]);
+    int log = cp[1];
     char home[700], cwd[700], port[16], app[700], sig[700], script[1024];
     snprintf(home, sizeof home, "HOME=%s/home", vm->root);
     hv_mkdirs(home + 5, 0700);
@@ -209,6 +213,7 @@ static int p_start(const HvConfig *c, HvVm *vm, HvErr *e)
     pid_t pid = fork();
     if (pid < 0) {
         close(log);
+        close(cp[0]);
         hv_err_set(e, HV_FAILED, "fork", "cannot start");
         return -1;
     }
@@ -228,6 +233,7 @@ static int p_start(const HvConfig *c, HvVm *vm, HvErr *e)
         _exit(127);
     }
     close(log);
+    vm->console_fd = cp[0];
     vm->pid = pid;
     return 0;
 }

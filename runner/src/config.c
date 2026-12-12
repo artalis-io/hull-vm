@@ -149,9 +149,20 @@ static void defaults(HvConfig *c)
     c->vm.boot_timeout_s = 60;
     c->vm.build_timeout_s = 480;
     c->vm.stop_grace_s = 5;
+    c->vm.max_log_mib = 16;
+    c->vm.mem_overhead_mib = 128;
+    c->vm.pids_max = 256;
+    CPY(c->vm.cgroups, "auto");
     c->vm.jailer_args[0] = hv_strdup("--cgroup-version");
     c->vm.jailer_args[1] = hv_strdup("2");
     c->vm.jailer_argc = 2;
+    c->limits.max_runs = 64;
+    c->limits.max_runs_per_user = 4;
+    c->limits.max_builds_per_user = 1;
+    c->limits.max_stages_per_user = 16;
+    c->limits.max_stage_mib_per_user = 2048;
+    c->limits.run_retention_hours = 168;
+    c->limits.max_ended_runs_per_user = 50;
     c->broker.max_conns = 64;
     c->broker.hello_timeout_s = 10;
     c->broker.connect_timeout_s = 10;
@@ -169,9 +180,9 @@ int hv_config_load(HvConfig *c, const char *path, HvErr *e)
     char mode[16] = "system";
     int rc = -1;
     static const char *const top[] = {"mode", "state_dir", "socket", "socket_group", "trust_file",
-        "policy_file", "hull", "hull_sha256", "helper_user", "vm", "broker", NULL};
+        "policy_file", "hull", "hull_sha256", "helper_user", "vm", "broker", "limits", NULL};
     static const char *const vmk[] = {"backend", "firecracker", "jailer", "kernel", "rootfs",
-        "build_rootfs", "isolation", "jail_base", "jail_uid_base", "jail_uid_count",
+        "build_rootfs", "isolation", "jail_base", "jail_uid_base", "jail_uid_count", "max_log_mib", "cgroups", "mem_overhead_mib", "pids_max",
         "jailer_args", "vcpus", "mem_mib", "build_vcpus", "build_mem_mib", "data_mib", "mkfs",
         "debugfs", "boot_timeout_s", "build_timeout_s", "stop_grace_s", NULL};
     static const char *const brk[] = {"resolve_overrides", "allow_private_destinations",
@@ -218,7 +229,11 @@ int hv_config_load(HvConfig *c, const char *path, HvErr *e)
             get_int(vm, "data_mib", &c->vm.data_mib, 16, 65536, e) ||
             get_int(vm, "boot_timeout_s", &c->vm.boot_timeout_s, 5, 600, e) ||
             get_int(vm, "build_timeout_s", &c->vm.build_timeout_s, 30, 570, e) ||
-            get_int(vm, "stop_grace_s", &c->vm.stop_grace_s, 1, 120, e))
+            get_int(vm, "stop_grace_s", &c->vm.stop_grace_s, 1, 120, e) ||
+            get_int(vm, "max_log_mib", &c->vm.max_log_mib, 1, 1024, e) ||
+            get_int(vm, "mem_overhead_mib", &c->vm.mem_overhead_mib, 32, 4096, e) ||
+            get_int(vm, "pids_max", &c->vm.pids_max, 16, 65536, e) ||
+            get_str(vm, "cgroups", c->vm.cgroups, sizeof c->vm.cgroups, e))
             goto out;
         const ShJsonValue *ja = sh_json_get(vm, "jailer_args");
         if (ja) {
@@ -236,6 +251,23 @@ int hv_config_load(HvConfig *c, const char *path, HvErr *e)
                 }
                 c->vm.jailer_args[c->vm.jailer_argc++] = hv_strdup(sh_json_as_string(s, ""));
             }
+        }
+    }
+    const ShJsonValue *lim = sh_json_get(root, "limits");
+    if (lim) {
+        static const char *const lk[] = {"max_runs", "max_runs_per_user", "max_builds_per_user",
+            "max_stages_per_user", "max_stage_mib_per_user", "run_retention_hours",
+            "max_ended_runs_per_user", NULL};
+        if (sh_json_type(lim) != SH_JSON_OBJECT || known(lim, lk, "limits", e) ||
+            get_int(lim, "max_runs", &c->limits.max_runs, 1, 100000, e) ||
+            get_int(lim, "max_runs_per_user", &c->limits.max_runs_per_user, 1, 100000, e) ||
+            get_int(lim, "max_builds_per_user", &c->limits.max_builds_per_user, 1, 1000, e) ||
+            get_int(lim, "max_stages_per_user", &c->limits.max_stages_per_user, 1, 10000, e) ||
+            get_int(lim, "max_stage_mib_per_user", &c->limits.max_stage_mib_per_user, 1, 1048576, e) ||
+            get_int(lim, "run_retention_hours", &c->limits.run_retention_hours, 1, 87600, e) ||
+            get_int(lim, "max_ended_runs_per_user", &c->limits.max_ended_runs_per_user, 1, 100000, e)) {
+            if (!e->code) hv_err_set(e, HV_USAGE, "bad_value", "limits must be an object");
+            goto out;
         }
     }
     const ShJsonValue *br = sh_json_get(root, "broker");
@@ -271,6 +303,10 @@ int hv_config_load(HvConfig *c, const char *path, HvErr *e)
                 c->broker.override_port[k] = port;
             }
         }
+    }
+    if (strcmp(c->vm.cgroups, "auto") && strcmp(c->vm.cgroups, "off")) {
+        hv_err_set(e, HV_USAGE, "bad_value", "vm.cgroups must be \"auto\" or \"off\"");
+        goto out;
     }
     if (strcmp(c->vm.isolation, "jailer") && strcmp(c->vm.isolation, "none")) {
         hv_err_set(e, HV_USAGE, "bad_value", "vm.isolation must be \"jailer\" or \"none\"");

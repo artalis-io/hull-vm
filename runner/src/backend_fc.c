@@ -218,14 +218,19 @@ static int fc_prepare_listener(HvVm *vm, const char *path)
 
 static int fc_start(const HvConfig *c, HvVm *vm, HvErr *e)
 {
-    int log = open(vm->spec.log_path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0640);
-    if (log < 0) {
-        hv_err_set(e, HV_FAILED, "log", "cannot open %s", vm->spec.log_path);
+    /* The VMM's output goes to the runner through a pipe (a capped log sink),
+     * never straight to a file the guest could fill. */
+    int cp[2];
+    if (pipe(cp) != 0) {
+        hv_err_set(e, HV_FAILED, "log", "cannot create the console pipe");
         return -1;
     }
-    const char *argv[48];
+    hv_set_cloexec(cp[0]);
+    int log = cp[1];
+    const char *argv[56];
     int k = 0;
     char uid[16], gid[16], api[600], cfgp[600];
+    char cgstore[4][96];
     if (vm->jailed) {
         snprintf(uid, sizeof uid, "%u", (unsigned)vm->uid);
         snprintf(gid, sizeof gid, "%u", (unsigned)vm->gid);
@@ -240,7 +245,8 @@ static int fc_start(const HvConfig *c, HvVm *vm, HvErr *e)
         argv[k++] = gid;
         argv[k++] = "--chroot-base-dir";
         argv[k++] = c->vm.jail_base;
-        for (int i = 0; i < c->vm.jailer_argc && k < 40; i++) argv[k++] = c->vm.jailer_args[i];
+        for (int i = 0; i < c->vm.jailer_argc && k < 30; i++) argv[k++] = c->vm.jailer_args[i];
+        k += hv_cgroup_jailer_args(c, vm->spec.mem_mib, vm->spec.vcpus, cgstore, argv + k, 40 - k);
         argv[k++] = "--";
         argv[k++] = "--api-sock";
         argv[k++] = "/api.sock";
@@ -262,6 +268,7 @@ static int fc_start(const HvConfig *c, HvVm *vm, HvErr *e)
     pid_t pid = fork();
     if (pid < 0) {
         close(log);
+        close(cp[0]);
         hv_err_set(e, HV_FAILED, "fork", "cannot start the VMM");
         return -1;
     }
@@ -282,6 +289,7 @@ static int fc_start(const HvConfig *c, HvVm *vm, HvErr *e)
         _exit(127);
     }
     close(log);
+    vm->console_fd = cp[0];
     vm->pid = pid;
     vm->starttime = proc_starttime(pid);
     return 0;
@@ -353,9 +361,7 @@ static void cleanup_paths(const HvConfig *c, int jailed, const char *root, const
         char top[700];
         snprintf(top, sizeof top, "%s/firecracker/%s", c->vm.jail_base, run_id);
         hv_rmtree(top);
-        char cg[256];
-        snprintf(cg, sizeof cg, "/sys/fs/cgroup/firecracker/%s", run_id);
-        rmdir(cg);
+        hv_cgroup_remove(c, run_id);
     } else if (root && root[0]) {
         hv_rmtree(root);
     }

@@ -86,6 +86,9 @@ int main(int argc, char **argv)
     if (hv_config_preflight(&cfg, &e) != 0) return fail(&e);
     const HvBackend *be = hv_backend_select(&cfg, &e);
     if (!be) return fail(&e);
+#if defined(__linux__)
+    if (strcmp(cmd, "check-config") && hv_cgroup_setup(&cfg, &e) != 0) return fail(&e);
+#endif
     if (!strcmp(cmd, "check-config")) {
         printf("{\"ok\":true,\"mode\":\"%s\",\"backend\":\"%s\",\"isolation\":\"%s\",\"socket\":\"%s\"}\n",
                cfg.system ? "system" : "dev", be->name, cfg.vm.isolation, cfg.socket);
