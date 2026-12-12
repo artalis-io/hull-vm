@@ -1,0 +1,104 @@
+# Runbook (local, Linux x86-64 + KVM)
+
+## Host requirements
+
+- x86-64 Linux with KVM (`/dev/kvm`) and cgroup v2. Qualified on kernel 7.2.15 (Pop!_OS 24.04).
+- **Root** for the runner. It is a systemd service and starts each VM through the jailer.
+- Members of group `hull-vm` may use the CLI. `install-system.sh` creates the group.
+- **Build tools:** e2fsprogs ≥ 1.43 (`mkfs.ext4`, `debugfs`), a C compiler, make, curl, git
+  (the Keel submodule), jq (the tests).
+- **Images:** docker, used only by `build-images.sh` to assemble root filesystems from the pinned
+  base image as an unprivileged member of `docker`.
+- **CLI build:** Node.js 20+ for the TypeScript type gate (optional).
+- **Network:** the HTTPS origins you grant. Guests have no other route.
+
+## Build
+
+```sh
+git submodule update --init runner/vendor/keel
+make -C runner HULL=hull          # fetches libhull-<platform>.a from the pinned Hull release,
+                                  # checks it with `hull verify-release`; builds hull-vm-runner
+make -C runner test               # unit + broker tests
+guest/images/build-images.sh OUT  # firecracker, jailer, vmlinux (Landlock), rootfs, build-rootfs,
+                                  # hull, SHA256SUMS; pinned in guest/images/deps.lock
+(cd cli && npm ci && hull check --types . && hull build -o hull-vm .)
+```
+
+## Install (system mode)
+
+```sh
+sudo packaging/install-system.sh runner/build/linux-x86_64/hull-vm-runner OUT "$USER" trust.json
+# relog (or `sg hull-vm -c ...`) for the group
+```
+
+What it changes, and how to undo it, is in the script header. `packaging/uninstall-system.sh`
+removes everything again.
+
+Trust (`/etc/hull-vm/trust.json`, root-owned):
+
+```json
+{"signers": [
+  {"name": "acme-release", "public_key": "<64 hex from `hull keygen`>", "kind": "publisher"},
+  {"name": "alice-laptop", "public_key": "<hull-vm dev-key show>",     "kind": "local-dev"}
+]}
+```
+
+Policy (`/etc/hull-vm/policy.json`): `default_grant_ttl_s`, `max_grant_ttl_s`, `deny_hosts`,
+`allow_input`, `max_input_bytes`. Both files are re-read for every decision.
+
+## Use
+
+```sh
+hull-vm check ./app-package [--input FILE]     # identity, digest, signer, trust, permissions
+hull-vm run ./app-package [--input FILE]       # same, approve (y/N or --approve DIGEST), launch
+hull-vm run ./app-source                       # build in a guest, sign locally, review, launch
+hull-vm status [RUN]
+hull-vm logs RUN --follow
+hull-vm allow RUN https://api.example.com --ttl 5m
+hull-vm revoke RUN https://api.example.com     # from any terminal of the same user
+hull-vm stop RUN
+hull-vm dev-key init | show                    # the local developer identity (for source runs)
+```
+
+What these looked like when qualified on core-1 (abridged from
+`docs/qualification/kvm-2026-12-12.log`):
+
+```
+$ hull-vm check ./pkg --input data.csv
+signature    trusted  qual-publisher (publisher)  key 0c50f4d4b78af0c3…
+platform     linux-x86_64
+permissions requested by the signed manifest
+  https_origin       example.com            on grant    https://example.com (port 443) via the host broker, after `hull-vm allow`
+  input_file         input/                 granted     the file chosen with --input, read-only at input/<name>
+verdict      launchable
+review       sha256:627d1c03…   (approve with --approve)
+$ hull-vm run ./pkg --input data.csv          -> url http://127.0.0.1:44779/
+$ hull-vm allow r-… https://example.com --ttl 5m; curl …/fetch?url=https://example.com/  -> status 200
+$ hull-vm revoke r-… https://example.com;           curl …/fetch?url=https://example.com/  -> connection failed
+$ hull-vm run ./src     -> signature trusted  qual-local-dev (local-dev), "locally built and locally signed on this host"
+```
+
+## Qualify
+
+```sh
+export CLI=$PWD/cli/hull-vm HULL=OUT/hull SAMPLE=$PWD/sample
+SETUP_ONLY=1 runner/tests/e2e_kvm.sh WORK     # keys, packages, WORK/trust.json
+sudo packaging/install-system.sh runner/build/linux-x86_64/hull-vm-runner OUT "$USER" WORK/trust.json
+RESTART=1 runner/tests/e2e_kvm.sh WORK        # needs `sudo -n systemctl restart hull-vm-runner`
+```
+
+## Dev mode (no root, no jailer: not an isolation boundary)
+
+Set `"mode": "dev"` in a runner.json you own, with `"vm": {"isolation": "none"}` and paths under
+your home. The user needs read/write on `/dev/kvm`. Point the `socket` at the CLI's state
+directory: `$HULL_STATE_DIR/runner.sock`, by default `~/.local/state/hull-vm/runner.sock`. Run the
+CLI with `HULL_VM_RUNNER=dev`. For runs without a VM (test-only, no isolation) use
+`"backend": "process"` (see `runner/tests/e2e_process.sh`).
+
+## Troubleshooting
+
+- `cannot reach the runner`: the service is down, or you are not in `hull-vm` yet (relog).
+- A launch that fails prints the reason and the guest's last log lines. `hull-vm logs RUN` has
+  the full log: VMM output, the guest console (`hull-vm-init:` lines, the app's own output) and
+  the runner's JSON event lines (`hull-vm:`).
+- `journalctl -u hull-vm-runner`: the runner's own JSON log.

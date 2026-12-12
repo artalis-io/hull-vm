@@ -1,0 +1,8 @@
+{
+  "name": "hull-vm",
+  "private": true,
+  "description": "Pins the TypeScript compiler that type-checks the hull-vm CLI and sample (hull check --types). Hull erases the types; nothing here is bundled.",
+  "devDependencies": {
+    "typescript": "7.0.2"
+  }
+}

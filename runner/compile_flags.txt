@@ -1,0 +1,12 @@
+-std=c11
+-D_GNU_SOURCE
+-D_DARWIN_C_SOURCE
+-Isrc
+-Ithird_party/hull/include
+-Ivendor/keel/include
+-Ithird_party/hull/mbedtls/include
+-Ithird_party/hull/mbedtls
+-DMBEDTLS_CONFIG_FILE="hull_config.h"
+-Wall
+-Wextra
+-Ithird_party/utest

@@ -1,0 +1,192 @@
+#!/usr/bin/env bash
+# e2e_process.sh - the runner end to end with the TEST-ONLY process backend
+# (no VM, no isolation): signature matrix, review binding, lifecycle,
+# teardown and restart recovery, through the runner's real local API.
+#
+# What it does NOT cover (needs KVM; see docs/qualification.md): the guest
+# boundary itself (no host files, no route but the broker), vsock, jailer.
+#
+# usage: tests/e2e_process.sh [RUNNER] [HULL]
+#   RUNNER  default build/<platform>/hull-vm-runner
+#   HULL    default `hull` on PATH (the pinned toolchain in CI)
+# Needs: curl, jq. KEEP=1 keeps the work directory.
+#
+# SPDX-License-Identifier: AGPL-3.0-or-later
+set -u
+here=$(cd "$(dirname "$0")/.." && pwd -P)
+plat=$( [ "$(uname -s)" = Darwin ] && echo "darwin-$(uname -m)" || echo "linux-$(uname -m)")
+RUNNER=${1:-$here/build/$plat/hull-vm-runner}
+HULL=${2:-$(command -v hull)}
+SAMPLE=$here/../sample
+PASS=0; FAIL=0
+ok()   { PASS=$((PASS+1)); echo "  PASS: $1"; }
+bad()  { FAIL=$((FAIL+1)); echo "  FAIL: $1 ${2:+(got: $2)}"; }
+need() { command -v "$1" >/dev/null || { echo "SKIP: needs $1"; exit 0; }; }
+need curl; need jq
+
+# A real (non-symlinked) short directory: Unix socket paths are short, and the
+# runner refuses symbolic links in staged paths.
+W=$(mktemp -d /tmp/hve2e.XXXXXX); W=$(cd "$W" && pwd -P); chmod 700 "$W"
+RPID=""
+cleanup() {
+    [ -n "$RPID" ] && kill "$RPID" 2>/dev/null && wait "$RPID" 2>/dev/null
+    pkill -f "$W/" 2>/dev/null
+    if [ -n "${KEEP:-}" ]; then echo "kept $W"; else chmod -R u+w "$W" 2>/dev/null; rm -rf "$W"; fi
+}
+trap cleanup EXIT
+
+S=$W/r.sock
+api() { curl -s --max-time 120 --unix-socket "$S" "$@"; }
+start_runner() {
+    "$RUNNER" --config "$W/runner.json" serve >>"$W/runner.out" 2>&1 &
+    RPID=$!
+    for _ in $(seq 50); do [ -S "$S" ] && api http://x/v1/health >/dev/null && return 0; sleep 0.1; done
+    echo "runner did not start:"; cat "$W/runner.out"; exit 1
+}
+stage() {   # stage DIR [INPUT] -> stage json in $W/st.json
+    local body
+    if [ -n "${2:-}" ]; then body=$(jq -nc --arg p "$1" --arg i "$2" '{path:$p,input:$i}')
+    else body=$(jq -nc --arg p "$1" '{path:$p}'); fi
+    api -d "$body" http://x/v1/stage > "$W/st.json"
+}
+launch() {  # launch [DIGEST] -> run json in $W/run.json
+    local sid rd
+    sid=$(jq -r .stage_id "$W/st.json"); rd=${1:-$(jq -r .review_digest "$W/st.json")}
+    api -d "$(jq -nc --arg s "$sid" --arg r "$rd" '{stage_id:$s,review_digest:$r}')" http://x/v1/runs > "$W/run.json"
+}
+build_pkg() {  # build_pkg DIR KEY  (a signed copy of the sample, or of DIR's app.ts)
+    "$HULL" build --sign "$W/keys/$2.key" --platform-sig "$W/keys/platform.sig" -o "$1/app" "$1" >"$W/build.out" 2>&1 \
+        || { echo "hull build failed:"; tail -5 "$W/build.out"; exit 1; }
+}
+
+echo "== setup ($W)"
+mkdir -p "$W/keys" "$W/state"
+( cd "$W/keys" && "$HULL" keygen dev >/dev/null && "$HULL" keygen other >/dev/null )
+"$HULL" sign-platform --dir "$W/keys/" "$W/keys/dev" >/dev/null 2>&1
+mkdir -p "$W/pkg" && cp "$SAMPLE/app.ts" "$W/pkg/" && build_pkg "$W/pkg" dev
+printf 'id,amount\n1,10\n2,32\n' > "$W/data.csv"
+echo "host secret" > "$W/host-secret.txt"
+cat > "$W/trust.json" <<EOF
+{"signers":[{"name":"e2e-dev","public_key":"$(cat "$W/keys/dev.pub")","kind":"publisher"}]}
+EOF
+echo '{"default_grant_ttl_s":300,"max_grant_ttl_s":600}' > "$W/policy.json"
+cat > "$W/runner.json" <<EOF
+{"mode":"dev","state_dir":"$W/state","socket":"$S","trust_file":"$W/trust.json",
+ "policy_file":"$W/policy.json","hull":"$HULL",
+ "vm":{"backend":"process","isolation":"none","boot_timeout_s":20,"stop_grace_s":2}}
+EOF
+chmod 600 "$W"/*.json
+start_runner
+
+echo "== trusted package: review, launch, loopback, input"
+stage "$W/pkg" "$W/data.csv"
+[ "$(jq -r .signature.status "$W/st.json")" = trusted ] && ok "trusted signature" || bad "trusted signature" "$(jq -c .signature "$W/st.json")"
+[ "$(jq -r .review.launchable "$W/st.json")" = true ] && ok "launchable" || bad "launchable" "$(jq -c .review.problems "$W/st.json")"
+launch
+URL=$(jq -r '.run.url // empty' "$W/run.json"); RID=$(jq -r '.run.run_id // .run_id' "$W/run.json")
+[ -n "$URL" ] && curl -s "$URL" | grep -q hull-vm-sample && ok "app answers at $URL" || bad "app answers" "$(cat "$W/run.json")"
+curl -s "${URL}read?name=data.csv" | grep -q 'id,amount' && ok "selected input readable" || bad "selected input readable"
+curl -s "${URL}read?name=host-secret.txt" | grep -q not_found && ok "other host file absent from input/" || bad "other host file absent"
+
+echo "== grants"
+g=$(api -d '{"origin":"https://example.com","ttl_s":300}' "http://x/v1/runs/$RID/grants")
+[ "$(echo "$g" | jq -r .grant.state)" = active ] && ok "grant active" || bad "grant" "$g"
+g=$(api -d '{"origin":"https://evil.example"}' "http://x/v1/runs/$RID/grants")
+[ "$(echo "$g" | jq -r .reason)" = not_requested ] && ok "unrequested origin refused" || bad "unrequested origin" "$g"
+g=$(api -d '{"origin":"https://example.com"}' "http://x/v1/runs/$RID/revoke")
+[ "$(echo "$g" | jq -r .grant.state)" = revoked ] && ok "revoked" || bad "revoke" "$g"
+
+echo "== stop: teardown"
+s=$(api -X POST -d '{}' "http://x/v1/runs/$RID/stop")
+[ "$(echo "$s" | jq -r .run.status)" = stopped ] && ok "stopped" || bad "stop" "$s"
+curl -s --max-time 2 "$URL" >/dev/null && bad "loopback listener closed" || ok "loopback listener closed"
+[ -z "$(ls "$W/state/vms")" ] && ok "workspace removed" || bad "workspace removed" "$(ls "$W/state/vms")"
+[ "$(echo "$s" | jq -r '.run.grants[0].state')" = revoked ] && ok "grants ended" || bad "grants ended"
+
+echo "== signature matrix"
+mkdir -p "$W/missing" && cp "$W/pkg/app" "$W/pkg/app.ts" "$W/missing/"
+stage "$W/missing"
+[ "$(jq -r .signature.status "$W/st.json")" = missing ] && ok "missing signature reported" || bad "missing" "$(jq -c '.signature // .' "$W/st.json")"
+launch; [ "$(jq -r .ok "$W/run.json")" = false ] && ok "missing: launch refused ($(jq -r .reason "$W/run.json"))" || bad "missing launch refused"
+
+mkdir -p "$W/other" && cp "$SAMPLE/app.ts" "$W/other/" && build_pkg "$W/other" other
+stage "$W/other"
+[ "$(jq -r .signature.status "$W/st.json")" = untrusted ] && ok "unknown signer reported untrusted" || bad "untrusted" "$(jq -c .signature "$W/st.json")"
+launch; [ "$(jq -r .reason "$W/run.json")" = signature_refused ] && ok "untrusted: launch refused" || bad "untrusted launch" "$(jq -c . "$W/run.json")"
+
+mkdir -p "$W/tman" && cp -R "$W/pkg/." "$W/tman/"
+jq -c '.manifest.hosts += ["attacker.example"]' "$W/pkg/package.sig" > "$W/tman/package.sig"
+stage "$W/tman"
+[ "$(jq -r .signature.status "$W/st.json")" = invalid ] && ok "tampered manifest: invalid" || bad "tampered manifest" "$(jq -c .signature "$W/st.json")"
+
+mkdir -p "$W/tbin" && cp -R "$W/pkg/." "$W/tbin/" && printf 'x' >> "$W/tbin/app"
+stage "$W/tbin"
+[ "$(jq -r .signature.reason "$W/st.json")" = binary_modified ] && ok "tampered payload: invalid (binary_modified)" || bad "tampered payload" "$(jq -c .signature "$W/st.json")"
+
+echo "== review binding"
+stage "$W/pkg"
+SID=$(jq -r .stage_id "$W/st.json")
+chmod u+w "$W/state/stages/$SID/pkg" "$W/state/stages/$SID/pkg/app.ts"
+echo "// changed after review" >> "$W/state/stages/$SID/pkg/app.ts"
+launch; [ "$(jq -r .reason "$W/run.json")" = artifact_changed ] && ok "staged artifact changed after review: refused" || bad "artifact changed" "$(jq -c . "$W/run.json")"
+
+stage "$W/pkg"
+echo '{"default_grant_ttl_s":300,"max_grant_ttl_s":60}' > "$W/policy.json"
+launch; [ "$(jq -r .reason "$W/run.json")" = review_stale ] && ok "policy changed after review: review_stale" || bad "policy changed" "$(jq -c . "$W/run.json")"
+echo '{"default_grant_ttl_s":300,"max_grant_ttl_s":600}' > "$W/policy.json"
+
+stage "$W/pkg"
+cp "$W/trust.json" "$W/trust.saved"; echo '{"signers":[]}' > "$W/trust.json"
+launch; [ "$(jq -r .reason "$W/run.json")" = signature_refused ] && ok "trust removed after review: refused" || bad "trust removed" "$(jq -c . "$W/run.json")"
+cp "$W/trust.saved" "$W/trust.json"
+
+stage "$W/pkg"
+launch "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+[ "$(jq -r .reason "$W/run.json")" = review_stale ] && ok "unapproved digest: refused" || bad "unapproved digest" "$(jq -c . "$W/run.json")"
+
+echo "== guest exit and failed startup"
+stage "$W/pkg"; launch
+RID=$(jq -r .run.run_id "$W/run.json")
+pid=$(jq -r .backend.pid "$W/state/runs/$RID/state.json")
+kill -9 "$pid" 2>/dev/null
+for _ in $(seq 50); do st=$(api "http://x/v1/runs/$RID" | jq -r .run.status); [ "$st" = exited ] && break; sleep 0.1; done
+[ "$st" = exited ] && ok "guest exit: run exited" || bad "guest exit" "$st"
+[ -z "$(ls "$W/state/vms")" ] && ok "guest exit: workspace removed" || bad "guest exit workspace"
+
+mkdir -p "$W/crash" && printf 'import { app } from "hull:app";\napp.manifest({ modules: ["hull/http-server@1"] });\nthrow new Error("boom at startup");\n' > "$W/crash/app.ts"
+if "$HULL" build --sign "$W/keys/dev.key" --platform-sig "$W/keys/platform.sig" -o "$W/crash/app" "$W/crash" >"$W/build.out" 2>&1; then
+    stage "$W/crash"; launch
+    [ "$(jq -r .ok "$W/run.json")" = false ] && [ "$(jq -r '.log_tail|length' "$W/run.json")" -gt 0 ] \
+        && ok "failed startup: refused with log tail ($(jq -r .reason "$W/run.json"))" || bad "failed startup" "$(jq -c . "$W/run.json")"
+    [ -z "$(ls "$W/state/vms")" ] && ok "failed startup: workspace removed" || bad "failed startup workspace"
+else
+    ok "failed startup: hull build refuses an app that throws at load (no package to launch)"
+fi
+
+echo "== source build: intermediates removed, only built/ kept"
+mkdir -p "$W/src" && cp "$SAMPLE/app.ts" "$W/src/"
+stage "$W/src"
+b=$(api -d "$(jq -nc --arg s "$(jq -r .stage_id "$W/st.json")" --arg r "$(jq -r .review_digest "$W/st.json")" '{stage_id:$s,review_digest:$r}')" http://x/v1/builds)
+BID=$(echo "$b" | jq -r '.build_id // empty')
+if [ -n "$BID" ]; then
+    left=$(cd "$W/state/builds/$BID" && ls | tr '\n' ' ')
+    [ "$left" = "build.log built " ] && ok "build $BID keeps only built/ and build.log" || bad "build intermediates" "$left"
+else
+    bad "source build" "$(echo "$b" | jq -c '{reason,detail}')"
+fi
+
+echo "== runner restart"
+stage "$W/pkg"; launch
+RID=$(jq -r .run.run_id "$W/run.json"); URL=$(jq -r .run.url "$W/run.json")
+api -d '{"origin":"https://example.com"}' "http://x/v1/runs/$RID/grants" >/dev/null
+pid=$(jq -r .backend.pid "$W/state/runs/$RID/state.json")
+kill -9 "$RPID"; wait "$RPID" 2>/dev/null; RPID=""
+start_runner
+r=$(api "http://x/v1/runs/$RID")
+[ "$(echo "$r" | jq -r .run.status)" = aborted ] && ok "restart: run aborted" || bad "restart status" "$r"
+[ "$(echo "$r" | jq -r '.run.grants|length')" = 0 ] && ok "restart: no grant revived" || bad "restart grants" "$r"
+kill -0 "$pid" 2>/dev/null && bad "restart: stale guest killed" || ok "restart: stale guest killed"
+curl -s --max-time 2 "$URL" >/dev/null && bad "restart: loopback gone" || ok "restart: loopback gone"
+
+echo "== $PASS passed, $FAIL failed"
+[ "$FAIL" -eq 0 ]

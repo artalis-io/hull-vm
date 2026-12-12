@@ -1,0 +1,31 @@
+# Pinned guest and VMM dependencies (docs/design.md §7). Every download is
+# checked against the SHA-256 here before use.
+#
+# Firecracker: official release tarball; its own .sha256.txt is also checked.
+FIRECRACKER_VERSION=v1.18.0
+FIRECRACKER_URL=https://github.com/firecracker-microvm/firecracker/releases/download/v1.18.0/firecracker-v1.18.0-x86_64.tgz
+FIRECRACKER_SHA256=1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd
+# Guest kernel: built by build-kernel.sh from the kernel.org release below,
+# with Firecracker's CI configuration (vsock, virtio-blk, ext4, 8250 console
+# built in) plus Landlock, via `make olddefconfig`.
+#   - Landlock: Hull refuses to start an app without it (the CI kernel has none).
+#   - 7.2 rather than the CI 6.1 series: Hull v0.30.3's build-plugin sandbox
+#     (ts-erase, run by `hull build`) dies in the build guest on 6.1.155 and
+#     6.12.121 (reported as "plugin_protocol") and works on 7.2.15
+#     (docs/qualification.md, finding H6). Firecracker's own CI covers 5.10 and
+#     6.1 guests; 7.2 is qualified here, not by Firecracker upstream.
+# Checksums from cdn.kernel.org sha256sums.asc, signature verified as
+# "Kernel.org checksum autosigner" (RSA B8868C80BA62A1FFFAF5FDA9632D3A06589DA6B1)
+# on 2026-12-12.
+KERNEL_SRC_URL=https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.2.15.tar.xz
+KERNEL_SRC_SHA256=d0f6b1d7324c937ccaeb5c4ca7084bfcf71db2edb3e2d3a31f0ad83a681809ab
+KERNEL_CONFIG_URL=https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/x86_64/vmlinux-6.1.155.config
+KERNEL_CONFIG_SHA256=024b2aae62fe7131f9a9ab80f27619c882c0a37265dd105adae01d2867bef7c3
+# Guest base: Ubuntu 24.04 (glibc 2.39, matches Linux hosts that build Hull
+# apps with the default system linker), pinned by digest.
+BASE_IMAGE=ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
+# Build guest extras, from Ubuntu's signed archive at image-build time; the
+# resolved package versions are written to build-rootfs.packages.
+BUILD_PACKAGES="gcc libc6-dev binutils"
+# Hull in the build guest: HULL_VERSION at the repository root, installed with
+# gethull.dev's installer (checked against the release's signed SHA-256 manifest).

@@ -1,0 +1,32 @@
+# hull-vm-runner: the host side of Hull-VM (system mode: root + Firecracker jailer).
+#
+# Root is needed for exactly: creating each VM's jail and its per-run uid
+# ownership, starting the jailer (which chroots, enters its cgroup and drops to
+# that uid before exec'ing Firecracker), killing VMMs, and removing jails. The
+# runner touches no network configuration (guests have no network device),
+# mounts nothing, and reads callers' files only from a child that has dropped to
+# the caller's uid. Untrusted input (package.sig, build output) is parsed by
+# Hull's verifier and by debugfs running as the unprivileged helper user.
+[Unit]
+Description=Hull-VM runner (Firecracker microVMs for signed Hull apps)
+After=local-fs.target
+ConditionPathExists=/dev/kvm
+
+[Service]
+Type=simple
+ExecStart=/usr/local/lib/hull-vm/hull-vm-runner --config /etc/hull-vm/runner.json serve
+Restart=on-failure
+RestartSec=2
+KillMode=mixed
+TimeoutStopSec=30
+UMask=0077
+NoNewPrivileges=no
+ProtectHome=read-only
+ProtectSystem=full
+ReadWritePaths=/var/lib/hull-vm /srv/hull-vm /run/hull-vm /sys/fs/cgroup
+RuntimeDirectory=hull-vm
+RuntimeDirectoryMode=0755
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

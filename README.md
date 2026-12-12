@@ -1,0 +1,40 @@
+# Hull-VM
+
+Run a signed Hull app in its own microVM, after you have seen who signed it and what it asks for.
+
+```
+$ hull-vm check ./app-package
+signature    trusted  acme-release (publisher)  key 0c50f4d4b78af0c3…
+permissions requested by the signed manifest
+  https_origin       api.example.com        on grant    https://api.example.com (port 443) via the host broker
+  input_file         input/                 granted     the file chosen with --input, read-only at input/<name>
+verdict      launchable
+$ hull-vm run ./app-package --input data.csv
+url          http://127.0.0.1:44779/
+$ hull-vm allow r-9e61a0b01748 https://api.example.com --ttl 5m
+```
+
+- **Signature and trust.** Every package is verified with Hull's own verifier on a staged copy.
+  Its signer must appear in a host-controlled trust file. Approval cannot override a failed check.
+- **Approval binding.** An approval is bound to the exact reviewed artifact, signer, input and
+  effective policy. If anything changes before launch, the launch is refused.
+- **Isolation.** The app runs in a Firecracker microVM, started through the jailer, with no network
+  device and no host directory. It sees only its package, its own data volume and, optionally, one
+  file you select.
+- **HTTPS by grant.** Outbound HTTPS goes through a host-side broker, per run and per origin,
+  for as long as you grant it. Expiry or `revoke` cuts open streams. TLS stays end to end.
+- **Source trees.** `hull-vm run ./app-source` builds in a disposable build guest with no network,
+  signs on the host with your local developer identity, and then reviews the result as a package.
+
+Status: Linux x86-64 with KVM is qualified (docs/qualification.md). Linux ARM64, macOS ARM64 and
+Windows 11 are on the roadmap (docs/backends.md).
+
+| | |
+|---|---|
+| `cli/` | `hull-vm`, a Hull app in TypeScript |
+| `runner/` | `hull-vm-runner`, in C on Keel and libhull, run as root via systemd |
+| `guest/` | Guest init, build script and pinned image builders |
+| `sample/` | The TypeScript sample app |
+| `docs/` | [runbook](docs/runbook.md), [design](docs/design.md), [security](docs/security.md), [permissions](docs/permissions.md), [backends](docs/backends.md), [references](docs/references.md), [qualification](docs/qualification.md) |
+
+Licence: AGPL-3.0-or-later.

@@ -1,0 +1,318 @@
+/*
+ * test_units.c - SNI parsing, host matching, grant checks, the manifest ->
+ * permission mapping, review/policy digests and staged-tree tamper detection.
+ *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+#include "hv.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "utest.h"
+
+/* ── a synthetic ClientHello ────────────────────────────────────────────── */
+
+static size_t put16(uint8_t *p, size_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; return 2; }
+
+/* Build one TLS record holding a ClientHello; sni may be NULL. */
+static size_t client_hello(uint8_t *out, const char *sni)
+{
+    uint8_t h[1024];
+    size_t n = 0;
+    n += put16(h + n, 0x0303);            /* legacy_version */
+    memset(h + n, 0xAB, 32);              /* random */
+    n += 32;
+    h[n++] = 0;                           /* session id */
+    n += put16(h + n, 2);
+    n += put16(h + n, 0x1301);            /* one cipher suite */
+    h[n++] = 1;
+    h[n++] = 0;                           /* compression: null */
+    uint8_t ext[512];
+    size_t e = 0;
+    /* an unrelated extension first (supported_versions) */
+    e += put16(ext + e, 43);
+    e += put16(ext + e, 3);
+    ext[e++] = 2;
+    e += put16(ext + e, 0x0304);
+    if (sni) {
+        size_t l = strlen(sni);
+        e += put16(ext + e, 0);
+        e += put16(ext + e, l + 5);
+        e += put16(ext + e, l + 3);
+        ext[e++] = 0;
+        e += put16(ext + e, l);
+        memcpy(ext + e, sni, l);
+        e += l;
+    }
+    n += put16(h + n, e);
+    memcpy(h + n, ext, e);
+    n += e;
+    size_t o = 0;
+    out[o++] = 0x16;
+    o += put16(out + o, 0x0301);
+    o += put16(out + o, n + 4);
+    out[o++] = 0x01;
+    out[o++] = (uint8_t)(n >> 16);
+    out[o++] = (uint8_t)(n >> 8);
+    out[o++] = (uint8_t)n;
+    memcpy(out + o, h, n);
+    return o + n;
+}
+
+UTEST(sni, finds_host_lowercased)
+{
+    uint8_t rec[2048];
+    char host[254];
+    size_t n = client_hello(rec, "API.Example.COM");
+    ASSERT_EQ(1, hv_parse_sni(rec, n, host));
+    ASSERT_STREQ("api.example.com", host);
+}
+
+UTEST(sni, no_sni_is_zero)
+{
+    uint8_t rec[2048];
+    char host[254];
+    size_t n = client_hello(rec, NULL);
+    ASSERT_EQ(0, hv_parse_sni(rec, n, host));
+}
+
+UTEST(sni, truncated_and_garbage_refused)
+{
+    uint8_t rec[2048];
+    char host[254];
+    size_t n = client_hello(rec, "example.com");
+    for (size_t cut = 0; cut < n; cut++) ASSERT_NE(1, hv_parse_sni(rec, cut, host));
+    rec[0] = 0x17;                                       /* application data, not handshake */
+    ASSERT_EQ(-1, hv_parse_sni(rec, n, host));
+    const uint8_t http[] = "GET / HTTP/1.1\r\n";
+    ASSERT_EQ(-1, hv_parse_sni(http, sizeof http - 1, host));
+}
+
+UTEST(sni, bad_characters_refused)
+{
+    uint8_t rec[2048];
+    char host[254];
+    size_t n = client_hello(rec, "evil.com/x");
+    ASSERT_EQ(-1, hv_parse_sni(rec, n, host));
+    n = client_hello(rec, "a b.com");
+    ASSERT_EQ(-1, hv_parse_sni(rec, n, host));
+}
+
+UTEST(sni, lying_lengths_refused)
+{
+    uint8_t rec[2048];
+    char host[254];
+    size_t n = client_hello(rec, "example.com");
+    /* Inflate every 16-bit length in turn: none may read past the record. */
+    for (size_t i = 3; i + 1 < n; i++) {
+        uint8_t save0 = rec[i], save1 = rec[i + 1];
+        rec[i] = 0xFF;
+        rec[i + 1] = 0xFF;
+        int r = hv_parse_sni(rec, n, host);
+        ASSERT_TRUE(r == -1 || r == 0 || r == 1);
+        rec[i] = save0;
+        rec[i + 1] = save1;
+    }
+}
+
+/* ── hosts and grants ───────────────────────────────────────────────────── */
+
+UTEST(hosts, matching)
+{
+    ASSERT_TRUE(hv_host_matches("example.com", "example.com"));
+    ASSERT_TRUE(hv_host_matches("example.com", "EXAMPLE.com."));
+    ASSERT_FALSE(hv_host_matches("example.com", "www.example.com"));
+    ASSERT_TRUE(hv_host_matches("*.example.com", "a.example.com"));
+    ASSERT_TRUE(hv_host_matches("*.example.com", "a.b.example.com"));
+    ASSERT_FALSE(hv_host_matches("*.example.com", "example.com"));
+    ASSERT_FALSE(hv_host_matches("*.example.com", "badexample.com"));
+    ASSERT_TRUE(hv_valid_hostname("api.example.com"));
+    ASSERT_FALSE(hv_valid_hostname("-a.com"));
+    ASSERT_FALSE(hv_valid_hostname("a..com"));
+    ASSERT_FALSE(hv_valid_hostname("Upper.com"));
+}
+
+static ShJsonValue *parse(const char *s, SHArena **a) { return hv_json_parse(s, strlen(s), a); }
+
+UTEST(grants, only_requested_https_443)
+{
+    SHArena *a;
+    ShJsonValue *m = parse("{\"hosts\":[\"example.com\",\"*.api.test\"],"
+                           "\"modules\":[\"hull/http-server@1\"]}", &a);
+    HvLocalPolicy lp = {.default_ttl_s = 300, .max_ttl_s = 600, .allow_input = 1};
+    char host[254];
+    int ttl;
+    HvErr e = {0};
+    ASSERT_EQ(0, hv_check_grant("https://example.com", m, &lp, 0, host, &ttl, &e));
+    ASSERT_STREQ("example.com", host);
+    ASSERT_EQ(300, ttl);
+    ASSERT_EQ(0, hv_check_grant("https://x.api.test:443/", m, &lp, 120, host, &ttl, &e));
+    ASSERT_EQ(120, ttl);
+    ASSERT_EQ(-1, hv_check_grant("https://other.com", m, &lp, 0, host, &ttl, &e));
+    ASSERT_STREQ("not_requested", e.reason);
+    hv_err_clear(&e);
+    ASSERT_EQ(-1, hv_check_grant("http://example.com", m, &lp, 0, host, &ttl, &e));
+    ASSERT_STREQ("bad_origin", e.reason);
+    hv_err_clear(&e);
+    ASSERT_EQ(-1, hv_check_grant("https://example.com:8443", m, &lp, 0, host, &ttl, &e));
+    ASSERT_STREQ("port_unsupported", e.reason);
+    hv_err_clear(&e);
+    ASSERT_EQ(-1, hv_check_grant("https://example.com/path", m, &lp, 0, host, &ttl, &e));
+    hv_err_clear(&e);
+    ASSERT_EQ(-1, hv_check_grant("https://93.184.216.34", m, &lp, 0, host, &ttl, &e));
+    hv_err_clear(&e);
+    ASSERT_EQ(-1, hv_check_grant("https://example.com", m, &lp, 601, host, &ttl, &e));
+    ASSERT_STREQ("ttl_too_long", e.reason);
+    hv_err_clear(&e);
+    char *deny = "example.com";
+    lp.deny_hosts[0] = deny;
+    lp.deny_n = 1;
+    ASSERT_EQ(-1, hv_check_grant("https://example.com", m, &lp, 0, host, &ttl, &e));
+    ASSERT_STREQ("denied_by_policy", e.reason);
+    hv_err_clear(&e);
+    sh_arena_free(a);
+}
+
+/* ── review mapping ─────────────────────────────────────────────────────── */
+
+static HvConfig *cfg(void)
+{
+    static HvConfig c;
+    c.vm.vcpus = 1;
+    c.vm.mem_mib = 512;
+    c.vm.data_mib = 256;
+    return &c;
+}
+
+UTEST(review, maps_manifest_and_flags_problems)
+{
+    SHArena *a;
+    ShJsonValue *m = parse(
+        "{\"modules\":[\"hull/http-server@1\"],\"hosts\":[\"example.com\",\"$API\",\"10.0.0.1\"],"
+        "\"fs\":{\"read\":[\"input/\",\"/etc/hosts\"],\"write\":[\"data/\"]},\"env\":[\"TOKEN\"],"
+        "\"ssh\":{\"connect\":{\"hosts\":[\"x\"]}},\"gpu\":true}", &a);
+    HvLocalPolicy lp = {.default_ttl_s = 300, .max_ttl_s = 3600, .allow_input = 1,
+                        .max_input_bytes = 1000};
+    HvReview r;
+    HvInputInfo in = {"data.csv", 10, "00"};
+    ASSERT_EQ(0, hv_review_build(m, &lp, cfg(), &in, &r));
+    ASSERT_TRUE(r.workload_http);
+    ASSERT_EQ(0, r.problems);
+    ASSERT_TRUE(strstr(r.permissions_json, "\"kind\":\"https_origin\",\"value\":\"example.com\",\"decision\":\"on_grant\"") != NULL);
+    ASSERT_TRUE(strstr(r.permissions_json, "\"value\":\"$API\",\"decision\":\"denied\"") != NULL);
+    ASSERT_TRUE(strstr(r.permissions_json, "\"value\":\"10.0.0.1\",\"decision\":\"denied\"") != NULL);
+    ASSERT_TRUE(strstr(r.permissions_json, "\"kind\":\"input_file\"") != NULL);
+    ASSERT_TRUE(strstr(r.permissions_json, "\"kind\":\"env\",\"value\":\"TOKEN\",\"decision\":\"denied\"") != NULL);
+    ASSERT_TRUE(strstr(r.permissions_json, "\"kind\":\"ssh\"") != NULL);
+    ASSERT_TRUE(strstr(r.permissions_json, "\"kind\":\"gpu\"") != NULL);
+    ASSERT_TRUE(strstr(r.effective_json, "\"requestable_origins\":[\"example.com\"]") != NULL);
+    ASSERT_TRUE(strstr(r.effective_json, "\"direct_network\":false") != NULL);
+    ASSERT_TRUE(strstr(r.effective_json, "\"name\":\"data.csv\"") != NULL);
+    char d1[72];
+    snprintf(d1, sizeof d1, "%s", r.policy_digest);
+    hv_review_free(&r);
+    /* Deterministic, and sensitive to the local policy. */
+    ASSERT_EQ(0, hv_review_build(m, &lp, cfg(), &in, &r));
+    ASSERT_STREQ(d1, r.policy_digest);
+    hv_review_free(&r);
+    lp.max_ttl_s = 60;
+    ASSERT_EQ(0, hv_review_build(m, &lp, cfg(), &in, &r));
+    ASSERT_STRNE(d1, r.policy_digest);
+    hv_review_free(&r);
+    /* An oversized input is a problem. */
+    in.size = 5000;
+    ASSERT_EQ(0, hv_review_build(m, &lp, cfg(), &in, &r));
+    ASSERT_EQ(1, r.problems);
+    ASSERT_TRUE(strstr(r.problems_json, "input_too_large") != NULL);
+    hv_review_free(&r);
+    sh_arena_free(a);
+}
+
+UTEST(review, input_not_requested_and_cli_workload)
+{
+    SHArena *a;
+    ShJsonValue *m = parse("{\"modules\":[\"hull/fs@1\"]}", &a);
+    HvLocalPolicy lp = {.default_ttl_s = 300, .max_ttl_s = 3600, .allow_input = 1,
+                        .max_input_bytes = 1000};
+    HvReview r;
+    HvInputInfo in = {"x", 1, "00"};
+    ASSERT_EQ(0, hv_review_build(m, &lp, cfg(), &in, &r));
+    ASSERT_FALSE(r.workload_http);
+    ASSERT_EQ(2, r.problems);
+    ASSERT_TRUE(strstr(r.problems_json, "workload_unsupported") != NULL);
+    ASSERT_TRUE(strstr(r.problems_json, "input_not_requested") != NULL);
+    hv_review_free(&r);
+    sh_arena_free(a);
+}
+
+/* ── staged trees ───────────────────────────────────────────────────────── */
+
+static void wfile(const char *dir, const char *name, const char *body)
+{
+    char p[1024];
+    snprintf(p, sizeof p, "%s/%s", dir, name);
+    FILE *f = fopen(p, "w");
+    fputs(body, f);
+    fclose(f);
+}
+
+UTEST(files, rehash_detects_change_extra_missing)
+{
+    char tmpl[] = "/tmp/hvtest.XXXXXX";
+    char *d = mkdtemp(tmpl);
+    ASSERT_TRUE(d != NULL);
+    wfile(d, "app", "binary");
+    wfile(d, "package.sig", "{}");
+    HvFileSet s = {0};
+    HvFile f[2] = {{.name = "app", .size = 6, .exec = 0}, {.name = "package.sig", .size = 2, .exec = 0}};
+    hv_sha256_buf("binary", 6, f[0].sha256);
+    hv_sha256_buf("{}", 2, f[1].sha256);
+    s.f = f;
+    s.n = 2;
+    char dg[72], want[72];
+    HvErr e = {0};
+    ASSERT_EQ(0, hv_files_digest(&s, want));
+    ASSERT_EQ(0, hv_rehash(d, &s, dg, &e));
+    ASSERT_STREQ(want, dg);
+    wfile(d, "app", "BINARY");                         /* changed */
+    ASSERT_EQ(-1, hv_rehash(d, &s, dg, &e));
+    ASSERT_STREQ("artifact_changed", e.reason);
+    hv_err_clear(&e);
+    wfile(d, "app", "binary");
+    wfile(d, "extra", "x");                            /* extra */
+    ASSERT_EQ(-1, hv_rehash(d, &s, dg, &e));
+    hv_err_clear(&e);
+    char p[1024];
+    snprintf(p, sizeof p, "%s/extra", d);
+    unlink(p);
+    snprintf(p, sizeof p, "%s/package.sig", d);
+    unlink(p);                                         /* missing */
+    ASSERT_EQ(-1, hv_rehash(d, &s, dg, &e));
+    hv_err_clear(&e);
+    symlink("/etc/passwd", p);                         /* a link where a file was */
+    ASSERT_EQ(-1, hv_rehash(d, &s, dg, &e));
+    hv_err_clear(&e);
+    hv_rmtree(d);
+}
+
+UTEST(files, digest_independent_of_order)
+{
+    HvFile a[2] = {{.name = "b", .size = 1}, {.name = "a", .size = 2}};
+    HvFile b[2] = {{.name = "a", .size = 2}, {.name = "b", .size = 1}};
+    strcpy(a[0].sha256, "11"); strcpy(a[1].sha256, "22");
+    strcpy(b[0].sha256, "22"); strcpy(b[1].sha256, "11");
+    HvFileSet x = {.f = a, .n = 2}, y = {.f = b, .n = 2};
+    char d1[72], d2[72];
+    hv_files_digest(&x, d1);
+    hv_files_digest(&y, d2);
+    ASSERT_STREQ(d1, d2);
+    b[0].exec = 1;
+    hv_files_digest(&y, d2);
+    ASSERT_STRNE(d1, d2);
+}
+
+UTEST_MAIN();

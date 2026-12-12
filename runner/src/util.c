@@ -1,0 +1,613 @@
+/*
+ * util.c - errors, buffers, logging, hashing, filesystem and process helpers.
+ *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+#include "hv.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <grp.h>
+#include <poll.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <mbedtls/sha256.h>
+#if defined(__APPLE__)
+#include <sys/random.h>
+#endif
+
+/* ── errors ─────────────────────────────────────────────────────────────── */
+
+static const char *const CODE_NAMES[] = {
+    "ok", "failed", "usage", "exists", "not_found", "refused", "dependency",
+    "timeout", "busy", "locked", "verify", "priv", "unhealthy", "unmanaged"};
+static const int CODE_HTTP[] = {200, 500, 400, 409, 404, 403, 503, 504, 429, 423, 422, 403, 502, 403};
+
+const char *hv_code_name(HvCode c) { return (unsigned)c < 14 ? CODE_NAMES[c] : "failed"; }
+int hv_code_http(HvCode c) { return (unsigned)c < 14 ? CODE_HTTP[c] : 500; }
+
+void hv_err_set(HvErr *e, HvCode code, const char *reason, const char *fmt, ...)
+{
+    if (!e) return;
+    e->code = code;
+    snprintf(e->reason, sizeof e->reason, "%s", reason);
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(e->detail, sizeof e->detail, fmt, ap);
+    va_end(ap);
+}
+
+void hv_err_extra(HvErr *e, const char *members)
+{
+    if (!e || !members) return;
+    if (!e->extra_json) {
+        e->extra_json = hv_strdup(members);
+        return;
+    }
+    size_t a = strlen(e->extra_json), b = strlen(members);
+    char *n = realloc(e->extra_json, a + b + 2);
+    if (!n) return;
+    n[a] = ',';
+    memcpy(n + a + 1, members, b + 1);
+    e->extra_json = n;
+}
+
+void hv_err_clear(HvErr *e)
+{
+    if (!e) return;
+    free(e->extra_json);
+    memset(e, 0, sizeof *e);
+}
+
+/* ── buffers ────────────────────────────────────────────────────────────── */
+
+int hv_buf_add(HvBuf *b, const void *d, size_t n)
+{
+    if (n > SIZE_MAX / 2 - b->len - 1) return -1;
+    if (b->len + n + 1 > b->cap) {
+        size_t nc = b->cap ? b->cap : 256;
+        while (nc < b->len + n + 1) nc *= 2;
+        char *p = realloc(b->p, nc);
+        if (!p) return -1;
+        b->p = p;
+        b->cap = nc;
+    }
+    memcpy(b->p + b->len, d, n);
+    b->len += n;
+    b->p[b->len] = 0;
+    return 0;
+}
+
+int hv_buf_str(HvBuf *b, const char *s) { return hv_buf_add(b, s, strlen(s)); }
+
+int hv_buf_fmt(HvBuf *b, const char *fmt, ...)
+{
+    char tmp[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(tmp, sizeof tmp, fmt, ap);
+    va_end(ap);
+    if (n < 0) return -1;
+    if ((size_t)n < sizeof tmp) return hv_buf_add(b, tmp, (size_t)n);
+    char *big = malloc((size_t)n + 1);
+    if (!big) return -1;
+    va_start(ap, fmt);
+    vsnprintf(big, (size_t)n + 1, fmt, ap);
+    va_end(ap);
+    int r = hv_buf_add(b, big, (size_t)n);
+    free(big);
+    return r;
+}
+
+void hv_buf_free(HvBuf *b)
+{
+    free(b->p);
+    memset(b, 0, sizeof *b);
+}
+
+char *hv_buf_take(HvBuf *b)
+{
+    char *p = b->p ? b->p : hv_strdup("");
+    memset(b, 0, sizeof *b);
+    return p;
+}
+
+char *hv_strdup(const char *s)
+{
+    if (!s) return NULL;
+    size_t n = strlen(s);
+    char *p = malloc(n + 1);
+    if (p) memcpy(p, s, n + 1);
+    return p;
+}
+
+/* ── logging: one JSON object per line on stderr (the journal) ──────────── */
+
+void hv_log(const char *msg, const char *fmt_kv, ...)
+{
+    HvJson j;
+    hv_json_init(&j);
+    sh_json_write_object_start(&j.w);
+    sh_json_write_kv_string(&j.w, "msg", msg);
+    char at[32];
+    snprintf(at, sizeof at, "%.3f", hv_wall());
+    sh_json_write_key(&j.w, "at");
+    sh_json_write_raw(&j.w, at, strlen(at));
+    if (fmt_kv) {
+        char kv[2048];
+        va_list ap;
+        va_start(ap, fmt_kv);
+        vsnprintf(kv, sizeof kv, fmt_kv, ap);
+        va_end(ap);
+        hv_json_splice(&j.w, kv, strlen(kv));
+    }
+    sh_json_write_object_end(&j.w);
+    char *s = hv_json_take(&j);
+    fprintf(stderr, "hull-vm-runner: %s\n", s);
+    fflush(stderr);
+    free(s);
+}
+
+/* ── hashing / ids ──────────────────────────────────────────────────────── */
+
+int hv_hex(const uint8_t *in, size_t n, char *out)
+{
+    static const char H[] = "0123456789abcdef";
+    for (size_t i = 0; i < n; i++) {
+        out[2 * i] = H[in[i] >> 4];
+        out[2 * i + 1] = H[in[i] & 15];
+    }
+    out[2 * n] = 0;
+    return 0;
+}
+
+void hv_random_id(const char *prefix, char *out, size_t n)
+{
+    uint8_t r[6];
+    if (getentropy(r, sizeof r) != 0) {
+        uint64_t t = hv_now_ms() ^ (uint64_t)getpid();
+        memcpy(r, &t, sizeof r);
+    }
+    char hex[13];
+    hv_hex(r, sizeof r, hex);
+    snprintf(out, n, "%s%s", prefix, hex);
+}
+
+int hv_sha256_buf(const void *d, size_t n, char out_hex[65])
+{
+    uint8_t h[32];
+    if (mbedtls_sha256((const unsigned char *)d, n, h, 0) != 0) return -1;
+    hv_hex(h, 32, out_hex);
+    return 0;
+}
+
+int hv_sha256_file(const char *path, char out_hex[65], uint64_t *size_out)
+{
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return -1;
+    mbedtls_sha256_context ctx;
+    mbedtls_sha256_init(&ctx);
+    mbedtls_sha256_starts(&ctx, 0);
+    static __thread unsigned char buf[1 << 16];
+    uint64_t total = 0;
+    int rc = 0;
+    for (;;) {
+        ssize_t r = read(fd, buf, sizeof buf);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            rc = -1;
+            break;
+        }
+        if (r == 0) break;
+        mbedtls_sha256_update(&ctx, buf, (size_t)r);
+        total += (uint64_t)r;
+    }
+    close(fd);
+    uint8_t h[32];
+    mbedtls_sha256_finish(&ctx, h);
+    mbedtls_sha256_free(&ctx);
+    if (rc) return -1;
+    hv_hex(h, 32, out_hex);
+    if (size_out) *size_out = total;
+    return 0;
+}
+
+/* ── time ───────────────────────────────────────────────────────────────── */
+
+uint64_t hv_now_ms(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+double hv_wall(void)
+{
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (double)tv.tv_sec + (double)tv.tv_usec / 1e6;
+}
+
+/* ── filesystem ─────────────────────────────────────────────────────────── */
+
+int hv_path_join(char *out, size_t n, const char *a, const char *b)
+{
+    int r = snprintf(out, n, "%s/%s", a, b);
+    return (r < 0 || (size_t)r >= n) ? -1 : 0;
+}
+
+int hv_is_abs_clean(const char *p)
+{
+    if (!p || p[0] != '/' || strlen(p) >= 4096) return 0;
+    const char *s = p;
+    while (*s) {
+        while (*s == '/') s++;
+        const char *e = strchr(s, '/');
+        size_t len = e ? (size_t)(e - s) : strlen(s);
+        if ((len == 1 && s[0] == '.') || (len == 2 && s[0] == '.' && s[1] == '.')) return 0;
+        s += len;
+    }
+    return 1;
+}
+
+int hv_safe_relname(const char *name)
+{
+    if (!name || !*name || name[0] == '/' || strlen(name) > 1024) return 0;
+    int depth = 0;
+    const char *s = name;
+    for (;;) {
+        const char *e = strchr(s, '/');
+        size_t len = e ? (size_t)(e - s) : strlen(s);
+        if (len == 0 || (len == 1 && s[0] == '.') || (len == 2 && s[0] == '.' && s[1] == '.'))
+            return 0;
+        for (size_t i = 0; i < len; i++)
+            if ((unsigned char)s[i] < 0x20 || s[i] == '\\') return 0;
+        if (++depth > 32) return 0;
+        if (!e) break;
+        s = e + 1;
+    }
+    return 1;
+}
+
+int hv_mkdirs(const char *path, mode_t mode)
+{
+    char tmp[4096];
+    if (snprintf(tmp, sizeof tmp, "%s", path) >= (int)sizeof tmp) return -1;
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p != '/') continue;
+        *p = 0;
+        if (mkdir(tmp, mode) != 0 && errno != EEXIST) return -1;
+        *p = '/';
+    }
+    if (mkdir(tmp, mode) != 0 && errno != EEXIST) return -1;
+    return 0;
+}
+
+static int rmtree_at(int dfd, const char *name)
+{
+    struct stat st;
+    if (fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) return errno == ENOENT ? 0 : -1;
+    if (!S_ISDIR(st.st_mode)) return unlinkat(dfd, name, 0);
+    if (fchmodat(dfd, name, 0700, 0) != 0 && errno != EPERM) return -1;
+    int fd = openat(dfd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return -1;
+    DIR *d = fdopendir(fd);
+    if (!d) {
+        close(fd);
+        return -1;
+    }
+    struct dirent *de;
+    int rc = 0;
+    while ((de = readdir(d))) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        if (rmtree_at(fd, de->d_name) != 0) rc = -1;
+    }
+    closedir(d);
+    if (unlinkat(dfd, name, AT_REMOVEDIR) != 0) rc = -1;
+    return rc;
+}
+
+int hv_rmtree(const char *path)
+{
+    if (!path || !hv_is_abs_clean(path) || strlen(path) < 5) return -1;  /* never "/" */
+    return rmtree_at(AT_FDCWD, path);
+}
+
+int hv_read_file(const char *path, size_t max, char **out, size_t *len)
+{
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return -1;
+    HvBuf b = {0};
+    char tmp[8192];
+    for (;;) {
+        ssize_t r = read(fd, tmp, sizeof tmp);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (r == 0) {
+            close(fd);
+            if (!b.p) hv_buf_add(&b, "", 0);
+            *len = b.len;
+            *out = hv_buf_take(&b);
+            return 0;
+        }
+        if (b.len + (size_t)r > max) break;
+        if (hv_buf_add(&b, tmp, (size_t)r) != 0) break;
+    }
+    close(fd);
+    hv_buf_free(&b);
+    return -1;
+}
+
+int hv_write_file(const char *path, const void *d, size_t n, mode_t mode)
+{
+    char tmp[4200];
+    if (snprintf(tmp, sizeof tmp, "%s.tmp.%d", path, (int)getpid()) >= (int)sizeof tmp) return -1;
+    int fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, mode);
+    if (fd < 0) return -1;
+    const char *p = d;
+    size_t off = 0;
+    while (off < n) {
+        ssize_t w = write(fd, p + off, n - off);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            unlink(tmp);
+            return -1;
+        }
+        off += (size_t)w;
+    }
+    if (fchmod(fd, mode) != 0 || close(fd) != 0 || rename(tmp, path) != 0) {
+        unlink(tmp);
+        return -1;
+    }
+    return 0;
+}
+
+int hv_move_file(const char *src, const char *dst)
+{
+    if (rename(src, dst) == 0) return 0;
+    if (errno != EXDEV) return -1;
+    int in = open(src, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (in < 0) return -1;
+    int out = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (out < 0) {
+        close(in);
+        return -1;
+    }
+    static __thread char buf[1 << 16];
+    ssize_t r;
+    int rc = 0;
+    while ((r = read(in, buf, sizeof buf)) != 0) {
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            rc = -1;
+            break;
+        }
+        for (ssize_t off = 0; off < r;) {
+            ssize_t w = write(out, buf + off, (size_t)(r - off));
+            if (w < 0 && errno == EINTR) continue;
+            if (w <= 0) { rc = -1; break; }
+            off += w;
+        }
+        if (rc) break;
+    }
+    close(in);
+    if (close(out) != 0) rc = -1;
+    if (rc == 0) unlink(src);
+    else unlink(dst);
+    return rc;
+}
+
+int hv_set_nonblock(int fd)
+{
+    int fl = fcntl(fd, F_GETFL);
+    return fl < 0 ? -1 : fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+}
+
+int hv_set_cloexec(int fd)
+{
+    int fl = fcntl(fd, F_GETFD);
+    return fl < 0 ? -1 : fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
+}
+
+/* A host-controlled file (config, trust, policy) must not be writable by
+ * anyone but root (system mode) or the runner's own user (dev mode). */
+int hv_check_host_file(const char *path, int system, HvErr *e)
+{
+    struct stat st;
+    if (lstat(path, &st) != 0) {
+        hv_err_set(e, HV_DEPENDENCY, "missing_file", "%s: %s", path, strerror(errno));
+        return -1;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        hv_err_set(e, HV_REFUSED, "insecure_file", "%s is not a regular file", path);
+        return -1;
+    }
+    if (st.st_mode & 022) {
+        hv_err_set(e, HV_REFUSED, "insecure_file", "%s is group- or world-writable", path);
+        return -1;
+    }
+    uid_t want = system ? 0 : getuid();
+    if (st.st_uid != 0 && st.st_uid != want) {
+        hv_err_set(e, HV_REFUSED, "insecure_file", "%s is owned by uid %d", path, (int)st.st_uid);
+        return -1;
+    }
+    return 0;
+}
+
+/* ── JSON ───────────────────────────────────────────────────────────────── */
+
+void hv_json_init(HvJson *j)
+{
+    sh_json_buf_init(&j->jb);
+    sh_json_writer_init(&j->w, sh_json_buf_write, &j->jb);
+}
+
+char *hv_json_take(HvJson *j)
+{
+    char *p = j->jb.buf ? j->jb.buf : hv_strdup("");
+    memset(&j->jb, 0, sizeof j->jb);
+    return p;
+}
+
+void hv_json_free(HvJson *j) { sh_json_buf_free(&j->jb); }
+
+ShJsonValue *hv_json_parse(const char *s, size_t n, SHArena **arena_out)
+{
+    *arena_out = NULL;
+    if (n > (64u << 20)) return NULL;
+    SHArena *a = sh_arena_create(n * 16 + 65536);
+    if (!a) return NULL;
+    ShJsonValue *v = NULL;
+    if (sh_json_parse(s, n, a, &v) != SH_JSON_OK || !v) {
+        sh_arena_free(a);
+        return NULL;
+    }
+    *arena_out = a;
+    return v;
+}
+
+const char *hv_json_str(const ShJsonValue *obj, const char *key)
+{
+    if (!obj || sh_json_type(obj) != SH_JSON_OBJECT) return NULL;
+    const ShJsonValue *v = sh_json_get(obj, key);
+    if (!v || sh_json_type(v) != SH_JSON_STRING) return NULL;
+    return sh_json_as_string(v, NULL);
+}
+
+int hv_json_splice(ShJsonWriter *w, const char *s, size_t n)
+{
+    if (!w || w->error) return -1;
+    if (!s || n == 0) return 0;
+    if (w->needs_comma && w->write_fn(w->ctx, ",", 1) != 0) {
+        w->error = 1;
+        return -1;
+    }
+    if (w->write_fn(w->ctx, s, n) != 0) {
+        w->error = 1;
+        return -1;
+    }
+    w->needs_comma = 1;
+    return 0;
+}
+
+int hv_json_kv_fixed(ShJsonWriter *w, const char *key, double v, int decimals)
+{
+    char t[48];
+    snprintf(t, sizeof t, "%.*f", decimals, v);
+    if (sh_json_write_key(w, key) != 0) return -1;
+    return sh_json_write_raw(w, t, strlen(t));
+}
+
+int hv_json_write_value(ShJsonWriter *w, const ShJsonValue *v)
+{
+    if (!v) return sh_json_write_null(w);
+    switch (sh_json_type(v)) {
+    case SH_JSON_NULL: return sh_json_write_null(w);
+    case SH_JSON_BOOL: return sh_json_write_bool(w, v->u.bool_val);
+    case SH_JSON_NUMBER: {
+        double d = v->u.num_val;
+        if (d == (double)(int64_t)d && d > -9e15 && d < 9e15)
+            return sh_json_write_int(w, (int64_t)d);
+        return sh_json_write_double(w, d);
+    }
+    case SH_JSON_STRING: return sh_json_write_string_n(w, v->u.string_val.str, v->u.string_val.len);
+    case SH_JSON_ARRAY:
+        sh_json_write_array_start(w);
+        for (size_t i = 0; i < v->u.array_val.count; i++)
+            hv_json_write_value(w, v->u.array_val.items[i]);
+        return sh_json_write_array_end(w);
+    case SH_JSON_OBJECT:
+        sh_json_write_object_start(w);
+        for (size_t i = 0; i < v->u.object_val.count; i++) {
+            sh_json_write_key(w, v->u.object_val.members[i].key);
+            hv_json_write_value(w, v->u.object_val.members[i].value);
+        }
+        return sh_json_write_object_end(w);
+    }
+    return -1;
+}
+
+/* ── subprocess ─────────────────────────────────────────────────────────── */
+
+int hv_run(const HvSpawn *s, int *status_out, char **out, size_t *out_len)
+{
+    int pfd[2];
+    if (pipe(pfd) != 0) return -1;
+    hv_set_cloexec(pfd[0]);
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(pfd[0]);
+        close(pfd[1]);
+        return -1;
+    }
+    if (pid == 0) {
+        /* Child: async-signal-safe calls only until exec. */
+        setsid();
+        int null = open("/dev/null", O_RDONLY);
+        if (null >= 0) dup2(null, 0);
+        dup2(s->stdout_fd >= 0 ? s->stdout_fd : pfd[1], 1);
+        dup2(pfd[1], 2);
+        if (s->cwd && chdir(s->cwd) != 0) _exit(126);
+        if (s->drop) {
+            if (setgroups(0, NULL) != 0 || setgid(s->gid) != 0 || setuid(s->uid) != 0) _exit(126);
+        }
+        for (int fd = 3; fd < 1024; fd++) close(fd);
+        sigset_t none;
+        sigemptyset(&none);
+        sigprocmask(SIG_SETMASK, &none, NULL);
+        static const char *const empty_env[] = {"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C", NULL};
+        execve(s->argv[0], (char *const *)s->argv, (char *const *)(s->envp ? s->envp : empty_env));
+        _exit(127);
+    }
+    close(pfd[1]);
+    HvBuf b = {0};
+    uint64_t deadline = hv_now_ms() + (uint64_t)(s->timeout_s > 0 ? s->timeout_s : 60) * 1000u;
+    int timed_out = 0;
+    char tmp[8192];
+    for (;;) {
+        int64_t left = (int64_t)(deadline - hv_now_ms());
+        if (left <= 0) {
+            timed_out = 1;
+            kill(-pid, SIGKILL);
+            kill(pid, SIGKILL);
+            break;
+        }
+        struct pollfd p = {pfd[0], POLLIN, 0};
+        int pr = poll(&p, 1, (int)(left > 1000 ? 1000 : left));
+        if (pr < 0 && errno != EINTR) break;
+        if (pr <= 0) continue;
+        ssize_t r = read(pfd[0], tmp, sizeof tmp);
+        if (r < 0 && errno == EINTR) continue;
+        if (r <= 0) break;
+        if (b.len < s->out_max) {
+            size_t take = (size_t)r;
+            if (b.len + take > s->out_max) take = s->out_max - b.len;
+            hv_buf_add(&b, tmp, take);
+        }
+    }
+    close(pfd[0]);
+    int status = 0;
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    if (timed_out) status = -1;
+    if (status_out) *status_out = status;
+    if (out) {
+        if (!b.p) hv_buf_add(&b, "", 0);
+        *out_len = b.len;
+        *out = hv_buf_take(&b);
+    } else {
+        hv_buf_free(&b);
+    }
+    return 0;
+}

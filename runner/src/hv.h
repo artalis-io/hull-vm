@@ -1,0 +1,327 @@
+/*
+ * hv.h - hull-vm-runner: shared declarations.
+ *
+ * The runner is one native binary on Keel (event loop, HTTP/1.1 over AF_UNIX,
+ * timers, thread pool) and libhull (sealed workers, sh_json, SHA-256 via the
+ * mbedTLS inside libhull). docs/design.md is the specification.
+ *
+ * Threading: everything that touches runner state runs on the Keel event-loop
+ * thread. Blocking work (copying, hashing, `hull verify`, mkfs) runs on the
+ * Keel thread pool against private job structs; its done callback, back on the
+ * loop thread, publishes the result.
+ *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+#ifndef HV_H
+#define HV_H
+
+#include <stdarg.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <sys/types.h>
+
+#include <keel/keel.h>
+#include <sh_json.h>
+
+#define HV_VERSION "0.1.0"
+
+/* ── errors (errors table shared with the CLI, docs/design.md §2) ───────── */
+
+typedef enum {
+    HV_OK = 0, HV_FAILED = 1, HV_USAGE = 2, HV_EXISTS = 3, HV_NOT_FOUND = 4,
+    HV_REFUSED = 5, HV_DEPENDENCY = 6, HV_TIMEOUT = 7, HV_BUSY = 8, HV_LOCKED = 9,
+    HV_VERIFY = 10, HV_PRIV = 11, HV_UNHEALTHY = 12, HV_UNMANAGED = 13
+} HvCode;
+
+typedef struct {
+    HvCode code;           /* HV_OK = no error */
+    char reason[64];       /* stable slug, e.g. "review_stale" */
+    char detail[1024];     /* for humans */
+    char *extra_json;      /* optional: raw JSON members ("\"k\":v,...") appended to the reply */
+} HvErr;
+
+void hv_err_set(HvErr *e, HvCode code, const char *reason, const char *fmt, ...)
+    __attribute__((format(printf, 4, 5)));
+void hv_err_extra(HvErr *e, const char *json_members);   /* takes a copy */
+void hv_err_clear(HvErr *e);
+const char *hv_code_name(HvCode c);
+int hv_code_http(HvCode c);
+
+/* ── util ───────────────────────────────────────────────────────────────── */
+
+typedef struct {
+    char *p;
+    size_t len, cap;
+} HvBuf;
+
+int  hv_buf_add(HvBuf *b, const void *d, size_t n);
+int  hv_buf_str(HvBuf *b, const char *s);
+int  hv_buf_fmt(HvBuf *b, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+void hv_buf_free(HvBuf *b);
+char *hv_buf_take(HvBuf *b);           /* NUL-terminated, caller frees */
+
+void hv_log(const char *msg, const char *fmt_kv, ...)    /* JSON line on stderr */
+    __attribute__((format(printf, 2, 3)));
+char *hv_strdup(const char *s);
+int  hv_hex(const uint8_t *in, size_t n, char *out);       /* out >= 2n+1 */
+void hv_random_id(const char *prefix, char *out, size_t n);/* prefix + 12 hex */
+int  hv_sha256_file(const char *path, char out_hex[65], uint64_t *size_out);
+int  hv_sha256_buf(const void *d, size_t n, char out_hex[65]);
+int  hv_mkdirs(const char *path, mode_t mode);
+int  hv_rmtree(const char *path);                           /* restores write bits first */
+int  hv_read_file(const char *path, size_t max, char **out, size_t *len);
+int  hv_write_file(const char *path, const void *d, size_t n, mode_t mode);  /* atomic */
+int  hv_move_file(const char *src, const char *dst);   /* rename, or copy+unlink across filesystems */
+int  hv_path_join(char *out, size_t n, const char *a, const char *b);
+int  hv_is_abs_clean(const char *p);    /* absolute, no "." / ".." / "//" components */
+int  hv_safe_relname(const char *name); /* relative, no "..", no NUL, bounded depth */
+uint64_t hv_now_ms(void);               /* monotonic */
+double hv_wall(void);                   /* wall clock seconds, for display only */
+int  hv_set_nonblock(int fd);
+int  hv_set_cloexec(int fd);
+int  hv_check_host_file(const char *path, int system, HvErr *e);
+
+/* JSON helpers. A writer appends to an HvBuf. */
+typedef struct {
+    ShJsonWriter w;
+    ShJsonBuf jb;
+} HvJson;
+void hv_json_init(HvJson *j);
+char *hv_json_take(HvJson *j);   /* NUL-terminated, caller frees */
+void hv_json_free(HvJson *j);
+/* Parse into an arena the caller frees with sh_arena_free. */
+ShJsonValue *hv_json_parse(const char *s, size_t n, SHArena **arena_out);
+const char *hv_json_str(const ShJsonValue *obj, const char *key);   /* NULL if absent / not a string */
+/* Re-serialise a parsed value (object keys in document order). */
+int hv_json_write_value(ShJsonWriter *w, const ShJsonValue *v);
+/* Splice pre-encoded members ("\"k\":v,...") or items ("a","b") into the
+ * current object/array with the writer's own comma bookkeeping. */
+int hv_json_splice(ShJsonWriter *w, const char *s, size_t n);
+/* "key": value with a fixed number of decimals (sh_json's _fmt is %g). */
+int hv_json_kv_fixed(ShJsonWriter *w, const char *key, double v, int decimals);
+
+/* Subprocess (blocking; for worker threads and startup only). */
+typedef struct {
+    const char *const *argv;
+    const char *const *envp;
+    const char *cwd;
+    uid_t uid; gid_t gid; int drop;     /* drop to uid/gid (no supplementary groups) */
+    int timeout_s;
+    size_t out_max;                     /* combined stdout+stderr capture */
+    int stdout_fd;                      /* >= 0: stdout goes here, not captured */
+} HvSpawn;
+int hv_run(const HvSpawn *s, int *status_out, char **out, size_t *out_len);  /* 0 = ran */
+
+/* ── config / trust / policy ────────────────────────────────────────────── */
+
+typedef struct {
+    char path[512];
+    int system;                       /* mode "system" (root + jailer) vs "dev" */
+    char state_dir[512], socket[256], socket_group[64];
+    char trust_file[512], policy_file[512], hull[512], hull_sha256[65], helper_user[64];
+    uid_t helper_uid; gid_t helper_gid;
+    char exe[4096];                   /* this binary, for worker re-exec */
+    struct {
+        char backend[32], firecracker[512], jailer[512], kernel[512], rootfs[512],
+             build_rootfs[512], isolation[16], jail_base[512], mkfs[512], debugfs[512];
+        int jail_uid_base, jail_uid_count, vcpus, mem_mib, build_vcpus, build_mem_mib,
+            data_mib, boot_timeout_s, build_timeout_s, stop_grace_s;
+        char *jailer_args[16]; int jailer_argc;
+    } vm;
+    struct {
+        char *override_host[16], *override_addr[16]; int override_port[16]; int overrides;
+        int allow_private, max_conns, hello_timeout_s, connect_timeout_s;
+    } broker;
+} HvConfig;
+
+int hv_config_load(HvConfig *c, const char *path, HvErr *e);
+int hv_config_preflight(HvConfig *c, HvErr *e);
+const char *hv_state(const HvConfig *c, char *out, size_t n, const char *a, const char *b);
+
+typedef struct { char name[64]; char public_key[65]; char kind[16]; } HvSigner;
+typedef struct { HvSigner s[64]; int n; } HvTrust;
+int hv_trust_load(const HvConfig *c, HvTrust *t, HvErr *e);
+const HvSigner *hv_trust_lookup(const HvTrust *t, const char *pk_hex);
+
+typedef struct {
+    int default_ttl_s, max_ttl_s, allow_input;
+    int64_t max_input_bytes;
+    char *deny_hosts[32]; int deny_n;
+} HvLocalPolicy;
+int  hv_policy_load(const HvConfig *c, HvLocalPolicy *p, HvErr *e);
+void hv_policy_free(HvLocalPolicy *p);
+int  hv_host_matches(const char *pattern, const char *host);
+int  hv_valid_hostname(const char *h);
+
+typedef struct {
+    const char *name; int64_t size; const char *sha256;
+} HvInputInfo;
+
+/* Review of a package: permissions, effective policy, problems, digests.
+ * All strings are malloc'd JSON fragments. */
+typedef struct {
+    char *permissions_json;       /* array */
+    char *effective_json;         /* object */
+    char *problems_json;          /* array */
+    int problems;
+    int workload_http;
+    char policy_digest[72];       /* "sha256:" + hex */
+} HvReview;
+int  hv_review_build(const ShJsonValue *manifest, const HvLocalPolicy *lp, const HvConfig *c,
+                     const HvInputInfo *input, HvReview *r);
+void hv_review_free(HvReview *r);
+int  hv_check_grant(const char *origin, const ShJsonValue *manifest, const HvLocalPolicy *lp,
+                    int ttl_s, char host_out[254], int *ttl_out, HvErr *e);
+
+/* ── staging (sealed worker) ───────────────────────────────────────────── */
+
+typedef struct {
+    char *name;           /* relative path */
+    char sha256[65];
+    int64_t size;
+    int exec;
+} HvFile;
+
+typedef struct {
+    HvFile *f; int n, cap;
+} HvFileSet;
+
+void hv_files_free(HvFileSet *s);
+int  hv_files_find(const HvFileSet *s, const char *name);   /* index or -1 */
+void hv_files_sort(HvFileSet *s);
+int  hv_files_digest(const HvFileSet *s, char out[72]);     /* artifact digest */
+
+/* Copy src (a directory, or a file when is_file) into dest_dir by running the
+ * sealed stage worker as uid/gid (drop=1) and validating its frames. */
+int hv_copy_in(const HvConfig *c, const char *src, int is_file, const char *dest_dir,
+               uid_t uid, gid_t gid, int drop, const char *const *skip, HvFileSet *out,
+               HvErr *e);
+int hv_stage_worker_main(int argc, char **argv);            /* "stage-worker" mode */
+int hv_seal_tree(const char *root, HvFileSet *fs, gid_t group, int private_, HvErr *e);
+int hv_rehash(const char *root, const HvFileSet *want, char digest_out[72], HvErr *e);
+
+/* ── verification ───────────────────────────────────────────────────────── */
+
+typedef struct {
+    char status[16];         /* trusted | untrusted | missing | invalid */
+    char reason[48];
+    HvBuf detail;            /* JSON array members, comma-separated strings */
+    char public_key[65];
+    char binary_sha256[65];
+    char platform[32];
+    HvSigner signer; int has_signer;
+    SHArena *arena; ShJsonValue *sig;   /* parsed package.sig (may be NULL) */
+    const ShJsonValue *manifest;        /* points into sig, or NULL */
+} HvSigReport;
+int  hv_verify_decide(const HvConfig *c, const HvTrust *t, const char *pkg_dir, HvSigReport *r,
+                      HvErr *e);
+void hv_sigreport_free(HvSigReport *r);
+int  hv_elf_arch(const char *path, char *arch, size_t n, char *why, size_t wn);
+
+/* ── images ─────────────────────────────────────────────────────────────── */
+
+int hv_copy_plain(const char *src_root, const char *dst_root, const HvFileSet *only, HvErr *e);
+int hv_mkfs_ext4(const HvConfig *c, const char *tree, const char *img, const char *label,
+                 int size_mib, uid_t owner, HvErr *e);
+
+/* ── backend ────────────────────────────────────────────────────────────── */
+
+typedef struct { char name[16]; char host_path[512]; int read_only; } HvDrive;
+
+typedef struct {
+    char run_id[32]; char kind[8];          /* "run" | "build" */
+    char kernel[512], rootfs[512];
+    HvDrive drives[4]; int ndrives;
+    int vcpus, mem_mib, slot;
+    char guest_args[256];                   /* "hullvm.mode=run hullvm.port=8080 ..." */
+    char log_path[512];
+} HvVmSpec;
+
+typedef struct HvVm {
+    HvVmSpec spec;
+    char root[512];                         /* jail root / workdir */
+    uid_t uid; gid_t gid; int jailed;
+    pid_t pid; uint64_t starttime; int exited, exit_status;
+    int proc_port;                          /* process backend: app port */
+    char drive_paths[4][512];               /* process backend: drive dirs */
+} HvVm;
+
+typedef void (*HvConnectCb)(int fd, void *ud);   /* fd < 0 on failure */
+
+typedef struct HvBackend {
+    const char *name;
+    int  (*binary_supported)(const char *path, char *why, size_t n);
+    int  (*drive_from_tree)(const HvConfig *c, const char *tree, const char *out_base,
+                            const char *label, int ro, int size_mib, uid_t owner,
+                            char *path_out, size_t n, HvErr *e);
+    int  (*prepare)(const HvConfig *c, HvVm *vm, HvErr *e);
+    int  (*host_listen_path)(HvVm *vm, uint32_t port, char *out, size_t n);
+    int  (*prepare_listener)(HvVm *vm, const char *path);
+    int  (*start)(const HvConfig *c, HvVm *vm, HvErr *e);     /* fork/exec; pid set */
+    int  (*connect)(HvVm *vm, uint32_t port);                 /* blocking-free: returns a
+                                                                 nonblocking fd that is
+                                                                 connecting, or -1 */
+    int  (*connect_preamble)(HvVm *vm, uint32_t port, char *out, size_t n); /* bytes to send
+                                                                 first, 0 if none */
+    int  (*request_stop)(HvVm *vm);
+    int  (*kill)(HvVm *vm);
+    int  (*cleanup)(const HvConfig *c, HvVm *vm);
+    int  (*reap_stale)(const HvConfig *c, const ShJsonValue *meta);
+    int  (*meta_json)(HvVm *vm, ShJsonWriter *w);
+} HvBackend;
+
+const HvBackend *hv_backend_firecracker(void);
+const HvBackend *hv_backend_process(void);
+const HvBackend *hv_backend_select(const HvConfig *c, HvErr *e);
+
+/* ── event-loop plumbing ────────────────────────────────────────────────── */
+
+typedef struct HvRelay HvRelay;
+typedef void (*HvRelayDone)(HvRelay *r, void *ud);
+/* Splice a<->b until both directions end. Takes ownership of both fds.
+ * `pending`/`pending_len`: bytes to write to b first (copied). */
+HvRelay *hv_relay_start(KlEventCtx *ev, int a, int b, const char *pending, size_t pending_len,
+                        HvRelayDone done, void *ud);
+void hv_relay_abort(HvRelay *r);   /* close both now (RST where possible); done fires */
+
+typedef void (*HvChildFn)(pid_t pid, int status, void *ud);
+int  hv_children_init(KlEventCtx *ev);
+int  hv_children_watch(pid_t pid, HvChildFn fn, void *ud);
+
+/* SNI */
+int hv_parse_sni(const uint8_t *rec, size_t n, char host[254]);   /* 1 found, 0 none, -1 bad */
+
+/* ── broker / ingress ───────────────────────────────────────────────────── */
+
+typedef struct HvBroker HvBroker;
+typedef void (*HvEventFn)(void *ud, const char *json_object);    /* audit line */
+HvBroker *hv_broker_new(KlEventCtx *ev, KlThreadPool *pool, const HvConfig *c,
+                        const char *run_id, HvEventFn ev_fn, void *ud);
+int  hv_broker_listen(HvBroker *b, const char *path, HvErr *e);
+int  hv_broker_allow(HvBroker *b, const char *host, int ttl_s, uid_t by, char **grant_json);
+int  hv_broker_revoke(HvBroker *b, const char *host, uid_t by, char **grant_json);
+int  hv_broker_write_grants(HvBroker *b, ShJsonWriter *w);
+void hv_broker_close(HvBroker *b);   /* ends all grants, aborts streams, stops listening */
+void hv_broker_free(HvBroker *b);
+
+typedef struct HvIngress HvIngress;
+HvIngress *hv_ingress_new(KlEventCtx *ev, const HvBackend *be, HvVm *vm);
+int  hv_ingress_listen(HvIngress *in, int *port_out, HvErr *e);
+void hv_ingress_close(HvIngress *in);
+void hv_ingress_free(HvIngress *in);
+
+/* readiness: one HTTP probe over the guest ingress port; cb(ok) on the loop. */
+typedef void (*HvProbeCb)(int ok, void *ud);
+int hv_probe_start(KlEventCtx *ev, const HvBackend *be, HvVm *vm, int timeout_ms,
+                   HvProbeCb cb, void *ud);
+
+/* ── manager & api ──────────────────────────────────────────────────────── */
+
+typedef struct HvManager HvManager;
+HvManager *hv_manager_new(HvConfig *c, const HvBackend *be, KlHttpServer *srv,
+                          KlThreadPool *pool);
+int  hv_manager_recover(HvManager *m);
+void hv_manager_shutdown(HvManager *m);
+int  hv_api_register(KlHttpServer *srv, HvManager *m);
+
+#endif /* HV_H */

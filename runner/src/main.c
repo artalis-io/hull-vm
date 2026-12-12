@@ -1,0 +1,159 @@
+/*
+ * main.c - hull-vm-runner.
+ *
+ * usage: hull-vm-runner [--config PATH] [serve | check-config | version]
+ *        hull-vm-runner stage-worker dir|file PATH [--skip NAME]...   (internal)
+ *
+ *   serve         end what a previous runner left running (grants are never
+ *                 persisted, so none survive), then serve the local API on the
+ *                 configured Unix socket, or on a systemd-activated one
+ *   check-config  validate runner.json, trust.json, policy.json and the
+ *                 dependencies they name
+ *   version       print the version
+ *
+ * Exit status: the errors table (0 ok, 2 usage, 6 dependency, 11 priv, ...).
+ *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+#include "hv.h"
+
+#include <errno.h>
+#include <limits.h>
+#include <sys/stat.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#if defined(__APPLE__)
+#include <mach-o/dyld.h>
+#endif
+
+static int self_exe(char *out, size_t n, const char *argv0)
+{
+#if defined(__linux__)
+    ssize_t l = readlink("/proc/self/exe", out, n - 1);
+    if (l > 0) {
+        out[l] = 0;
+        return 0;
+    }
+#elif defined(__APPLE__)
+    char tmp[PATH_MAX];
+    uint32_t sz = sizeof tmp;
+    if (_NSGetExecutablePath(tmp, &sz) == 0 && realpath(tmp, out)) return 0;
+#endif
+    return realpath(argv0, out) ? 0 : -1;
+}
+
+static int fail(HvErr *e)
+{
+    fprintf(stderr, "hull-vm-runner: %s: %s\n", e->reason, e->detail);
+    return e->code ? (int)e->code : 1;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc >= 2 && !strcmp(argv[1], "stage-worker")) return hv_stage_worker_main(argc, argv);
+
+    const char *path = "/etc/hull-vm/runner.json";
+    const char *cmd = "serve";
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--config") && i + 1 < argc) {
+            path = argv[++i];
+        } else if (!strcmp(argv[i], "serve") || !strcmp(argv[i], "check-config") ||
+                   !strcmp(argv[i], "version")) {
+            cmd = argv[i];
+        } else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
+            printf("usage: hull-vm-runner [--config PATH] [serve | check-config | version]\n");
+            return 0;
+        } else {
+            fprintf(stderr, "hull-vm-runner: unknown argument %s\n", argv[i]);
+            return HV_USAGE;
+        }
+    }
+    if (!strcmp(cmd, "version")) {
+        printf("hull-vm-runner %s\n", HV_VERSION);
+        return 0;
+    }
+    static HvConfig cfg;
+    HvErr e = {0};
+    if (hv_config_load(&cfg, path, &e) != 0) return fail(&e);
+    if (self_exe(cfg.exe, sizeof cfg.exe, argv[0]) != 0) {
+        hv_err_set(&e, HV_FAILED, "self_exe", "cannot resolve this binary's path");
+        return fail(&e);
+    }
+    if (hv_config_preflight(&cfg, &e) != 0) return fail(&e);
+    const HvBackend *be = hv_backend_select(&cfg, &e);
+    if (!be) return fail(&e);
+    if (!strcmp(cmd, "check-config")) {
+        printf("{\"ok\":true,\"mode\":\"%s\",\"backend\":\"%s\",\"isolation\":\"%s\",\"socket\":\"%s\"}\n",
+               cfg.system ? "system" : "dev", be->name, cfg.vm.isolation, cfg.socket);
+        return 0;
+    }
+
+    signal(SIGPIPE, SIG_IGN);
+    umask(077);
+
+    KlHttpServer srv;
+    KlHttpServerConfig sc;
+    memset(&sc, 0, sizeof sc);
+    sc.max_connections = 256;
+    sc.read_timeout_ms = 30000;
+    sc.max_body_size = 8u << 20;
+    sc.install_signal_handlers = 1;
+    sc.drain_timeout_ms = 2000;
+    int act = kl_systemd_listen_fd();
+    if (act > 0) {
+        sc.listen_fd = act;
+    } else {
+        char dir[300];
+        snprintf(dir, sizeof dir, "%s", cfg.socket);
+        char *sl = strrchr(dir, '/');
+        if (sl) {
+            *sl = 0;
+            hv_mkdirs(dir, 0755);
+        }
+        sc.transport = KL_HTTP_SERVER_TRANSPORT_UNIX;
+        sc.unix_socket_path = cfg.socket;
+        sc.unix_socket_unlink = 1;
+        sc.unix_socket_mode = cfg.system ? 0660 : 0600;
+        sc.unix_socket_group = cfg.system ? cfg.socket_group : NULL;
+    }
+    if (kl_http_server_init(&srv, &sc) != 0) {
+        hv_err_set(&e, HV_FAILED, "listen", "cannot serve on %s: %s", cfg.socket,
+                   kl_strerror(srv.last_error));
+        return fail(&e);
+    }
+    KlEventCtx *ev = kl_http_server_event_ctx(&srv);
+    KlThreadPoolConfig tpc;
+    memset(&tpc, 0, sizeof tpc);
+    tpc.num_workers = 4;
+    tpc.queue_capacity = 64;
+    KlThreadPool *pool = kl_thread_pool_create(ev, &tpc);
+    if (!pool || hv_children_init(ev) != 0) {
+        hv_err_set(&e, HV_FAILED, "init", "cannot start the worker pool");
+        return fail(&e);
+    }
+    HvManager *m = hv_manager_new(&cfg, be, &srv, pool);
+    int aborted = hv_manager_recover(m);
+    if (aborted)
+        hv_log("ended runs left by a previous runner; their grants are gone", "\"runs\":%d", aborted);
+    if (hv_api_register(&srv, m) != 0) {
+        hv_err_set(&e, HV_FAILED, "routes", "cannot register the API");
+        return fail(&e);
+    }
+    hv_log("serving", "\"socket\":\"%s\",\"mode\":\"%s\",\"backend\":\"%s\",\"isolation\":\"%s\","
+                      "\"version\":\"%s\"",
+           act > 0 ? "(socket activation)" : cfg.socket, cfg.system ? "system" : "dev", be->name,
+           cfg.vm.isolation, HV_VERSION);
+    int run_rc = kl_http_server_run(&srv);
+    if (run_rc != 0) {
+        hv_log("the server stopped with an error", "\"error\":\"%s\"", kl_strerror(srv.last_error));
+    }
+    hv_log("shutting down: stopping runs", NULL);
+    hv_manager_shutdown(m);
+    kl_thread_pool_free(pool);
+    kl_http_server_free(&srv);
+    return run_rc != 0 ? HV_FAILED : 0;
+}

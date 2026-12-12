@@ -1,0 +1,2496 @@
+/*
+ * manager.c - stages, reviews, builds, runs and grants; and the local API.
+ *
+ * Review binding (docs/design.md §5):
+ *
+ *   review_digest = sha256({"artifact": A, "input": I | null, "policy": P,
+ *                           "signature": {"public_key", "signer", "status"}})
+ *
+ * At launch the runner recomputes every part from scratch on the exact tree
+ * that becomes the guest's package image: copy the staged package into the
+ * image tree and require the reviewed file set (artifact unchanged); decide
+ * signature and trust again with the CURRENT trust file (must be `trusted`);
+ * recompute the effective policy from the CURRENT policy file; require the
+ * same digest. Any difference refuses the launch (`review_stale`) before
+ * anything boots. The caller's original path is never reopened.
+ *
+ * Run lifecycle: starting -> ready -> stopping -> stopped | exited, or failed;
+ * after a runner restart, aborted. Every exit path takes one teardown:
+ * ingress closed, broker closed (every grant ended, every brokered stream
+ * aborted), VMM killed if alive; then, once the VMM is gone, jail and images
+ * removed, state persisted, waiters answered.
+ *
+ * Threading: this file runs on the Keel loop thread except the *_work
+ * functions, which run on the thread pool against their own job structs.
+ *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+#include "hv.h"
+
+#include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <grp.h>
+#include <pwd.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define BODY_MAX (8u << 20)
+#define STAGE_TTL_MS (3600u * 1000u)
+#define LOG_CHUNK 65536
+#define LOG_WAIT_MS 25000
+#define EGRESS_PORT 1080
+
+static const char *const SOURCE_SKIP[] = {".git", ".hull", "node_modules", "toolchain", NULL};
+
+/* ── replies (suspended requests) ───────────────────────────────────────── */
+
+typedef struct Reply {
+    KlAsyncOp op;              /* first: the op pointer is the reply */
+    KlHttpServer *srv;
+    int cancelled;
+    int status;
+    char *body;
+    struct Reply *next;        /* waiter lists */
+    /* log long-poll */
+    char run_id[32];
+    uint64_t offset;
+    uint64_t deadline_ms;
+} Reply;
+
+static void reply_on_resume(KlAsyncOp *op, void *ud)
+{
+    (void)ud;
+    Reply *r = (Reply *)op;
+    KlHttpResponse *res = kl_http_conn_response(op->conn);
+    kl_http_response_status(res, r->status);
+    kl_http_response_header(res, "Content-Type", "application/json");
+    kl_http_response_body_copy(res, r->body ? r->body : "{}", r->body ? strlen(r->body) : 2);
+    free(r->body);
+    free(r);
+}
+
+static void reply_on_cancel(KlAsyncOp *op, void *ud)
+{
+    (void)ud;
+    ((Reply *)op)->cancelled = 1;   /* the owner still holds it and frees on finish */
+}
+
+static Reply *reply_suspend(KlHttpServer *srv, KlHttpRequest *req)
+{
+    Reply *r = calloc(1, sizeof *r);
+    if (!r) return NULL;
+    r->srv = srv;
+    r->op.on_resume = reply_on_resume;
+    r->op.on_cancel = reply_on_cancel;
+    if (kl_async_suspend(srv, kl_http_request_conn(req), &r->op) != 0) {
+        free(r);
+        return NULL;
+    }
+    return r;
+}
+
+static void reply_finish(Reply *r, int status, char *body /* taken */)
+{
+    if (r->cancelled) {
+        free(body);
+        free(r);
+        return;
+    }
+    r->status = status;
+    r->body = body;
+    kl_async_complete(r->srv, &r->op);
+}
+
+static char *err_json(const HvErr *e)
+{
+    HvJson j;
+    hv_json_init(&j);
+    sh_json_write_object_start(&j.w);
+    sh_json_write_kv_bool(&j.w, "ok", false);
+    sh_json_write_kv_string(&j.w, "error", hv_code_name(e->code));
+    sh_json_write_kv_int(&j.w, "code", e->code);
+    sh_json_write_kv_string(&j.w, "reason", e->reason[0] ? e->reason : "failed");
+    sh_json_write_kv_string(&j.w, "detail", e->detail);
+    if (e->extra_json && *e->extra_json) {
+        hv_json_splice(&j.w, e->extra_json, strlen(e->extra_json));
+    }
+    sh_json_write_object_end(&j.w);
+    return hv_json_take(&j);
+}
+
+static void reply_err(Reply *r, HvErr *e)
+{
+    reply_finish(r, hv_code_http(e->code), err_json(e));
+    hv_err_clear(e);
+}
+
+static void respond(KlHttpResponse *res, int status, char *body /* taken */)
+{
+    kl_http_response_status(res, status);
+    kl_http_response_header(res, "Content-Type", "application/json");
+    kl_http_response_body_copy(res, body, strlen(body));
+    free(body);
+}
+
+static void respond_err(KlHttpResponse *res, HvErr *e)
+{
+    respond(res, hv_code_http(e->code), err_json(e));
+    hv_err_clear(e);
+}
+
+/* ── model ──────────────────────────────────────────────────────────────── */
+
+typedef struct Stage {
+    char id[32];
+    uid_t owner;
+    int is_package;
+    char dir[600], pkg[700];
+    HvFileSet files;
+    char artifact[72];
+    int has_input;
+    char input_name[256], input_sha[65];
+    int64_t input_size;
+    HvSigReport sig;
+    HvReview review;
+    char review_digest[72];
+    char *provenance;          /* JSON object */
+    char *ignored;             /* JSON array */
+    char *manifest_text;       /* JSON object (copy of the signed manifest) */
+    uint64_t created_ms;
+    struct Stage *next;
+} Stage;
+
+typedef struct Run {
+    char id[32];
+    uid_t owner;
+    char dir[600], log[700];
+    char status[16], reason[64];
+    double created, ready_at, ended_at;
+    int exit_code, has_exit;
+    char url[64];
+    char artifact[72], review_digest[72];
+    char *signer_json, *provenance, *effective, *manifest_text;
+    SHArena *manifest_arena;
+    ShJsonValue *manifest;
+    HvVm vm;
+    int vm_started, vm_gone;
+    HvBroker *broker;
+    HvIngress *ingress;
+    int slot;
+    int torn_down, finalized;
+    uint64_t boot_deadline;
+    int64_t probe_timer, kill_timer;
+    Reply *launch_reply;
+    Reply *end_waiters;
+    Reply *log_waiters;
+    struct Run *next;
+} Run;
+
+typedef struct Build {
+    char id[32];
+    uid_t owner;
+    char dir[600];
+    char source_stage[32], source_artifact[72];
+    HvFileSet files;           /* built package files (incl. package.sig) */
+    uint64_t created_ms;
+    struct Build *next;
+} Build;
+
+struct HvManager {
+    HvConfig *c;
+    const HvBackend *be;
+    KlHttpServer *srv;
+    KlEventCtx *ev;
+    KlThreadPool *pool;
+    Stage *stages;
+    Run *runs;
+    Build *builds;
+    unsigned char *slots;
+    int64_t log_tick;
+};
+
+static HvManager *g_m;
+
+static int alloc_slot(HvManager *m)
+{
+    for (int i = 0; i < m->c->vm.jail_uid_count; i++) {
+        if (!m->slots[i]) {
+            m->slots[i] = 1;
+            return i;
+        }
+    }
+    return -1;
+}
+
+static void free_slot(HvManager *m, int s)
+{
+    if (s >= 0 && s < m->c->vm.jail_uid_count) m->slots[s] = 0;
+}
+
+static Stage *find_stage(HvManager *m, const char *id, uid_t uid)
+{
+    for (Stage *s = m->stages; s; s = s->next)
+        if (!strcmp(s->id, id) && (s->owner == uid || uid == 0)) return s;
+    return NULL;
+}
+
+static Run *find_run(HvManager *m, const char *id, uid_t uid)
+{
+    for (Run *r = m->runs; r; r = r->next)
+        if (!strcmp(r->id, id) && (r->owner == uid || uid == 0)) return r;
+    return NULL;
+}
+
+static void stage_free(Stage *s)
+{
+    if (!s) return;
+    hv_files_free(&s->files);
+    hv_sigreport_free(&s->sig);
+    hv_review_free(&s->review);
+    free(s->provenance);
+    free(s->ignored);
+    free(s->manifest_text);
+    if (s->dir[0]) hv_rmtree(s->dir);
+    free(s);
+}
+
+static void gc_stages(HvManager *m)
+{
+    uint64_t now = hv_now_ms();
+    for (Stage **pp = &m->stages; *pp;) {
+        Stage *s = *pp;
+        if (now - s->created_ms > STAGE_TTL_MS) {
+            *pp = s->next;
+            stage_free(s);
+        } else {
+            pp = &s->next;
+        }
+    }
+}
+
+/* Build records (and their built/ files) expire like stages; a build that
+ * was signed has already become a stage of its own. */
+static void gc_builds(HvManager *m)
+{
+    uint64_t now = hv_now_ms();
+    for (Build **pp = &m->builds; *pp;) {
+        Build *b = *pp;
+        if (now - b->created_ms > STAGE_TTL_MS) {
+            *pp = b->next;
+            hv_rmtree(b->dir);
+            hv_files_free(&b->files);
+            free(b);
+        } else {
+            pp = &b->next;
+        }
+    }
+}
+
+/* ── JSON views ─────────────────────────────────────────────────────────── */
+
+static void write_raw(ShJsonWriter *w, const char *key, const char *raw)
+{
+    sh_json_write_key(w, key);
+    if (raw && *raw) sh_json_write_raw(w, raw, strlen(raw));
+    else sh_json_write_null(w);
+}
+
+static void write_signer(ShJsonWriter *w, const HvSigner *s)
+{
+    sh_json_write_object_start(w);
+    sh_json_write_kv_string(w, "kind", s->kind);
+    sh_json_write_kv_string(w, "name", s->name);
+    sh_json_write_kv_string(w, "public_key", s->public_key);
+    sh_json_write_object_end(w);
+}
+
+static char *signer_json(const HvSigReport *r)
+{
+    if (!r->has_signer) return hv_strdup("null");
+    HvJson j;
+    hv_json_init(&j);
+    write_signer(&j.w, &r->signer);
+    return hv_json_take(&j);
+}
+
+static void write_sig(ShJsonWriter *w, const HvSigReport *r)
+{
+    sh_json_write_object_start(w);
+    sh_json_write_kv_string(w, "status", r->status);
+    sh_json_write_kv_string(w, "reason", r->reason);
+    sh_json_write_key(w, "detail");
+    sh_json_write_array_start(w);
+    if (r->detail.p) hv_json_splice(w, r->detail.p, r->detail.len);
+    sh_json_write_array_end(w);
+    sh_json_write_key(w, "signer");
+    if (r->has_signer) write_signer(w, &r->signer);
+    else sh_json_write_null(w);
+    if (r->public_key[0]) sh_json_write_kv_string(w, "public_key", r->public_key);
+    else sh_json_write_kv_null(w, "public_key");
+    if (r->binary_sha256[0]) sh_json_write_kv_string(w, "binary_sha256", r->binary_sha256);
+    if (r->platform[0]) sh_json_write_kv_string(w, "platform", r->platform);
+    sh_json_write_kv_bool(w, "local_dev_signer", r->has_signer && !strcmp(r->signer.kind, "local-dev"));
+    sh_json_write_object_end(w);
+}
+
+static void review_digest_of(const Stage *s, char out[72])
+{
+    HvJson j;
+    hv_json_init(&j);
+    ShJsonWriter *w = &j.w;
+    sh_json_write_object_start(w);
+    sh_json_write_kv_string(w, "artifact", s->artifact);
+    sh_json_write_key(w, "input");
+    if (s->has_input) {
+        sh_json_write_object_start(w);
+        sh_json_write_kv_string(w, "name", s->input_name);
+        sh_json_write_kv_string(w, "sha256", s->input_sha);
+        sh_json_write_kv_int(w, "size", s->input_size);
+        sh_json_write_object_end(w);
+    } else {
+        sh_json_write_null(w);
+    }
+    sh_json_write_kv_string(w, "policy", s->review.policy_digest);
+    sh_json_write_key(w, "signature");
+    sh_json_write_object_start(w);
+    if (s->sig.public_key[0]) sh_json_write_kv_string(w, "public_key", s->sig.public_key);
+    else sh_json_write_kv_null(w, "public_key");
+    sh_json_write_key(w, "signer");
+    if (s->sig.has_signer) write_signer(w, &s->sig.signer);
+    else sh_json_write_null(w);
+    sh_json_write_kv_string(w, "status", s->sig.status);
+    sh_json_write_object_end(w);
+    sh_json_write_object_end(w);
+    char *t = hv_json_take(&j);
+    char hex[65];
+    hv_sha256_buf(t, strlen(t), hex);
+    free(t);
+    snprintf(out, 72, "sha256:%s", hex);
+}
+
+static const HvConfig *g_cfg_for_build_policy;
+
+static void write_build_policy(ShJsonWriter *w, const HvConfig *c)
+{
+    sh_json_write_object_start(w);
+    sh_json_write_key(w, "network");
+    sh_json_write_raw(w, "[]", 2);
+    sh_json_write_key(w, "grants");
+    sh_json_write_raw(w, "[]", 2);
+    sh_json_write_key(w, "host_directories");
+    sh_json_write_raw(w, "[]", 2);
+    sh_json_write_kv_int(w, "vcpus", c->vm.build_vcpus);
+    sh_json_write_kv_int(w, "mem_mib", c->vm.build_mem_mib);
+    sh_json_write_kv_int(w, "timeout_s", c->vm.build_timeout_s);
+    sh_json_write_object_end(w);
+}
+
+static void source_review_digest(Stage *s, const HvConfig *c)
+{
+    HvJson j;
+    hv_json_init(&j);
+    sh_json_write_object_start(&j.w);
+    sh_json_write_kv_string(&j.w, "build_of", s->artifact);
+    sh_json_write_key(&j.w, "build_policy");
+    write_build_policy(&j.w, c);
+    sh_json_write_object_end(&j.w);
+    char *t = hv_json_take(&j);
+    char hex[65];
+    hv_sha256_buf(t, strlen(t), hex);
+    free(t);
+    snprintf(s->review_digest, sizeof s->review_digest, "sha256:%s", hex);
+}
+
+static char *stage_json(HvManager *m, const Stage *s)
+{
+    HvJson j;
+    hv_json_init(&j);
+    ShJsonWriter *w = &j.w;
+    sh_json_write_object_start(w);
+    sh_json_write_kv_bool(w, "ok", true);
+    sh_json_write_kv_string(w, "stage_id", s->id);
+    sh_json_write_kv_string(w, "kind", s->is_package ? "package" : "source");
+    sh_json_write_kv_string(w, "artifact_digest", s->artifact);
+    sh_json_write_kv_int(w, "files", s->files.n);
+    write_raw(w, "ignored_files", s->ignored ? s->ignored : "[]");
+    sh_json_write_key(w, "input");
+    if (s->has_input) {
+        sh_json_write_object_start(w);
+        sh_json_write_kv_string(w, "name", s->input_name);
+        sh_json_write_kv_int(w, "size", s->input_size);
+        sh_json_write_kv_string(w, "sha256", s->input_sha);
+        sh_json_write_object_end(w);
+    } else {
+        sh_json_write_null(w);
+    }
+    sh_json_write_key(w, "signature");
+    if (s->is_package) write_sig(w, &s->sig);
+    else sh_json_write_null(w);
+    sh_json_write_key(w, "review");
+    sh_json_write_object_start(w);
+    if (s->is_package) {
+        write_raw(w, "permissions", s->review.permissions_json);
+        write_raw(w, "effective_policy", s->review.effective_json);
+        sh_json_write_kv_string(w, "policy_digest", s->review.policy_digest);
+        /* problems: the review's, plus signature / binary problems */
+        sh_json_write_key(w, "problems");
+        sh_json_write_array_start(w);
+        int launchable = 1;
+        if (strcmp(s->sig.status, "trusted")) {
+            char reason[64];
+            snprintf(reason, sizeof reason, "signature_%s", s->sig.status);
+            sh_json_write_object_start(w);
+            sh_json_write_kv_string(w, "reason", reason);
+            sh_json_write_kv_string(w, "detail", "launch requires a valid signature from a trusted "
+                                                 "signer; approval cannot override this");
+            sh_json_write_object_end(w);
+            launchable = 0;
+        }
+        if (!strcmp(s->sig.status, "trusted") || !strcmp(s->sig.status, "untrusted")) {
+            char why[256], app[800];
+            snprintf(app, sizeof app, "%s/app", s->pkg);
+            if (m->be->binary_supported(app, why, sizeof why) != 0) {
+                sh_json_write_object_start(w);
+                sh_json_write_kv_string(w, "reason", "binary_unsupported");
+                sh_json_write_kv_string(w, "detail", why);
+                sh_json_write_object_end(w);
+                launchable = 0;
+            }
+        }
+        const char *pj = s->review.problems_json;
+        if (pj && strlen(pj) > 2) {
+            hv_json_splice(w, pj + 1, strlen(pj) - 2);
+        }
+        if (s->review.problems) launchable = 0;
+        sh_json_write_array_end(w);
+        sh_json_write_kv_bool(w, "launchable", launchable);
+    } else {
+        sh_json_write_key(w, "build_policy");
+        write_build_policy(w, m->c);
+        sh_json_write_key(w, "build_permissions");
+        {
+            static const char bp[] = "[{\"kind\":\"build_network\",\"value\":\"none\",\"decision\":"
+                "\"none_requested\",\"note\":\"Hull's build needs no network; the build guest "
+                "has no route at all\"}]";
+            sh_json_write_raw(w, bp, sizeof bp - 1);
+        }
+        sh_json_write_kv_bool(w, "launchable", false);
+    }
+    sh_json_write_object_end(w);
+    sh_json_write_kv_string(w, "review_digest", s->review_digest);
+    write_raw(w, "provenance", s->provenance);
+    sh_json_write_object_end(w);
+    return hv_json_take(&j);
+}
+
+static void run_write(Run *r, ShJsonWriter *w, int with_backend, const HvBackend *be)
+{
+    sh_json_write_object_start(w);
+    sh_json_write_kv_string(w, "run_id", r->id);
+    sh_json_write_kv_string(w, "status", r->status);
+    sh_json_write_kv_string(w, "reason", r->reason);
+    sh_json_write_kv_int(w, "owner_uid", (int64_t)r->owner);
+    hv_json_kv_fixed(w, "created", r->created, 3);
+    if (r->ready_at > 0) hv_json_kv_fixed(w, "ready_at", r->ready_at, 3);
+    else sh_json_write_kv_null(w, "ready_at");
+    if (r->ended_at > 0) hv_json_kv_fixed(w, "ended_at", r->ended_at, 3);
+    else sh_json_write_kv_null(w, "ended_at");
+    if (r->has_exit) sh_json_write_kv_int(w, "exit_code", r->exit_code);
+    else sh_json_write_kv_null(w, "exit_code");
+    if (r->url[0]) sh_json_write_kv_string(w, "url", r->url);
+    else sh_json_write_kv_null(w, "url");
+    sh_json_write_kv_string(w, "artifact_digest", r->artifact);
+    sh_json_write_kv_string(w, "review_digest", r->review_digest);
+    write_raw(w, "signer", r->signer_json);
+    write_raw(w, "provenance", r->provenance);
+    write_raw(w, "effective_policy", r->effective);
+    sh_json_write_key(w, "grants");
+    hv_broker_write_grants(r->broker, w);
+    if (with_backend) {
+        sh_json_write_key(w, "backend");
+        if (r->vm_started) be->meta_json(&r->vm, w);
+        else sh_json_write_null(w);
+        sh_json_write_kv_int(w, "slot", r->slot);
+    }
+    sh_json_write_object_end(w);
+}
+
+static char *run_json(HvManager *m, Run *r)
+{
+    HvJson j;
+    hv_json_init(&j);
+    sh_json_write_object_start(&j.w);
+    sh_json_write_kv_bool(&j.w, "ok", true);
+    sh_json_write_key(&j.w, "run");
+    run_write(r, &j.w, 0, m->be);
+    sh_json_write_object_end(&j.w);
+    return hv_json_take(&j);
+}
+
+static void run_persist(HvManager *m, Run *r)
+{
+    HvJson j;
+    hv_json_init(&j);
+    run_write(r, &j.w, 1, m->be);
+    char *t = hv_json_take(&j);
+    char p[800];
+    snprintf(p, sizeof p, "%s/state.json", r->dir);
+    hv_write_file(p, t, strlen(t), 0600);
+    free(t);
+}
+
+static void run_event(void *ud, const char *json)
+{
+    Run *r = ud;
+    int fd = open(r->log, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0640);
+    if (fd < 0) return;
+    dprintf(fd, "hull-vm: %s\n", json);
+    close(fd);
+}
+
+static void run_eventf(Run *r, const char *event, const char *kv_fmt, ...)
+    __attribute__((format(printf, 3, 4)));
+static void run_eventf(Run *r, const char *event, const char *kv_fmt, ...)
+{
+    char kv[2048] = "";
+    if (kv_fmt) {
+        va_list ap;
+        va_start(ap, kv_fmt);
+        vsnprintf(kv, sizeof kv, kv_fmt, ap);
+        va_end(ap);
+    }
+    char line[2300];
+    snprintf(line, sizeof line, "{\"event\":\"%s\",\"run\":\"%s\",\"at\":%.3f%s%s}", event, r->id,
+             hv_wall(), kv[0] ? "," : "", kv);
+    run_event(r, line);
+}
+
+/* The last lines of a log file as a JSON array of strings. */
+static char *log_tail_json(const char *path, int lines)
+{
+    char *data = NULL;
+    size_t n = 0;
+    HvJson j;
+    hv_json_init(&j);
+    sh_json_write_array_start(&j.w);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd >= 0) {
+        off_t size = lseek(fd, 0, SEEK_END);
+        off_t from = size > 32768 ? size - 32768 : 0;
+        lseek(fd, from, SEEK_SET);
+        data = malloc((size_t)(size - from) + 1);
+        if (data) {
+            ssize_t r = read(fd, data, (size_t)(size - from));
+            n = r > 0 ? (size_t)r : 0;
+            data[n] = 0;
+        }
+        close(fd);
+    }
+    if (data) {
+        int count = 0;
+        size_t start = n;
+        while (start > 0 && count <= lines) {
+            start--;
+            if (data[start] == '\n' && start + 1 < n) count++;
+        }
+        if (count > lines) start++;
+        char *s = data + start;
+        while (*s) {
+            char *nl = strchr(s, '\n');
+            size_t l = nl ? (size_t)(nl - s) : strlen(s);
+            while (l && s[l - 1] == '\r') l--;
+            if (l) sh_json_write_string_n(&j.w, s, l);
+            if (!nl) break;
+            s = nl + 1;
+        }
+        free(data);
+    }
+    sh_json_write_array_end(&j.w);
+    return hv_json_take(&j);
+}
+
+/* ── jobs ───────────────────────────────────────────────────────────────── */
+
+static int submit(HvManager *m, void (*work)(void *), void (*done)(void *), void *job)
+{
+    KlWorkItem it = {work, done, NULL, job};
+    return kl_thread_pool_submit(m->pool, &it);
+}
+
+static void ensure_dirs(HvManager *m)
+{
+    const HvConfig *c = m->c;
+    char p[700];
+    hv_mkdirs(c->state_dir, 0711);
+    chmod(c->state_dir, 0711);
+    const char *subs[] = {"stages", "runs", "builds", "vms", "work", NULL};
+    const mode_t modes[] = {0711, 0711, 0711, 0711, 0711};   /* traverse only: the helper reaches files it was given */
+    for (int i = 0; subs[i]; i++) {
+        hv_state(c, p, sizeof p, subs[i], NULL);
+        hv_mkdirs(p, modes[i]);
+        chmod(p, modes[i]);
+    }
+}
+
+/* --- stage job --- */
+
+typedef struct {
+    HvManager *m;
+    Reply *reply;
+    uid_t uid;
+    gid_t gid;
+    char path[4096], input[4096];
+    char as[16];
+    Stage *st;
+    HvErr err;
+} StageJob;
+
+/* package: package.sig / hull.sig present, or an executable `app` (then the
+ * signature is reported missing); source: an entry file and no app binary,
+ * or `as` = "source". `as` = "package" never builds. */
+static void classify_prune(Stage *st, const char *as, HvErr *e)
+{
+    char p[800];
+    struct stat sb;
+    snprintf(p, sizeof p, "%s/package.sig", st->pkg);
+    int has_sig = lstat(p, &sb) == 0;
+    snprintf(p, sizeof p, "%s/hull.sig", st->pkg);
+    int has_legacy = lstat(p, &sb) == 0;
+    /* The staged copy is 0600 until sealed: the caller's executable bit
+     * travels in the file set. */
+    int ai = hv_files_find(&st->files, "app");
+    int has_app = ai >= 0 && st->files.f[ai].exec;
+    st->is_package = has_sig || has_legacy || has_app;
+    if (!strcmp(as, "source")) st->is_package = 0;
+    if (!strcmp(as, "package") && !st->is_package) {
+        hv_err_set(e, HV_USAGE, "not_a_package", "no package.sig and no app binary");
+        return;
+    }
+    if (!st->is_package) {
+        int src = 0;
+        const char *entries[] = {"app.ts", "app.js", "app.lua"};
+        for (int i = 0; i < 3; i++) {
+            snprintf(p, sizeof p, "%s/%s", st->pkg, entries[i]);
+            if (lstat(p, &sb) == 0 && S_ISREG(sb.st_mode)) src = 1;
+        }
+        if (!src)
+            hv_err_set(e, HV_USAGE, "not_a_hull_app",
+                       "neither package.sig (a package) nor app.ts / app.js / app.lua "
+                       "(a source tree)");
+    }
+}
+
+/* Keep exactly what the signature speaks for: package.sig, app, sig.files. */
+static void prune_to_signed(Stage *st)
+{
+    SHArena *a = NULL;
+    ShJsonValue *sig = NULL;
+    char p[800];
+    snprintf(p, sizeof p, "%s/package.sig", st->pkg);
+    char *text = NULL;
+    size_t n = 0;
+    if (hv_read_file(p, 4u << 20, &text, &n) == 0) {
+        sig = hv_json_parse(text, n, &a);
+        free(text);
+    }
+    const ShJsonValue *files = sig ? sh_json_get(sig, "files") : NULL;
+    HvJson ig;
+    hv_json_init(&ig);
+    sh_json_write_array_start(&ig.w);
+    HvFileSet keep = {0};
+    for (int i = 0; i < st->files.n; i++) {
+        const char *name = st->files.f[i].name;
+        int k = !strcmp(name, "package.sig") || !strcmp(name, "app") ||
+                (files && sh_json_type(files) == SH_JSON_OBJECT && sh_json_get(files, name));
+        if (k) {
+            if (keep.n == keep.cap) {
+                keep.cap = keep.cap ? keep.cap * 2 : 32;
+                keep.f = realloc(keep.f, (size_t)keep.cap * sizeof *keep.f);
+            }
+            keep.f[keep.n++] = st->files.f[i];
+        } else {
+            snprintf(p, sizeof p, "%s/%s", st->pkg, name);
+            unlink(p);
+            sh_json_write_string(&ig.w, name);
+            free(st->files.f[i].name);
+        }
+    }
+    free(st->files.f);
+    st->files = keep;
+    sh_json_write_array_end(&ig.w);
+    st->ignored = hv_json_take(&ig);
+    if (a) sh_arena_free(a);
+}
+
+static void evaluate_package(HvManager *m, Stage *st, HvErr *e)
+{
+    HvTrust t;
+    HvLocalPolicy lp;
+    if (hv_trust_load(m->c, &t, e) != 0) return;
+    if (hv_policy_load(m->c, &lp, e) != 0) return;
+    if (hv_verify_decide(m->c, &t, st->pkg, &st->sig, e) != 0) {
+        hv_policy_free(&lp);
+        return;
+    }
+    HvInputInfo in = {st->input_name, st->input_size, st->input_sha};
+    hv_review_build(st->sig.manifest, &lp, m->c, st->has_input ? &in : NULL, &st->review);
+    hv_policy_free(&lp);
+    if (st->sig.manifest) {
+        HvJson j;
+        hv_json_init(&j);
+        hv_json_write_value(&j.w, st->sig.manifest);
+        st->manifest_text = hv_json_take(&j);
+    } else {
+        st->manifest_text = hv_strdup("{}");
+    }
+    review_digest_of(st, st->review_digest);
+}
+
+static void stage_work(void *ud)
+{
+    StageJob *j = ud;
+    HvManager *m = j->m;
+    Stage *st = calloc(1, sizeof *st);
+    j->st = st;
+    hv_random_id("s-", st->id, sizeof st->id);
+    st->owner = j->uid;
+    st->created_ms = hv_now_ms();
+    hv_state(m->c, st->dir, sizeof st->dir, "stages", st->id);
+    snprintf(st->pkg, sizeof st->pkg, "%s/pkg", st->dir);
+    if (hv_mkdirs(st->dir, 0711) != 0) {
+        hv_err_set(&j->err, HV_FAILED, "stage_dir", "cannot create %s", st->dir);
+        return;
+    }
+    chmod(st->dir, 0711);
+    int drop = m->c->system && j->uid != geteuid();
+    if (hv_copy_in(m->c, j->path, 0, st->pkg, j->uid, j->gid, drop, SOURCE_SKIP, &st->files,
+                   &j->err) != 0)
+        return;
+    classify_prune(st, j->as, &j->err);
+    if (j->err.code) return;
+    if (st->is_package) prune_to_signed(st);
+    if (j->input[0]) {
+        char idir[700];
+        snprintf(idir, sizeof idir, "%s/input", st->dir);
+        HvFileSet in = {0};
+        if (hv_copy_in(m->c, j->input, 1, idir, j->uid, j->gid, drop, NULL, &in, &j->err) != 0)
+            return;
+        st->has_input = 1;
+        snprintf(st->input_name, sizeof st->input_name, "%s", in.f[0].name);
+        snprintf(st->input_sha, sizeof st->input_sha, "%s", in.f[0].sha256);
+        st->input_size = in.f[0].size;
+        hv_seal_tree(idir, &in, (gid_t)-1, 1, &j->err);
+        hv_files_free(&in);
+        if (j->err.code) return;
+    }
+    if (hv_seal_tree(st->pkg, &st->files, m->c->system ? m->c->helper_gid : (gid_t)-1, 0,
+                     &j->err) != 0)
+        return;
+    hv_files_digest(&st->files, st->artifact);
+    char prov[4400];
+    HvJson pj;
+    hv_json_init(&pj);
+    sh_json_write_object_start(&pj.w);
+    sh_json_write_kv_string(&pj.w, "origin", "caller");
+    sh_json_write_kv_string(&pj.w, "path", j->path);
+    sh_json_write_object_end(&pj.w);
+    st->provenance = hv_json_take(&pj);
+    (void)prov;
+    if (st->is_package) evaluate_package(m, st, &j->err);
+    else source_review_digest(st, m->c);
+}
+
+static void stage_done(void *ud)
+{
+    StageJob *j = ud;
+    HvManager *m = j->m;
+    if (j->err.code) {
+        stage_free(j->st);
+        reply_err(j->reply, &j->err);
+    } else {
+        j->st->next = m->stages;
+        m->stages = j->st;
+        reply_finish(j->reply, 200, stage_json(m, j->st));
+    }
+    free(j);
+}
+
+/* ── runs: teardown ─────────────────────────────────────────────────────── */
+
+static void answer_waiters(HvManager *m, Run *r)
+{
+    while (r->end_waiters) {
+        Reply *w = r->end_waiters;
+        r->end_waiters = w->next;
+        reply_finish(w, 200, run_json(m, r));
+    }
+}
+
+static void finalize(HvManager *m, Run *r)
+{
+    if (r->finalized) return;
+    r->finalized = 1;
+    if (r->kill_timer >= 0) kl_timer_cancel(m->ev, r->kill_timer);
+    r->kill_timer = -1;
+    if (r->vm_started) m->be->cleanup(m->c, &r->vm);
+    const char *names[] = {"pkg", "data", "input", "pkg.ext4", "data.ext4", "input.ext4",
+                           "pkg-tree", "private", NULL};
+    for (int i = 0; names[i]; i++) {
+        char p[800];
+        snprintf(p, sizeof p, "%s/%s", r->dir, names[i]);
+        struct stat sb;
+        if (lstat(p, &sb) == 0) {
+            if (S_ISDIR(sb.st_mode)) hv_rmtree(p);
+            else unlink(p);
+        }
+    }
+    free_slot(m, r->slot);
+    r->slot = -1;
+    if (!strcmp(r->status, "starting") || !strcmp(r->status, "ready")) {
+        snprintf(r->status, sizeof r->status, "%s", r->ready_at > 0 ? "exited" : "failed");
+        if (!r->reason[0]) snprintf(r->reason, sizeof r->reason, "guest_exited");
+    } else if (!strcmp(r->status, "stopping")) {
+        snprintf(r->status, sizeof r->status, "stopped");
+    }
+    r->ended_at = hv_wall();
+    r->url[0] = 0;
+    run_eventf(r, "teardown", "\"status\":\"%s\"", r->status);
+    run_persist(m, r);
+    answer_waiters(m, r);
+}
+
+static void on_kill_timeout(void *ud)
+{
+    Run *r = ud;
+    r->kill_timer = -1;
+    /* The VMM did not report its exit after SIGKILL: finish anyway. */
+    finalize(g_m, r);
+}
+
+/* Close every way in and out, end every grant, stop the VMM. */
+static void teardown(HvManager *m, Run *r, const char *why)
+{
+    if (r->torn_down) return;
+    r->torn_down = 1;
+    if (why && !r->reason[0]) snprintf(r->reason, sizeof r->reason, "%s", why);
+    if (r->probe_timer >= 0) kl_timer_cancel(m->ev, r->probe_timer);
+    r->probe_timer = -1;
+    if (r->ingress) hv_ingress_close(r->ingress);
+    if (r->broker) hv_broker_close(r->broker);
+    r->url[0] = 0;
+    if (r->vm_started && !r->vm_gone) {
+        m->be->kill(&r->vm);
+        r->kill_timer = kl_timer_add(m->ev, 10000, on_kill_timeout, r);
+        return;          /* finalize when the child exit is seen */
+    }
+    finalize(m, r);
+}
+
+static void fail_launch(HvManager *m, Run *r, HvErr *e)
+{
+    snprintf(r->status, sizeof r->status, "failed");
+    snprintf(r->reason, sizeof r->reason, "%s", e->reason);
+    run_eventf(r, "launch_failed", "\"reason\":\"%s\"", e->reason);
+    teardown(m, r, e->reason);
+    if (r->launch_reply) {
+        char *tail = log_tail_json(r->log, 40);
+        char extra[160];
+        snprintf(extra, sizeof extra, "\"run_id\":\"%s\",\"log_tail\":", r->id);
+        HvBuf b = {0};
+        hv_buf_str(&b, extra);
+        hv_buf_str(&b, tail);
+        free(tail);
+        hv_err_extra(e, b.p);
+        hv_buf_free(&b);
+        reply_err(r->launch_reply, e);
+        r->launch_reply = NULL;
+    } else {
+        hv_err_clear(e);
+    }
+}
+
+static void on_vm_exit(pid_t pid, int status, void *ud)
+{
+    (void)pid;
+    Run *r = ud;
+    HvManager *m = g_m;
+    r->vm_gone = 1;
+    r->vm.exited = 1;
+    r->has_exit = 1;
+    r->exit_code = status < 0 ? -1 : (WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status));
+    run_eventf(r, "vmm_exited", "\"code\":%d", r->exit_code);
+    if (!strcmp(r->status, "starting") && r->launch_reply) {
+        HvErr e = {0};
+        hv_err_set(&e, HV_UNHEALTHY, "guest_exited_during_startup",
+                   "the guest stopped before its HTTP service was ready (VMM exit %d)", r->exit_code);
+        fail_launch(m, r, &e);
+    }
+    if (!r->torn_down) teardown(m, r, "guest_exited");
+    finalize(m, r);
+}
+
+/* ── runs: readiness ────────────────────────────────────────────────────── */
+
+static void probe_again(void *ud);
+
+static void on_probe(int ok, void *ud)
+{
+    Run *r = ud;
+    HvManager *m = g_m;
+    if (r->torn_down || strcmp(r->status, "starting")) return;
+    if (!ok) {
+        if (hv_now_ms() > r->boot_deadline) {
+            HvErr e = {0};
+            hv_err_set(&e, HV_TIMEOUT, "readiness_timeout",
+                       "the guest's HTTP service did not answer within %ds", m->c->vm.boot_timeout_s);
+            fail_launch(m, r, &e);
+            return;
+        }
+        r->probe_timer = kl_timer_add(m->ev, 500, probe_again, r);
+        return;
+    }
+    HvErr e = {0};
+    r->ingress = hv_ingress_new(m->ev, m->be, &r->vm);
+    int port = 0;
+    if (!r->ingress || hv_ingress_listen(r->ingress, &port, &e) != 0) {
+        if (!e.code) hv_err_set(&e, HV_FAILED, "ingress", "cannot publish the guest service");
+        fail_launch(m, r, &e);
+        return;
+    }
+    snprintf(r->url, sizeof r->url, "http://127.0.0.1:%d/", port);
+    snprintf(r->status, sizeof r->status, "ready");
+    r->ready_at = hv_wall();
+    run_eventf(r, "ready", "\"url\":\"%s\"", r->url);
+    run_persist(m, r);
+    if (r->launch_reply) {
+        reply_finish(r->launch_reply, 200, run_json(m, r));
+        r->launch_reply = NULL;
+    }
+}
+
+static void probe_again(void *ud)
+{
+    Run *r = ud;
+    r->probe_timer = -1;
+    if (r->torn_down) return;
+    hv_probe_start(g_m->ev, g_m->be, &r->vm, 2000, on_probe, r);
+}
+
+/* ── runs: launch ───────────────────────────────────────────────────────── */
+
+typedef struct {
+    HvManager *m;
+    Run *r;
+    Stage *st;                 /* read-only from the worker */
+    char approved[72];
+    HvFileSet files;           /* copy of the staged set */
+    HvSigReport sig;
+    HvReview review;
+    char digest[72];
+    HvDrive drives[3];
+    int ndrives;
+    HvErr err;
+} LaunchJob;
+
+static void launch_work(void *ud)
+{
+    LaunchJob *j = ud;
+    HvManager *m = j->m;
+    Run *r = j->r;
+    Stage *st = j->st;
+    HvErr *e = &j->err;
+    char tree[800], got[72];
+    /* 1. The image tree, and the reviewed file set on it. */
+    snprintf(tree, sizeof tree, "%s/pkg-tree", r->dir);
+    if (hv_copy_plain(st->pkg, tree, &j->files, e) != 0) return;
+    if (hv_rehash(tree, &j->files, got, e) != 0) return;
+    if (strcmp(got, st->artifact)) {
+        hv_err_set(e, HV_VERIFY, "artifact_changed", "the staged artifact changed");
+        return;
+    }
+    /* 2. Signature and trust again, on that tree, with the current trust file. */
+    HvTrust t;
+    if (hv_trust_load(m->c, &t, e) != 0) return;
+    if (hv_verify_decide(m->c, &t, tree, &j->sig, e) != 0) return;
+    if (strcmp(j->sig.status, "trusted")) {
+        hv_err_set(e, HV_VERIFY, "signature_refused", "launch refused: the signature is %s (%s)",
+                   j->sig.status, j->sig.reason);
+        return;
+    }
+    if (st->has_input) {
+        char ip[800], h[65];
+        snprintf(ip, sizeof ip, "%s/input/%s", st->dir, st->input_name);
+        if (hv_sha256_file(ip, h, NULL) != 0 || strcmp(h, st->input_sha)) {
+            hv_err_set(e, HV_VERIFY, "artifact_changed", "the staged input changed");
+            return;
+        }
+    }
+    /* 3-4. Current policy; the whole review must be the approved one. */
+    HvLocalPolicy lp;
+    if (hv_policy_load(m->c, &lp, e) != 0) return;
+    HvInputInfo in = {st->input_name, st->input_size, st->input_sha};
+    hv_review_build(j->sig.manifest, &lp, m->c, st->has_input ? &in : NULL, &j->review);
+    hv_policy_free(&lp);
+    Stage tmp = *st;
+    tmp.sig = j->sig;
+    tmp.review = j->review;
+    review_digest_of(&tmp, j->digest);
+    if (strcmp(j->digest, j->approved)) {
+        hv_err_set(e, HV_REFUSED, "review_stale",
+                   "the artifact, signer or effective policy changed since the review; "
+                   "review it again");
+        char extra[200];
+        snprintf(extra, sizeof extra, "\"approved\":\"%s\",\"current\":\"%s\"", j->approved, j->digest);
+        hv_err_extra(e, extra);
+        return;
+    }
+    if (j->review.problems || !j->review.workload_http) {
+        hv_err_set(e, HV_REFUSED, "not_launchable", "the review lists problems: %s",
+                   j->review.problems_json);
+        return;
+    }
+    char why[256], app[900];
+    snprintf(app, sizeof app, "%s/app", tree);
+    if (m->be->binary_supported(app, why, sizeof why) != 0) {
+        hv_err_set(e, HV_REFUSED, "binary_unsupported", "%s", why);
+        return;
+    }
+    /* Drives: the package (plus the trusted key for --verify-sig), a fresh data
+     * volume, and the input file in a private tree. */
+    char sp[900];
+    snprintf(sp, sizeof sp, "%s/signer.pub", tree);
+    char key[70];
+    snprintf(key, sizeof key, "%s\n", j->sig.public_key);
+    chmod(tree, 0755);
+    if (hv_write_file(sp, key, strlen(key), 0444) != 0) {
+        hv_err_set(e, HV_FAILED, "image_tree", "cannot write signer.pub");
+        return;
+    }
+    chmod(tree, 0555);
+    int64_t bytes = 0;
+    for (int i = 0; i < j->files.n; i++) bytes += j->files.f[i].size;
+    int pkg_mib = (int)(bytes * 5 / 4 / (1 << 20)) + 32;
+    char base[800];
+    snprintf(base, sizeof base, "%s/pkg", r->dir);
+    j->drives[0] = (HvDrive){"pkg", "", 1};
+    if (m->be->drive_from_tree(m->c, tree, base, "pkg", 1, pkg_mib, 0, j->drives[0].host_path,
+                               sizeof j->drives[0].host_path, e) != 0)
+        return;
+    snprintf(base, sizeof base, "%s/data", r->dir);
+    j->drives[1] = (HvDrive){"data", "", 0};
+    if (m->be->drive_from_tree(m->c, NULL, base, "data", 0, m->c->vm.data_mib, 1000,
+                               j->drives[1].host_path, sizeof j->drives[1].host_path, e) != 0)
+        return;
+    j->ndrives = 2;
+    if (st->has_input) {
+        char priv[800], itree[900], src[900];
+        snprintf(priv, sizeof priv, "%s/private", r->dir);
+        hv_mkdirs(priv, 0700);
+        snprintf(itree, sizeof itree, "%s/input-tree", priv);
+        snprintf(src, sizeof src, "%s/input", st->dir);
+        HvFileSet one = {0};
+        HvFile f = {.name = st->input_name, .size = st->input_size, .exec = 0};
+        snprintf(f.sha256, sizeof f.sha256, "%s", st->input_sha);
+        one.f = &f;
+        one.n = 1;
+        if (hv_copy_plain(src, itree, &one, e) != 0) return;
+        snprintf(base, sizeof base, "%s/input", priv);
+        j->drives[2] = (HvDrive){"input", "", 1};
+        int in_mib = (int)(st->input_size * 5 / 4 / (1 << 20)) + 16;
+        if (m->be->drive_from_tree(m->c, itree, base, "input", 1, in_mib, 0,
+                                   j->drives[2].host_path, sizeof j->drives[2].host_path, e) != 0)
+            return;
+        j->ndrives = 3;
+        hv_rmtree(itree);
+    }
+    hv_rmtree(tree);
+}
+
+static void launch_done(void *ud)
+{
+    LaunchJob *j = ud;
+    HvManager *m = j->m;
+    Run *r = j->r;
+    HvErr *e = &j->err;
+    if (e->code) {
+        fail_launch(m, r, e);
+        goto out;
+    }
+    free(r->effective);
+    r->effective = hv_strdup(j->review.effective_json);
+    free(r->signer_json);
+    r->signer_json = signer_json(&j->sig);
+    run_eventf(r, "verified", "\"signer\":%s,\"artifact\":\"%s\",\"policy\":\"%s\"", r->signer_json,
+               r->artifact, j->review.policy_digest);
+    /* VM spec */
+    r->slot = alloc_slot(m);
+    if (r->slot < 0) {
+        hv_err_set(e, HV_BUSY, "no_slots", "no free VM slots");
+        fail_launch(m, r, e);
+        goto out;
+    }
+    HvVmSpec *sp = &r->vm.spec;
+    snprintf(sp->run_id, sizeof sp->run_id, "%s", r->id);
+    snprintf(sp->kind, sizeof sp->kind, "run");
+    snprintf(sp->kernel, sizeof sp->kernel, "%s", m->c->vm.kernel);
+    snprintf(sp->rootfs, sizeof sp->rootfs, "%s", m->c->vm.rootfs);
+    for (int i = 0; i < j->ndrives; i++) sp->drives[i] = j->drives[i];
+    sp->ndrives = j->ndrives;
+    sp->vcpus = m->c->vm.vcpus;
+    sp->mem_mib = m->c->vm.mem_mib;
+    sp->slot = r->slot;
+    snprintf(sp->guest_args, sizeof sp->guest_args,
+             "hullvm.mode=run hullvm.port=8080 hullvm.ingress=80 hullvm.egress=%d hullvm.input=%d",
+             EGRESS_PORT, j->ndrives == 3 ? 1 : 0);
+    snprintf(sp->log_path, sizeof sp->log_path, "%s", r->log);
+    if (m->be->prepare(m->c, &r->vm, e) != 0) {
+        r->vm_started = 1;      /* so cleanup removes what prepare made */
+        r->vm_gone = 1;
+        fail_launch(m, r, e);
+        goto out;
+    }
+    /* The broker endpoint exists before the guest boots. */
+    r->broker = hv_broker_new(m->ev, m->pool, m->c, r->id, run_event, r);
+    char bpath[700];
+    m->be->host_listen_path(&r->vm, EGRESS_PORT, bpath, sizeof bpath);
+    if (!r->broker || hv_broker_listen(r->broker, bpath, e) != 0 ||
+        m->be->prepare_listener(&r->vm, bpath) != 0) {
+        if (!e->code) hv_err_set(e, HV_FAILED, "broker", "cannot prepare the broker endpoint");
+        r->vm_started = 1;
+        r->vm_gone = 1;
+        fail_launch(m, r, e);
+        goto out;
+    }
+    if (m->be->start(m->c, &r->vm, e) != 0) {
+        r->vm_started = 1;
+        r->vm_gone = 1;
+        fail_launch(m, r, e);
+        goto out;
+    }
+    r->vm_started = 1;
+    hv_children_watch(r->vm.pid, on_vm_exit, r);
+    run_eventf(r, "vmm_started", "\"pid\":%d,\"backend\":\"%s\"", (int)r->vm.pid, m->be->name);
+    run_persist(m, r);
+    r->boot_deadline = hv_now_ms() + (uint64_t)m->c->vm.boot_timeout_s * 1000u;
+    r->probe_timer = kl_timer_add(m->ev, 300, probe_again, r);
+out:
+    hv_files_free(&j->files);
+    hv_sigreport_free(&j->sig);
+    hv_review_free(&j->review);
+    free(j);
+}
+
+static Run *run_new(HvManager *m, Stage *st, uid_t owner)
+{
+    Run *r = calloc(1, sizeof *r);
+    if (!r) return NULL;
+    hv_random_id("r-", r->id, sizeof r->id);
+    r->owner = owner;
+    r->slot = -1;
+    r->probe_timer = r->kill_timer = -1;
+    hv_state(m->c, r->dir, sizeof r->dir, "runs", r->id);
+    hv_mkdirs(r->dir, 0711);
+    chmod(r->dir, 0711);
+    snprintf(r->log, sizeof r->log, "%s/run.log", r->dir);
+    snprintf(r->status, sizeof r->status, "starting");
+    r->created = hv_wall();
+    snprintf(r->artifact, sizeof r->artifact, "%s", st->artifact);
+    snprintf(r->review_digest, sizeof r->review_digest, "%s", st->review_digest);
+    r->signer_json = signer_json(&st->sig);
+    r->provenance = hv_strdup(st->provenance);
+    r->effective = hv_strdup(st->review.effective_json);
+    r->manifest_text = hv_strdup(st->manifest_text ? st->manifest_text : "{}");
+    r->manifest = hv_json_parse(r->manifest_text, strlen(r->manifest_text), &r->manifest_arena);
+    r->next = m->runs;
+    m->runs = r;
+    return r;
+}
+
+/* ── builds ─────────────────────────────────────────────────────────────── */
+
+typedef struct {
+    HvManager *m;
+    Reply *reply;
+    Stage *st;
+    uid_t uid;
+    char id[32], dir[600];
+    int phase;                 /* 0 prep, 1 extract */
+    HvVm vm;
+    int slot, vm_started;
+    int64_t timer;
+    HvFileSet built;
+    char *sig_text, *result_text;
+    HvErr err;
+} BuildJob;
+
+static void build_fail(BuildJob *b, int keep_dir);
+
+static void build_prep_work(void *ud)
+{
+    BuildJob *b = ud;
+    HvManager *m = b->m;
+    HvErr *e = &b->err;
+    char tree[700], got[72], base[700];
+    snprintf(tree, sizeof tree, "%s/src-tree", b->dir);
+    if (hv_copy_plain(b->st->pkg, tree, &b->st->files, e) != 0) return;
+    if (hv_rehash(tree, &b->st->files, got, e) != 0) return;
+    int64_t bytes = 0;
+    for (int i = 0; i < b->st->files.n; i++) bytes += b->st->files.f[i].size;
+    HvDrive *d = b->vm.spec.drives;
+    snprintf(base, sizeof base, "%s/src", b->dir);
+    d[0] = (HvDrive){"src", "", 1};
+    if (m->be->drive_from_tree(m->c, tree, base, "src", 1, (int)(bytes * 5 / 4 / (1 << 20)) + 32, 0,
+                               d[0].host_path, sizeof d[0].host_path, e) != 0)
+        return;
+    snprintf(base, sizeof base, "%s/out", b->dir);
+    d[1] = (HvDrive){"out", "", 0};
+    if (m->be->drive_from_tree(m->c, NULL, base, "out", 0, 1024, 1000, d[1].host_path,
+                               sizeof d[1].host_path, e) != 0)
+        return;
+    b->vm.spec.ndrives = 2;
+}
+
+static void build_extract_work(void *ud)
+{
+    BuildJob *b = ud;
+    HvManager *m = b->m;
+    HvErr *e = &b->err;
+    char out[800], pkg[900], built[800];
+    /* The output volume is guest-controlled: read it as the helper uid. */
+    if (!strcmp(m->be->name, "process")) {
+        snprintf(out, sizeof out, "%s", b->vm.drive_paths[1]);
+    } else {
+        snprintf(out, sizeof out, "%s/out-tree", b->dir);
+        hv_mkdirs(out, 0700);
+        /* Out of the jail first: the helper cannot traverse the jail, and the
+         * image must be read by the helper, never by root. */
+        char jimg[700], img[700];
+        snprintf(jimg, sizeof jimg, "%s/out.ext4", b->vm.root);
+        snprintf(img, sizeof img, "%s/out.ext4", b->dir);
+        if (hv_move_file(jimg, img) != 0) {
+            hv_err_set(e, HV_FAILED, "build_extract", "cannot move the build output image");
+            return;
+        }
+        if (m->c->system) {
+            if (chown(out, m->c->helper_uid, m->c->helper_gid) != 0 ||
+                chown(img, m->c->helper_uid, m->c->helper_gid) != 0) {
+                hv_err_set(e, HV_FAILED, "build_extract", "cannot hand the output to the helper");
+                return;
+            }
+        }
+        for (int i = 0; i < 2; i++) {
+            char cmd[1100];
+            if (i == 0) snprintf(cmd, sizeof cmd, "rdump /pkg %s", out);
+            else snprintf(cmd, sizeof cmd, "dump /result.json %s/result.json", out);
+            const char *argv[] = {m->c->vm.debugfs, "-R", cmd, img, NULL};
+            HvSpawn s = {.argv = argv, .cwd = out, .uid = m->c->helper_uid, .gid = m->c->helper_gid,
+                         .drop = m->c->system, .timeout_s = 300, .out_max = 4096, .stdout_fd = -1};
+            int st = 0;
+            char *o = NULL;
+            size_t n = 0;
+            if (hv_run(&s, &st, &o, &n) != 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+                hv_err_set(e, HV_FAILED, "build_extract", "debugfs: %s", o ? o : "did not run");
+                free(o);
+                return;
+            }
+            free(o);
+        }
+    }
+    if (strcmp(m->be->name, "process")) {
+        /* debugfs reports a failure to open an image on stderr with status 0. */
+        char pk[900];
+        struct stat sb;
+        snprintf(pk, sizeof pk, "%s/pkg", out);
+        if (lstat(pk, &sb) != 0 || !S_ISDIR(sb.st_mode)) {
+            hv_err_set(e, HV_FAILED, "build_extract", "the build output could not be read");
+            return;
+        }
+    }
+    char rp[900];
+    snprintf(rp, sizeof rp, "%s/result.json", out);
+    size_t n = 0;
+    if (hv_read_file(rp, 65536, &b->result_text, &n) != 0) {
+        hv_err_set(e, HV_FAILED, "build_failed", "the build guest reported no result");
+        return;
+    }
+    if (!strstr(b->result_text, "\"status\":\"ok\"")) {
+        hv_err_set(e, HV_FAILED, "build_failed", "hull build failed in the build guest: %s",
+                   b->result_text);
+        return;
+    }
+    snprintf(pkg, sizeof pkg, "%s/pkg", out);
+    snprintf(built, sizeof built, "%s/built", b->dir);
+    /* The stage worker reads guest output as the helper uid too. */
+    if (hv_copy_in(m->c, pkg, 0, built, m->c->helper_uid, m->c->helper_gid,
+                   m->c->system && m->c->helper_uid != geteuid(), NULL, &b->built, e) != 0)
+        return;
+    char sp[900];
+    snprintf(sp, sizeof sp, "%s/package.sig", built);
+    if (hv_read_file(sp, 4u << 20, &b->sig_text, &n) != 0) {
+        hv_err_set(e, HV_FAILED, "build_unsigned", "the build produced no package.sig");
+        return;
+    }
+    /* Binding: the ephemeral package.sig must describe the built binary and
+     * exactly the staged sources before a developer key will sign it. */
+    SHArena *a = NULL;
+    ShJsonValue *sig = hv_json_parse(b->sig_text, n, &a);
+    const char *bh = sig ? hv_json_str(sig, "binary_hash") : NULL;
+    char app[900], h[65];
+    snprintf(app, sizeof app, "%s/app", built);
+    if (!bh || hv_sha256_file(app, h, NULL) != 0 || strcasecmp(h, bh)) {
+        hv_err_set(e, HV_VERIFY, "build_binding", "binary_hash does not match the built app");
+        goto done;
+    }
+    const ShJsonValue *files = sh_json_get(sig, "files"), *gen = sh_json_get(sig, "generated");
+    for (size_t i = 0; files && sh_json_type(files) == SH_JSON_OBJECT && i < files->u.object_val.count; i++) {
+        const char *name = files->u.object_val.members[i].key;
+        const char *want = sh_json_as_string(files->u.object_val.members[i].value, "");
+        const ShJsonValue *g = (gen && sh_json_type(gen) == SH_JSON_OBJECT) ? sh_json_get(gen, name) : NULL;
+        if (g) {
+            want = hv_json_str(g, "source");
+            if (!want) continue;      /* exists only in the binary */
+        }
+        int k = hv_files_find(&b->st->files, name);
+        if (k < 0 || strcasecmp(b->st->files.f[k].sha256, want)) {
+            hv_err_set(e, HV_VERIFY, "build_binding",
+                       "the build signed %s with a hash that is not the staged source's", name);
+            goto done;
+        }
+    }
+done:
+    if (a) sh_arena_free(a);
+}
+
+static void build_vm_exit(pid_t pid, int status, void *ud);
+
+static void build_timeout(void *ud)
+{
+    BuildJob *b = ud;
+    b->timer = -1;
+    hv_err_set(&b->err, HV_TIMEOUT, "build_timeout", "the build guest did not finish in %ds",
+               b->m->c->vm.build_timeout_s);
+    b->m->be->kill(&b->vm);
+}
+
+static void build_extract_done(void *ud);
+
+static void build_prep_done(void *ud)
+{
+    BuildJob *b = ud;
+    HvManager *m = b->m;
+    if (b->err.code) {
+        build_fail(b, 0);
+        return;
+    }
+    b->slot = alloc_slot(m);
+    if (b->slot < 0) {
+        hv_err_set(&b->err, HV_BUSY, "no_slots", "no free VM slots");
+        build_fail(b, 0);
+        return;
+    }
+    HvVmSpec *sp = &b->vm.spec;
+    snprintf(sp->run_id, sizeof sp->run_id, "%s", b->id);
+    snprintf(sp->kind, sizeof sp->kind, "build");
+    snprintf(sp->kernel, sizeof sp->kernel, "%s", m->c->vm.kernel);
+    snprintf(sp->rootfs, sizeof sp->rootfs, "%s", m->c->vm.build_rootfs);
+    sp->vcpus = m->c->vm.build_vcpus;
+    sp->mem_mib = m->c->vm.build_mem_mib;
+    sp->slot = b->slot;
+    snprintf(sp->guest_args, sizeof sp->guest_args, "hullvm.mode=build");
+    snprintf(sp->log_path, sizeof sp->log_path, "%s/build.log", b->dir);
+    if (m->be->prepare(m->c, &b->vm, &b->err) != 0 || m->be->start(m->c, &b->vm, &b->err) != 0) {
+        b->vm_started = 1;
+        build_fail(b, 0);
+        return;
+    }
+    b->vm_started = 1;
+    hv_children_watch(b->vm.pid, build_vm_exit, b);
+    b->timer = kl_timer_add(m->ev, (uint64_t)m->c->vm.build_timeout_s * 1000u, build_timeout, b);
+}
+
+static void build_vm_exit(pid_t pid, int status, void *ud)
+{
+    (void)pid;
+    (void)status;
+    BuildJob *b = ud;
+    b->vm.exited = 1;
+    if (b->timer >= 0) kl_timer_cancel(b->m->ev, b->timer);
+    b->timer = -1;
+    if (b->err.code) {
+        build_fail(b, 0);
+        return;
+    }
+    if (submit(b->m, build_extract_work, build_extract_done, b) != 0) {
+        hv_err_set(&b->err, HV_BUSY, "busy", "the runner is busy");
+        build_fail(b, 0);
+    }
+}
+
+static void build_cleanup_vm(BuildJob *b)
+{
+    if (b->vm_started) b->m->be->cleanup(b->m->c, &b->vm);
+    b->vm_started = 0;
+    if (b->slot >= 0) free_slot(b->m, b->slot);
+    b->slot = -1;
+}
+
+static void build_fail(BuildJob *b, int keep_dir)
+{
+    char p[700];
+    snprintf(p, sizeof p, "%s/build.log", b->dir);
+    char *tail = log_tail_json(p, 40);
+    HvBuf x = {0};
+    hv_buf_str(&x, "\"log_tail\":");
+    hv_buf_str(&x, tail);
+    free(tail);
+    hv_err_extra(&b->err, x.p);
+    hv_buf_free(&x);
+    build_cleanup_vm(b);
+    reply_err(b->reply, &b->err);
+    if (!keep_dir) hv_rmtree(b->dir);
+    hv_files_free(&b->built);
+    free(b->sig_text);
+    free(b->result_text);
+    free(b);
+}
+
+/* Everything but built/ (and the log): the source tree and images, and the
+ * extracted output, once the built files are staged. */
+static void build_remove_intermediates(const char *dir)
+{
+    const char *names[] = {"src-tree", "src", "src.ext4", "out", "out.ext4", "out-tree", NULL};
+    for (int i = 0; names[i]; i++) {
+        char p[800];
+        struct stat sb;
+        snprintf(p, sizeof p, "%s/%s", dir, names[i]);
+        if (lstat(p, &sb) != 0) continue;
+        if (S_ISDIR(sb.st_mode)) hv_rmtree(p);
+        else unlink(p);
+    }
+}
+
+static void build_extract_done(void *ud)
+{
+    BuildJob *b = ud;
+    HvManager *m = b->m;
+    build_cleanup_vm(b);
+    build_remove_intermediates(b->dir);
+    if (b->err.code) {
+        build_fail(b, 0);
+        return;
+    }
+    Build *rec = calloc(1, sizeof *rec);
+    snprintf(rec->id, sizeof rec->id, "%s", b->id);
+    rec->owner = b->uid;
+    snprintf(rec->dir, sizeof rec->dir, "%s", b->dir);
+    snprintf(rec->source_stage, sizeof rec->source_stage, "%s", b->st->id);
+    snprintf(rec->source_artifact, sizeof rec->source_artifact, "%s", b->st->artifact);
+    rec->files = b->built;
+    memset(&b->built, 0, sizeof b->built);
+    rec->created_ms = hv_now_ms();
+    rec->next = m->builds;
+    m->builds = rec;
+    char logp[700];
+    snprintf(logp, sizeof logp, "%s/build.log", b->dir);
+    char *tail = log_tail_json(logp, 20);
+    HvBuf o = {0};
+    hv_buf_fmt(&o, "{\"ok\":true,\"build_id\":\"%s\",\"source_artifact\":\"%s\","
+                   "\"unsigned_signature_document\":", rec->id, rec->source_artifact);
+    hv_buf_str(&o, b->sig_text);
+    hv_buf_str(&o, ",\"result\":");
+    hv_buf_str(&o, b->result_text);
+    hv_buf_str(&o, ",\"log_tail\":");
+    hv_buf_str(&o, tail);
+    hv_buf_str(&o, "}");
+    free(tail);
+    reply_finish(b->reply, 200, hv_buf_take(&o));
+    free(b->sig_text);
+    free(b->result_text);
+    free(b);
+}
+
+/* --- sign a build: the developer-signed package.sig becomes a new stage --- */
+
+static int json_equal(const ShJsonValue *a, const ShJsonValue *b, const char *const *skip);
+
+static int json_equal(const ShJsonValue *a, const ShJsonValue *b, const char *const *skip)
+{
+    if (!a || !b) return a == b;
+    if (sh_json_type(a) != sh_json_type(b)) return 0;
+    switch (sh_json_type(a)) {
+    case SH_JSON_NULL: return 1;
+    case SH_JSON_BOOL: return a->u.bool_val == b->u.bool_val;
+    case SH_JSON_NUMBER: return a->u.num_val == b->u.num_val;
+    case SH_JSON_STRING:
+        return a->u.string_val.len == b->u.string_val.len &&
+               !memcmp(a->u.string_val.str, b->u.string_val.str, a->u.string_val.len);
+    case SH_JSON_ARRAY:
+        if (a->u.array_val.count != b->u.array_val.count) return 0;
+        for (size_t i = 0; i < a->u.array_val.count; i++)
+            if (!json_equal(a->u.array_val.items[i], b->u.array_val.items[i], NULL)) return 0;
+        return 1;
+    case SH_JSON_OBJECT: {
+        size_t ca = 0, cb = 0;
+        for (size_t i = 0; i < a->u.object_val.count; i++) {
+            const char *k = a->u.object_val.members[i].key;
+            int sk = 0;
+            for (const char *const *s = skip; s && *s; s++) if (!strcmp(*s, k)) sk = 1;
+            if (sk) continue;
+            ca++;
+            if (!json_equal(a->u.object_val.members[i].value, sh_json_get(b, k), NULL)) return 0;
+        }
+        for (size_t i = 0; i < b->u.object_val.count; i++) {
+            const char *k = b->u.object_val.members[i].key;
+            int sk = 0;
+            for (const char *const *s = skip; s && *s; s++) if (!strcmp(*s, k)) sk = 1;
+            if (!sk) cb++;
+        }
+        return ca == cb;
+    }
+    }
+    return 0;
+}
+
+typedef struct {
+    HvManager *m;
+    Reply *reply;
+    Build *b;
+    uid_t uid;
+    char *sig_text;
+    Stage *st;
+    HvErr err;
+} SignJob;
+
+static void sign_work(void *ud)
+{
+    SignJob *j = ud;
+    HvManager *m = j->m;
+    HvErr *e = &j->err;
+    char built[700], p[900];
+    snprintf(built, sizeof built, "%s/built", j->b->dir);
+    snprintf(p, sizeof p, "%s/package.sig", built);
+    char *old_text = NULL;
+    size_t on = 0;
+    SHArena *a1 = NULL, *a2 = NULL;
+    ShJsonValue *old = NULL, *nw = NULL;
+    if (hv_read_file(p, 4u << 20, &old_text, &on) == 0) old = hv_json_parse(old_text, on, &a1);
+    free(old_text);
+    nw = hv_json_parse(j->sig_text, strlen(j->sig_text), &a2);
+    static const char *const top_skip[] = {"signature", "public_key", "platform", NULL};
+    static const char *const plat_skip[] = {"signature", "public_key", NULL};
+    if (!old || !nw || sh_json_type(nw) != SH_JSON_OBJECT) {
+        hv_err_set(e, HV_USAGE, "bad_signature_document", "package.sig is not a JSON object");
+        goto out;
+    }
+    if (!json_equal(old, nw, top_skip) ||
+        !json_equal(sh_json_get(old, "platform"), sh_json_get(nw, "platform"), plat_skip)) {
+        hv_err_set(e, HV_REFUSED, "signature_changes_content",
+                   "the signed document changes more than the signatures and keys");
+        goto out;
+    }
+    Stage *st = calloc(1, sizeof *st);
+    j->st = st;
+    hv_random_id("s-", st->id, sizeof st->id);
+    st->owner = j->uid;
+    st->is_package = 1;
+    st->created_ms = hv_now_ms();
+    hv_state(m->c, st->dir, sizeof st->dir, "stages", st->id);
+    snprintf(st->pkg, sizeof st->pkg, "%s/pkg", st->dir);
+    hv_mkdirs(st->pkg, 0700);
+    chmod(st->dir, 0711);
+    HvFileSet set = {0};
+    for (int i = 0; i < j->b->files.n; i++) {
+        const char *name = j->b->files.f[i].name;
+        if (!strcmp(name, "package.sig")) continue;
+        char s[900], d[900];
+        snprintf(s, sizeof s, "%s/%s", built, name);
+        snprintf(d, sizeof d, "%s/%s", st->pkg, name);
+        char dir[900];
+        snprintf(dir, sizeof dir, "%s", d);
+        char *sl = strrchr(dir, '/');
+        if (sl) { *sl = 0; hv_mkdirs(dir, 0700); }
+        HvFileSet one = {.f = &j->b->files.f[i], .n = 1};
+        (void)one;
+        char *data = NULL;
+        size_t dn = 0;
+        if (hv_read_file(s, 1u << 30, &data, &dn) != 0 ||
+            hv_write_file(d, data, dn, j->b->files.f[i].exec ? 0500 : 0400) != 0) {
+            free(data);
+            hv_err_set(e, HV_FAILED, "sign_assemble", "cannot copy %s", name);
+            goto out;
+        }
+        free(data);
+    }
+    snprintf(p, sizeof p, "%s/package.sig", st->pkg);
+    if (hv_write_file(p, j->sig_text, strlen(j->sig_text), 0400) != 0) {
+        hv_err_set(e, HV_FAILED, "sign_assemble", "cannot write package.sig");
+        goto out;
+    }
+    /* Re-hash what we assembled into the stage's file set. */
+    for (int i = 0; i < j->b->files.n; i++) {
+        HvFile *nf;
+        if (set.n == set.cap) {
+            set.cap = set.cap ? set.cap * 2 : 32;
+            set.f = realloc(set.f, (size_t)set.cap * sizeof *set.f);
+        }
+        nf = &set.f[set.n++];
+        memset(nf, 0, sizeof *nf);
+        nf->name = hv_strdup(j->b->files.f[i].name);
+        nf->exec = j->b->files.f[i].exec;
+        char fp[900];
+        snprintf(fp, sizeof fp, "%s/%s", st->pkg, nf->name);
+        uint64_t sz = 0;
+        hv_sha256_file(fp, nf->sha256, &sz);
+        nf->size = (int64_t)sz;
+    }
+    hv_files_sort(&set);
+    st->files = set;
+    prune_to_signed(st);
+    if (hv_seal_tree(st->pkg, &st->files, m->c->system ? m->c->helper_gid : (gid_t)-1, 0, e) != 0)
+        goto out;
+    hv_files_digest(&st->files, st->artifact);
+    HvJson pj;
+    hv_json_init(&pj);
+    sh_json_write_object_start(&pj.w);
+    sh_json_write_kv_string(&pj.w, "origin", "local_build");
+    sh_json_write_kv_string(&pj.w, "build_id", j->b->id);
+    sh_json_write_kv_string(&pj.w, "source_stage", j->b->source_stage);
+    sh_json_write_kv_string(&pj.w, "source_artifact", j->b->source_artifact);
+    sh_json_write_kv_string(&pj.w, "note", "built from source in a disposable build guest and "
+                            "signed on this host; no claim about upstream provenance");
+    sh_json_write_object_end(&pj.w);
+    st->provenance = hv_json_take(&pj);
+    evaluate_package(m, st, e);
+out:
+    if (a1) sh_arena_free(a1);
+    if (a2) sh_arena_free(a2);
+}
+
+static void sign_done(void *ud)
+{
+    SignJob *j = ud;
+    HvManager *m = j->m;
+    if (j->err.code) {
+        stage_free(j->st);
+        reply_err(j->reply, &j->err);
+    } else {
+        j->st->next = m->stages;
+        m->stages = j->st;
+        reply_finish(j->reply, 200, stage_json(m, j->st));
+    }
+    free(j->sig_text);
+    free(j);
+}
+
+/* ── logs (long-poll) ───────────────────────────────────────────────────── */
+
+static char *log_chunk_json(const char *path, uint64_t off, int ended, uint64_t *next)
+{
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    char *buf = malloc(LOG_CHUNK + 1);
+    ssize_t n = 0;
+    if (fd >= 0 && buf) {
+        n = pread(fd, buf, LOG_CHUNK, (off_t)off);
+        if (n < 0) n = 0;
+    }
+    if (fd >= 0) close(fd);
+    /* Hand back whole UTF-8 sequences only. */
+    size_t keep = (size_t)n;
+    while (keep > 0 && ((unsigned char)buf[keep - 1] & 0xC0) == 0x80) keep--;
+    if (keep > 0 && (unsigned char)buf[keep - 1] >= 0xC0) keep--;
+    else if (keep < (size_t)n && keep > 0) keep = (size_t)n;
+    if ((size_t)n < LOG_CHUNK) keep = (size_t)n;
+    /* The guest's serial console ends lines with CR LF: drop the CRs; any
+     * other control byte becomes '?' (the CLI escapes what is left). */
+    size_t w = 0;
+    for (size_t i = 0; i < keep; i++) {
+        if (buf[i] == '\r') continue;
+        buf[w++] = ((unsigned char)buf[i] < 0x20 && buf[i] != '\n' && buf[i] != '\t') ? '?' : buf[i];
+    }
+    size_t consumed = keep;
+    keep = w;
+    *next = off + consumed;
+    HvJson j;
+    hv_json_init(&j);
+    sh_json_write_object_start(&j.w);
+    sh_json_write_kv_bool(&j.w, "ok", true);
+    sh_json_write_key(&j.w, "data");
+    sh_json_write_string_n(&j.w, buf ? buf : "", keep);
+    sh_json_write_kv_int(&j.w, "next_offset", (int64_t)*next);
+    sh_json_write_kv_bool(&j.w, "ended", ended && consumed == 0);
+    sh_json_write_object_end(&j.w);
+    free(buf);
+    return hv_json_take(&j);
+}
+
+static void log_tick(void *ud);
+
+static void log_service(HvManager *m)
+{
+    int any = 0;
+    uint64_t now = hv_now_ms();
+    for (Run *r = m->runs; r; r = r->next) {
+        Reply **pp = &r->log_waiters;
+        while (*pp) {
+            Reply *w = *pp;
+            struct stat st;
+            uint64_t size = stat(r->log, &st) == 0 ? (uint64_t)st.st_size : 0;
+            int ended = r->finalized;
+            if (w->cancelled || size > w->offset || ended || now >= w->deadline_ms) {
+                *pp = w->next;
+                uint64_t next;
+                reply_finish(w, 200, log_chunk_json(r->log, w->offset, ended, &next));
+            } else {
+                pp = &w->next;
+                any = 1;
+            }
+        }
+    }
+    if (any && m->log_tick < 0) m->log_tick = kl_timer_add(m->ev, 250, log_tick, m);
+}
+
+static void log_tick(void *ud)
+{
+    HvManager *m = ud;
+    m->log_tick = -1;
+    log_service(m);
+}
+
+/* ── ended runs on disk (from this or an earlier runner) ────────────────── */
+
+static char *read_state(HvManager *m, const char *id, uid_t uid, HvErr *e)
+{
+    char p[800];
+    if (!hv_safe_relname(id) || strchr(id, '/')) {
+        hv_err_set(e, HV_NOT_FOUND, "run_not_found", "no such run");
+        return NULL;
+    }
+    hv_state(m->c, p, sizeof p, "runs", id);
+    strncat(p, "/state.json", sizeof p - strlen(p) - 1);
+    char *t = NULL;
+    size_t n = 0;
+    if (hv_read_file(p, 1u << 20, &t, &n) != 0) {
+        hv_err_set(e, HV_NOT_FOUND, "run_not_found", "no such run");
+        return NULL;
+    }
+    SHArena *a = NULL;
+    ShJsonValue *v = hv_json_parse(t, n, &a);
+    int owner = v ? sh_json_as_int(sh_json_get(v, "owner_uid"), -1) : -1;
+    if (a) sh_arena_free(a);
+    if (!v || (owner != (int)uid && uid != 0)) {
+        free(t);
+        hv_err_set(e, HV_NOT_FOUND, "run_not_found", "no such run");
+        return NULL;
+    }
+    return t;
+}
+
+/* ── API ────────────────────────────────────────────────────────────────── */
+
+typedef struct {
+    uid_t uid;
+    gid_t gid;
+} Caller;
+
+static int authorize(HvManager *m, KlHttpRequest *req, Caller *c, HvErr *e)
+{
+    KlPeerCred pc;
+    if (kl_http_request_peer_cred(req, &pc) != 0) {
+        hv_err_set(e, HV_PRIV, "no_peer_credentials", "the caller's identity is unavailable");
+        return -1;
+    }
+    c->uid = (uid_t)pc.uid;
+    c->gid = (gid_t)pc.gid;
+    if (!m->c->system) {
+        if (c->uid != getuid()) {
+            hv_err_set(e, HV_PRIV, "not_owner", "this dev runner serves uid %d only", (int)getuid());
+            return -1;
+        }
+        return 0;
+    }
+    if (c->uid == 0) return 0;
+    struct group *g = getgrnam(m->c->socket_group);
+    struct passwd *pw = getpwuid(c->uid);
+    if (g && pw) {
+        gid_t groups[256];
+        int n = 256;
+#if defined(__APPLE__)
+        if (getgrouplist(pw->pw_name, (int)c->gid, (int *)groups, &n) == 0)
+#else
+        if (getgrouplist(pw->pw_name, c->gid, groups, &n) >= 0)
+#endif
+            for (int i = 0; i < n; i++)
+                if (groups[i] == g->gr_gid) return 0;
+    }
+    hv_err_set(e, HV_PRIV, "not_authorized", "uid %d is not in group %s", (int)c->uid,
+               m->c->socket_group);
+    return -1;
+}
+
+static ShJsonValue *body_json(KlHttpRequest *req, SHArena **a, HvErr *e)
+{
+    KlHttpBufReader *br = (KlHttpBufReader *)req->body_reader;
+    *a = NULL;
+    ShJsonValue *v = (br && br->len) ? hv_json_parse(br->data, br->len, a) : NULL;
+    if (!v || sh_json_type(v) != SH_JSON_OBJECT) {
+        if (*a) sh_arena_free(*a);
+        *a = NULL;
+        hv_err_set(e, HV_USAGE, "bad_json", "the request body must be a JSON object");
+        return NULL;
+    }
+    return v;
+}
+
+static const char *field(const ShJsonValue *o, const char *k, int required, HvErr *e)
+{
+    const char *s = hv_json_str(o, k);
+    if (!s && required) {
+        hv_err_set(e, HV_USAGE, "bad_field", "%s must be a string", k);
+        return NULL;
+    }
+    if (s && (strlen(s) > 4000 || !*s)) {
+        hv_err_set(e, HV_USAGE, "bad_field", "%s is empty or too long", k);
+        return NULL;
+    }
+    return s;
+}
+
+static void param(KlHttpRequest *req, const char *name, char *out, size_t n)
+{
+    size_t l = 0;
+    const char *v = kl_http_request_param(req, name, &l);
+    if (!v || l >= n) l = 0;
+    if (v) memcpy(out, v, l);
+    out[l] = 0;
+}
+
+static int query_int(KlHttpRequest *req, const char *key, long long def)
+{
+    if (!req->query) return (int)def;
+    char q[512];
+    size_t l = req->query_len < sizeof q - 1 ? req->query_len : sizeof q - 1;
+    memcpy(q, req->query, l);
+    q[l] = 0;
+    size_t kl = strlen(key);
+    for (char *t = strtok(q, "&"); t; t = strtok(NULL, "&"))
+        if (!strncmp(t, key, kl) && t[kl] == '=') return (int)strtoll(t + kl + 1, NULL, 10);
+    return (int)def;
+}
+
+static void h_health(KlHttpRequest *req, KlHttpResponse *res, void *ud)
+{
+    (void)ud;
+    HvManager *m = g_m;
+    HvErr e = {0};
+    Caller c;
+    if (authorize(m, req, &c, &e) != 0) return respond_err(res, &e);
+    HvBuf b = {0};
+    hv_buf_fmt(&b, "{\"ok\":true,\"version\":\"%s\",\"mode\":\"%s\",\"backend\":\"%s\","
+                   "\"isolation\":\"%s\",\"uid\":%d}", HV_VERSION, m->c->system ? "system" : "dev",
+               m->be->name, m->c->vm.isolation, (int)c.uid);
+    respond(res, 200, hv_buf_take(&b));
+}
+
+static void h_stage(KlHttpRequest *req, KlHttpResponse *res, void *ud)
+{
+    (void)ud;
+    HvManager *m = g_m;
+    HvErr e = {0};
+    Caller c;
+    SHArena *a = NULL;
+    if (authorize(m, req, &c, &e) != 0) return respond_err(res, &e);
+    ShJsonValue *v = body_json(req, &a, &e);
+    const char *path = v ? field(v, "path", 1, &e) : NULL;
+    const char *input = v && !e.code ? field(v, "input", 0, &e) : NULL;
+    const char *as = v && !e.code ? field(v, "as", 0, &e) : NULL;
+    if (!e.code && as && strcmp(as, "auto") && strcmp(as, "package") && strcmp(as, "source"))
+        hv_err_set(&e, HV_USAGE, "bad_field", "as must be auto, package or source");
+    if (e.code) {
+        if (a) sh_arena_free(a);
+        return respond_err(res, &e);
+    }
+    gc_stages(m);
+    gc_builds(m);
+    StageJob *j = calloc(1, sizeof *j);
+    j->m = m;
+    j->uid = c.uid;
+    j->gid = c.gid;
+    snprintf(j->path, sizeof j->path, "%s", path);
+    if (input) snprintf(j->input, sizeof j->input, "%s", input);
+    snprintf(j->as, sizeof j->as, "%s", as ? as : "auto");
+    sh_arena_free(a);
+    j->reply = reply_suspend(m->srv, req);
+    if (!j->reply) {
+        free(j);
+        hv_err_set(&e, HV_FAILED, "suspend", "cannot suspend the request");
+        return respond_err(res, &e);
+    }
+    if (submit(m, stage_work, stage_done, j) != 0) {
+        hv_err_set(&j->err, HV_BUSY, "busy", "the runner is busy; retry");
+        reply_err(j->reply, &j->err);
+        free(j);
+    }
+}
+
+static void h_stage_get(KlHttpRequest *req, KlHttpResponse *res, void *ud)
+{
+    (void)ud;
+    HvManager *m = g_m;
+    HvErr e = {0};
+    Caller c;
+    if (authorize(m, req, &c, &e) != 0) return respond_err(res, &e);
+    char id[40];
+    param(req, "id", id, sizeof id);
+    Stage *s = find_stage(m, id, c.uid);
+    if (!s) {
+        hv_err_set(&e, HV_NOT_FOUND, "stage_not_found", "no such stage");
+        return respond_err(res, &e);
+    }
+    respond(res, 200, stage_json(m, s));
+}
+
+static void h_build(KlHttpRequest *req, KlHttpResponse *res, void *ud)
+{
+    (void)ud;
+    HvManager *m = g_m;
+    HvErr e = {0};
+    Caller c;
+    SHArena *a = NULL;
+    if (authorize(m, req, &c, &e) != 0) return respond_err(res, &e);
+    ShJsonValue *v = body_json(req, &a, &e);
+    const char *sid = v ? field(v, "stage_id", 1, &e) : NULL;
+    const char *rd = v && !e.code ? field(v, "review_digest", 1, &e) : NULL;
+    Stage *st = e.code ? NULL : find_stage(m, sid, c.uid);
+    if (!e.code && !st) hv_err_set(&e, HV_NOT_FOUND, "stage_not_found", "no such stage");
+    if (!e.code && st->is_package)
+        hv_err_set(&e, HV_USAGE, "not_source", "stage %s is a package, not a source tree", sid);
+    if (!e.code && strcmp(rd, st->review_digest))
+        hv_err_set(&e, HV_REFUSED, "review_stale", "the build review changed; review it again");
+    if (a) sh_arena_free(a);
+    if (e.code) return respond_err(res, &e);
+    BuildJob *b = calloc(1, sizeof *b);
+    b->m = m;
+    b->st = st;
+    b->uid = c.uid;
+    b->slot = -1;
+    b->timer = -1;
+    hv_random_id("b-", b->id, sizeof b->id);
+    hv_state(m->c, b->dir, sizeof b->dir, "builds", b->id);
+    hv_mkdirs(b->dir, 0711);
+    chmod(b->dir, 0711);
+    b->reply = reply_suspend(m->srv, req);
+    if (!b->reply || submit(m, build_prep_work, build_prep_done, b) != 0) {
+        hv_err_set(&e, HV_BUSY, "busy", "the runner is busy; retry");
+        if (b->reply) reply_err(b->reply, &e); else respond_err(res, &e);
+        hv_rmtree(b->dir);
+        free(b);
+    }
+}
+
+static void h_build_sign(KlHttpRequest *req, KlHttpResponse *res, void *ud)
+{
+    (void)ud;
+    HvManager *m = g_m;
+    HvErr e = {0};
+    Caller c;
+    SHArena *a = NULL;
+    if (authorize(m, req, &c, &e) != 0) return respond_err(res, &e);
+    char id[40];
+    param(req, "id", id, sizeof id);
+    Build *b = NULL;
+    for (Build *x = m->builds; x; x = x->next)
+        if (!strcmp(x->id, id) && (x->owner == c.uid || c.uid == 0)) b = x;
+    if (!b) {
+        hv_err_set(&e, HV_NOT_FOUND, "build_not_found", "no such build");
+        return respond_err(res, &e);
+    }
+    ShJsonValue *v = body_json(req, &a, &e);
+    const ShJsonValue *ps = v ? sh_json_get(v, "package_sig") : NULL;
+    if (!e.code && (!ps || sh_json_type(ps) != SH_JSON_STRING || ps->u.string_val.len > (4u << 20)))
+        hv_err_set(&e, HV_USAGE, "bad_field", "package_sig must be the signed package.sig text");
+    if (e.code) {
+        if (a) sh_arena_free(a);
+        return respond_err(res, &e);
+    }
+    SignJob *j = calloc(1, sizeof *j);
+    j->m = m;
+    j->b = b;
+    j->uid = c.uid;
+    j->sig_text = strndup(ps->u.string_val.str, ps->u.string_val.len);
+    sh_arena_free(a);
+    j->reply = reply_suspend(m->srv, req);
+    if (!j->reply || submit(m, sign_work, sign_done, j) != 0) {
+        hv_err_set(&e, HV_BUSY, "busy", "the runner is busy; retry");
+        if (j->reply) reply_err(j->reply, &e); else respond_err(res, &e);
+        free(j->sig_text);
+        free(j);
+    }
+}
+
+static void h_run_create(KlHttpRequest *req, KlHttpResponse *res, void *ud)
+{
+    (void)ud;
+    HvManager *m = g_m;
+    HvErr e = {0};
+    Caller c;
+    SHArena *a = NULL;
+    if (authorize(m, req, &c, &e) != 0) return respond_err(res, &e);
+    ShJsonValue *v = body_json(req, &a, &e);
+    const char *sid = v ? field(v, "stage_id", 1, &e) : NULL;
+    const char *rd = v && !e.code ? field(v, "review_digest", 1, &e) : NULL;
+    Stage *st = e.code ? NULL : find_stage(m, sid, c.uid);
+    if (!e.code && !st) hv_err_set(&e, HV_NOT_FOUND, "stage_not_found", "no such stage");
+    if (!e.code && !st->is_package) hv_err_set(&e, HV_USAGE, "not_package", "build the source first");
+    if (!e.code && strcmp(rd, st->review_digest)) {
+        hv_err_set(&e, HV_REFUSED, "review_stale",
+                   "this is not the review that was approved; review again");
+        char x[200];
+        snprintf(x, sizeof x, "\"approved\":\"%s\",\"current\":\"%s\"", rd, st->review_digest);
+        hv_err_extra(&e, x);
+    }
+    char approved[72] = "";
+    if (!e.code) snprintf(approved, sizeof approved, "%s", rd);
+    if (a) sh_arena_free(a);
+    if (e.code) return respond_err(res, &e);
+    Run *r = run_new(m, st, c.uid);
+    LaunchJob *j = calloc(1, sizeof *j);
+    j->m = m;
+    j->r = r;
+    j->st = st;
+    snprintf(j->approved, sizeof j->approved, "%s", approved);
+    for (int i = 0; i < st->files.n; i++) {
+        if (j->files.n == j->files.cap) {
+            j->files.cap = j->files.cap ? j->files.cap * 2 : 32;
+            j->files.f = realloc(j->files.f, (size_t)j->files.cap * sizeof *j->files.f);
+        }
+        j->files.f[j->files.n] = st->files.f[i];
+        j->files.f[j->files.n++].name = hv_strdup(st->files.f[i].name);
+    }
+    run_eventf(r, "launch", "\"artifact\":\"%s\",\"review\":\"%s\"", st->artifact, approved);
+    r->launch_reply = reply_suspend(m->srv, req);
+    if (!r->launch_reply || submit(m, launch_work, launch_done, j) != 0) {
+        hv_err_set(&e, HV_BUSY, "busy", "the runner is busy; retry");
+        hv_files_free(&j->files);
+        free(j);
+        fail_launch(m, r, &e);
+    }
+}
+
+static void h_runs(KlHttpRequest *req, KlHttpResponse *res, void *ud)
+{
+    (void)ud;
+    HvManager *m = g_m;
+    HvErr e = {0};
+    Caller c;
+    if (authorize(m, req, &c, &e) != 0) return respond_err(res, &e);
+    HvJson j;
+    hv_json_init(&j);
+    sh_json_write_object_start(&j.w);
+    sh_json_write_kv_bool(&j.w, "ok", true);
+    sh_json_write_key(&j.w, "runs");
+    sh_json_write_array_start(&j.w);
+    for (Run *r = m->runs; r; r = r->next) {
+        if (r->owner != c.uid && c.uid != 0) continue;
+        sh_json_write_object_start(&j.w);
+        sh_json_write_kv_string(&j.w, "run_id", r->id);
+        sh_json_write_kv_string(&j.w, "status", r->status);
+        sh_json_write_kv_string(&j.w, "reason", r->reason);
+        if (r->url[0]) sh_json_write_kv_string(&j.w, "url", r->url);
+        else sh_json_write_kv_null(&j.w, "url");
+        hv_json_kv_fixed(&j.w, "created", r->created, 3);
+        write_raw(&j.w, "signer", r->signer_json);
+        sh_json_write_object_end(&j.w);
+    }
+    /* Runs ended under an earlier runner. */
+    char dir[700];
+    DIR *d = opendir(hv_state(m->c, dir, sizeof dir, "runs", NULL));
+    struct dirent *de;
+    while (d && (de = readdir(d))) {
+        if (de->d_name[0] != 'r' || find_run(m, de->d_name, 0)) continue;
+        HvErr x = {0};
+        char *t = read_state(m, de->d_name, c.uid, &x);
+        if (!t) continue;
+        SHArena *a = NULL;
+        ShJsonValue *v = hv_json_parse(t, strlen(t), &a);
+        if (v) {
+            sh_json_write_object_start(&j.w);
+            const char *keys[] = {"run_id", "status", "reason", "url", "created", "signer", NULL};
+            for (int i = 0; keys[i]; i++) {
+                sh_json_write_key(&j.w, keys[i]);
+                hv_json_write_value(&j.w, sh_json_get(v, keys[i]));
+            }
+            sh_json_write_object_end(&j.w);
+            sh_arena_free(a);
+        }
+        free(t);
+    }
+    if (d) closedir(d);
+    sh_json_write_array_end(&j.w);
+    sh_json_write_object_end(&j.w);
+    respond(res, 200, hv_json_take(&j));
+}
+
+static void h_run_get(KlHttpRequest *req, KlHttpResponse *res, void *ud)
+{
+    (void)ud;
+    HvManager *m = g_m;
+    HvErr e = {0};
+    Caller c;
+    if (authorize(m, req, &c, &e) != 0) return respond_err(res, &e);
+    char id[40];
+    param(req, "id", id, sizeof id);
+    Run *r = find_run(m, id, c.uid);
+    if (r) return respond(res, 200, run_json(m, r));
+    char *t = read_state(m, id, c.uid, &e);
+    if (!t) return respond_err(res, &e);
+    HvBuf b = {0};
+    hv_buf_str(&b, "{\"ok\":true,\"run\":");
+    hv_buf_str(&b, t);
+    hv_buf_str(&b, "}");
+    free(t);
+    respond(res, 200, hv_buf_take(&b));
+}
+
+static void h_logs(KlHttpRequest *req, KlHttpResponse *res, void *ud)
+{
+    (void)ud;
+    HvManager *m = g_m;
+    HvErr e = {0};
+    Caller c;
+    if (authorize(m, req, &c, &e) != 0) return respond_err(res, &e);
+    char id[40];
+    param(req, "id", id, sizeof id);
+    Run *r = find_run(m, id, c.uid);
+    char path[800];
+    if (r) {
+        snprintf(path, sizeof path, "%s", r->log);
+    } else {
+        char *t = read_state(m, id, c.uid, &e);
+        if (!t) return respond_err(res, &e);
+        free(t);
+        hv_state(m->c, path, sizeof path, "runs", id);
+        strncat(path, "/run.log", sizeof path - strlen(path) - 1);
+    }
+    long long off = query_int(req, "offset", 0);
+    int wait = query_int(req, "wait", 0);
+    int tail = query_int(req, "tail", 0);
+    if (tail > 0) {
+        char *t = log_tail_json(path, tail > 1000 ? 1000 : tail);
+        struct stat st;
+        uint64_t size = stat(path, &st) == 0 ? (uint64_t)st.st_size : 0;
+        HvBuf b = {0};
+        hv_buf_fmt(&b, "{\"ok\":true,\"lines\":%s,\"next_offset\":%llu,\"ended\":%s}", t,
+                   (unsigned long long)size, (!r || r->finalized) ? "true" : "false");
+        free(t);
+        return respond(res, 200, hv_buf_take(&b));
+    }
+    if (off < 0) off = 0;
+    struct stat st;
+    uint64_t size = stat(path, &st) == 0 ? (uint64_t)st.st_size : 0;
+    int ended = !r || r->finalized;
+    if (!wait || (uint64_t)off < size || ended) {
+        uint64_t next;
+        return respond(res, 200, log_chunk_json(path, (uint64_t)off, ended, &next));
+    }
+    Reply *w = reply_suspend(m->srv, req);
+    if (!w) {
+        uint64_t next;
+        return respond(res, 200, log_chunk_json(path, (uint64_t)off, ended, &next));
+    }
+    w->offset = (uint64_t)off;
+    w->deadline_ms = hv_now_ms() + LOG_WAIT_MS;
+    w->next = r->log_waiters;
+    r->log_waiters = w;
+    log_service(m);
+}
+
+static void h_grant(KlHttpRequest *req, KlHttpResponse *res, void *ud)
+{
+    (void)ud;
+    HvManager *m = g_m;
+    HvErr e = {0};
+    Caller c;
+    SHArena *a = NULL;
+    if (authorize(m, req, &c, &e) != 0) return respond_err(res, &e);
+    char id[40];
+    param(req, "id", id, sizeof id);
+    Run *r = find_run(m, id, c.uid);
+    if (!r) {
+        hv_err_set(&e, HV_NOT_FOUND, "run_not_found", "no such run");
+        return respond_err(res, &e);
+    }
+    ShJsonValue *v = body_json(req, &a, &e);
+    const char *origin = v ? field(v, "origin", 1, &e) : NULL;
+    int ttl = 0;
+    const ShJsonValue *t = v ? sh_json_get(v, "ttl_s") : NULL;
+    if (!e.code && t) {
+        double d = sh_json_as_double(t, -1);
+        if (sh_json_type(t) != SH_JSON_NUMBER || d != (double)(int)d || d <= 0)
+            hv_err_set(&e, HV_USAGE, "bad_ttl", "ttl_s must be a positive integer");
+        else ttl = (int)d;
+    }
+    if (!e.code && (strcmp(r->status, "ready") || !r->broker))
+        hv_err_set(&e, HV_REFUSED, "run_not_ready", "run %s is %s", r->id, r->status);
+    HvLocalPolicy lp;
+    char host[254];
+    int ttl_out = 0;
+    if (!e.code && hv_policy_load(m->c, &lp, &e) == 0) {
+        hv_check_grant(origin, r->manifest, &lp, ttl, host, &ttl_out, &e);
+        hv_policy_free(&lp);
+    }
+    if (a) sh_arena_free(a);
+    if (e.code) return respond_err(res, &e);
+    char *g = NULL;
+    if (hv_broker_allow(r->broker, host, ttl_out, c.uid, &g) != 0) {
+        hv_err_set(&e, HV_FAILED, "grant_failed", "cannot record the grant");
+        return respond_err(res, &e);
+    }
+    HvBuf b = {0};
+    hv_buf_fmt(&b, "{\"ok\":true,\"run_id\":\"%s\",\"grant\":%s}", r->id, g);
+    free(g);
+    respond(res, 200, hv_buf_take(&b));
+}
+
+static void h_revoke(KlHttpRequest *req, KlHttpResponse *res, void *ud)
+{
+    (void)ud;
+    HvManager *m = g_m;
+    HvErr e = {0};
+    Caller c;
+    SHArena *a = NULL;
+    if (authorize(m, req, &c, &e) != 0) return respond_err(res, &e);
+    char id[40];
+    param(req, "id", id, sizeof id);
+    Run *r = find_run(m, id, c.uid);
+    if (!r) {
+        hv_err_set(&e, HV_NOT_FOUND, "run_not_found", "no such run");
+        return respond_err(res, &e);
+    }
+    ShJsonValue *v = body_json(req, &a, &e);
+    const char *origin = v ? field(v, "origin", 1, &e) : NULL;
+    char host[300] = "";
+    if (!e.code) {
+        const char *h = origin;
+        if (!strncasecmp(h, "https://", 8)) h += 8;
+        size_t l = strcspn(h, ":/");
+        if (l >= sizeof host) l = sizeof host - 1;
+        for (size_t i = 0; i < l; i++) host[i] = (char)tolower((unsigned char)h[i]);
+        host[l] = 0;
+    }
+    if (a) sh_arena_free(a);
+    if (e.code) return respond_err(res, &e);
+    char *g = NULL;
+    if (!r->broker || hv_broker_revoke(r->broker, host, c.uid, &g) != 0) {
+        hv_err_set(&e, HV_NOT_FOUND, "grant_not_found", "no active grant for https://%s", host);
+        return respond_err(res, &e);
+    }
+    HvBuf b = {0};
+    hv_buf_fmt(&b, "{\"ok\":true,\"run_id\":\"%s\",\"grant\":%s}", r->id, g);
+    free(g);
+    respond(res, 200, hv_buf_take(&b));
+}
+
+static void on_stop_grace(void *ud)
+{
+    Run *r = ud;
+    r->kill_timer = -1;
+    teardown(g_m, r, "stopped");
+}
+
+static void h_stop(KlHttpRequest *req, KlHttpResponse *res, void *ud)
+{
+    (void)ud;
+    HvManager *m = g_m;
+    HvErr e = {0};
+    Caller c;
+    if (authorize(m, req, &c, &e) != 0) return respond_err(res, &e);
+    char id[40];
+    param(req, "id", id, sizeof id);
+    Run *r = find_run(m, id, c.uid);
+    if (!r) {
+        char *t = read_state(m, id, c.uid, &e);
+        if (!t) return respond_err(res, &e);
+        HvBuf b = {0};
+        hv_buf_str(&b, "{\"ok\":true,\"run\":");
+        hv_buf_str(&b, t);
+        hv_buf_str(&b, "}");
+        free(t);
+        return respond(res, 200, hv_buf_take(&b));
+    }
+    if (r->finalized) return respond(res, 200, run_json(m, r));
+    Reply *w = reply_suspend(m->srv, req);
+    if (w) {
+        w->next = r->end_waiters;
+        r->end_waiters = w;
+    }
+    if (strcmp(r->status, "stopping")) {
+        snprintf(r->status, sizeof r->status, "stopping");
+        snprintf(r->reason, sizeof r->reason, "stopped");
+        run_eventf(r, "stop", "\"uid\":%d", (int)c.uid);
+        /* Ingress and grants end now; the guest gets Ctrl-Alt-Del and the
+         * grace period, then the VMM is killed. */
+        if (r->ingress) hv_ingress_close(r->ingress);
+        if (r->broker) hv_broker_close(r->broker);
+        r->url[0] = 0;
+        if (r->launch_reply) {
+            hv_err_set(&e, HV_REFUSED, "stopped", "the run was stopped during startup");
+            fail_launch(m, r, &e);
+            snprintf(r->status, sizeof r->status, "stopping");
+        }
+        if (r->vm_started && !r->vm_gone) {
+            m->be->request_stop(&r->vm);
+            r->kill_timer = kl_timer_add(m->ev, (uint64_t)m->c->vm.stop_grace_s * 1000u,
+                                         on_stop_grace, r);
+        } else {
+            teardown(m, r, "stopped");
+        }
+    }
+    if (!w) respond(res, 202, run_json(m, r));
+}
+
+/* ── lifecycle ──────────────────────────────────────────────────────────── */
+
+HvManager *hv_manager_new(HvConfig *c, const HvBackend *be, KlHttpServer *srv, KlThreadPool *pool)
+{
+    HvManager *m = calloc(1, sizeof *m);
+    m->c = c;
+    m->be = be;
+    m->srv = srv;
+    m->ev = kl_http_server_event_ctx(srv);
+    m->pool = pool;
+    m->slots = calloc((size_t)c->vm.jail_uid_count, 1);
+    m->log_tick = -1;
+    g_m = m;
+    g_cfg_for_build_policy = c;
+    ensure_dirs(m);
+    return m;
+}
+
+int hv_manager_recover(HvManager *m)
+{
+    char dir[700], p[900];
+    const char *purge[] = {"stages", "builds", "work", "vms", NULL};
+    for (int i = 0; purge[i]; i++) {
+        DIR *d = opendir(hv_state(m->c, dir, sizeof dir, purge[i], NULL));
+        struct dirent *de;
+        while (d && (de = readdir(d))) {
+            if (de->d_name[0] == '.') continue;
+            snprintf(p, sizeof p, "%s/%s", dir, de->d_name);
+            hv_rmtree(p);
+        }
+        if (d) closedir(d);
+    }
+    int aborted = 0;
+    DIR *d = opendir(hv_state(m->c, dir, sizeof dir, "runs", NULL));
+    struct dirent *de;
+    while (d && (de = readdir(d))) {
+        if (de->d_name[0] == '.') continue;
+        snprintf(p, sizeof p, "%s/%s/state.json", dir, de->d_name);
+        char *t = NULL;
+        size_t n = 0;
+        if (hv_read_file(p, 1u << 20, &t, &n) != 0) continue;
+        SHArena *a = NULL;
+        ShJsonValue *v = hv_json_parse(t, n, &a);
+        const char *status = v ? hv_json_str(v, "status") : NULL;
+        if (status && (!strcmp(status, "starting") || !strcmp(status, "ready") ||
+                       !strcmp(status, "stopping"))) {
+            const ShJsonValue *meta = sh_json_get(v, "backend");
+            if (meta && sh_json_type(meta) == SH_JSON_OBJECT) m->be->reap_stale(m->c, meta);
+            const char *names[] = {"pkg", "data", "input", "pkg.ext4", "data.ext4", "input.ext4",
+                                   "pkg-tree", "private", NULL};
+            for (int i = 0; names[i]; i++) {
+                char q[1000];
+                snprintf(q, sizeof q, "%s/%s/%s", dir, de->d_name, names[i]);
+                struct stat sb;
+                if (lstat(q, &sb) == 0) {
+                    if (S_ISDIR(sb.st_mode)) hv_rmtree(q);
+                    else unlink(q);
+                }
+            }
+            /* Rewrite the state: aborted, no URL, no grants (never persisted). */
+            HvJson j;
+            hv_json_init(&j);
+            sh_json_write_object_start(&j.w);
+            for (size_t i = 0; i < v->u.object_val.count; i++) {
+                const char *k = v->u.object_val.members[i].key;
+                if (!strcmp(k, "status") || !strcmp(k, "reason") || !strcmp(k, "url") ||
+                    !strcmp(k, "grants") || !strcmp(k, "ended_at"))
+                    continue;
+                sh_json_write_key(&j.w, k);
+                hv_json_write_value(&j.w, v->u.object_val.members[i].value);
+            }
+            sh_json_write_kv_string(&j.w, "status", "aborted");
+            sh_json_write_kv_string(&j.w, "reason", "runner_restarted");
+            sh_json_write_kv_null(&j.w, "url");
+            sh_json_write_key(&j.w, "grants");
+            sh_json_write_raw(&j.w, "[]", 2);
+            hv_json_kv_fixed(&j.w, "ended_at", hv_wall(), 3);
+            sh_json_write_object_end(&j.w);
+            char *s = hv_json_take(&j);
+            hv_write_file(p, s, strlen(s), 0600);
+            free(s);
+            char lp[900];
+            snprintf(lp, sizeof lp, "%s/%s/run.log", dir, de->d_name);
+            int fd = open(lp, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0640);
+            if (fd >= 0) {
+                dprintf(fd, "hull-vm: {\"event\":\"aborted\",\"reason\":\"runner_restarted\","
+                            "\"note\":\"grants are never persisted; none survive\"}\n");
+                close(fd);
+            }
+            aborted++;
+        }
+        if (a) sh_arena_free(a);
+        free(t);
+    }
+    if (d) closedir(d);
+    return aborted;
+}
+
+void hv_manager_shutdown(HvManager *m)
+{
+    for (Run *r = m->runs; r; r = r->next) {
+        if (!r->finalized) {
+            snprintf(r->status, sizeof r->status, "stopping");
+            snprintf(r->reason, sizeof r->reason, "runner_shutdown");
+            teardown(m, r, "runner_shutdown");
+            if (r->vm_started && !r->vm_gone) {
+                /* Give the kill a moment, then finalize regardless. */
+                for (int i = 0; i < 50; i++) {
+                    int st;
+                    if (waitpid(r->vm.pid, &st, WNOHANG) == r->vm.pid) break;
+                    usleep(100000);
+                }
+                r->vm_gone = 1;
+            }
+            finalize(m, r);
+        }
+    }
+}
+
+int hv_api_register(KlHttpServer *s, HvManager *m)
+{
+    (void)m;
+    void *max = (void *)(size_t)BODY_MAX;
+    KlHttpBodyReaderFactory buf = kl_http_body_reader_buffer;
+    int rc = 0;
+    rc |= kl_http_server_route(s, "GET", "/v1/health", h_health, NULL, NULL);
+    rc |= kl_http_server_route(s, "POST", "/v1/stage", h_stage, max, buf);
+    rc |= kl_http_server_route(s, "GET", "/v1/stages/:id", h_stage_get, NULL, NULL);
+    rc |= kl_http_server_route(s, "POST", "/v1/builds", h_build, max, buf);
+    rc |= kl_http_server_route(s, "POST", "/v1/builds/:id/sign", h_build_sign, max, buf);
+    rc |= kl_http_server_route(s, "POST", "/v1/runs", h_run_create, max, buf);
+    rc |= kl_http_server_route(s, "GET", "/v1/runs", h_runs, NULL, NULL);
+    rc |= kl_http_server_route(s, "GET", "/v1/runs/:id", h_run_get, NULL, NULL);
+    rc |= kl_http_server_route(s, "GET", "/v1/runs/:id/logs", h_logs, NULL, NULL);
+    rc |= kl_http_server_route(s, "POST", "/v1/runs/:id/grants", h_grant, max, buf);
+    rc |= kl_http_server_route(s, "POST", "/v1/runs/:id/revoke", h_revoke, max, buf);
+    rc |= kl_http_server_route(s, "POST", "/v1/runs/:id/stop", h_stop, max, buf);
+    return rc ? -1 : 0;
+}
