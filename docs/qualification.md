@@ -2,8 +2,8 @@
 
 ## Milestone 1: Linux x86-64, KVM, Firecracker
 
-**Status: QUALIFIED on 2026-12-12, at commit `212b4237734f294c204beffc2b76c43d5093bfaa`**
-(see "Re-qualification at 212b423" at the end; the first run, below, was on the pre-commit tree). The runner was in system mode (root, Firecracker jailer)
+**Status: QUALIFIED on 2026-12-12, at commit `63ced593db18a555316b6ffad6d6d7af8b4136bd`**
+(see "Re-qualification at 63ced59" at the end; the first run, below, was on the pre-commit tree). The runner was in system mode (root, Firecracker jailer)
 on a real KVM host. Every check went through the normal CLI.
 
 ### What was tested
@@ -107,13 +107,16 @@ Firecracker:
 - **F2.** Guest kernels newer than 6.1 are not in Firecracker's CI matrix. 7.2.15 with the 6.1 CI
   config through `olddefconfig` boots and passes everything above.
 
-## Re-qualification at 212b423
+## Re-qualification at 63ced59
 
-The fixes for the two issues above changed code, which voided the first run. The repository was
+The fixes for the two issues above changed code, which voided the first run. (The commit was
+pushed and qualified as `212b423`. History was rewritten afterwards only to drop the run logs and
+the host name from the repository, which gives it the hash below. Its code tree is identical,
+so the logs on the qualification host refer to it as 212b423.) The repository was
 then published, and the pushed commit was qualified on its own:
 
 - **Source:** a fresh `git clone` of `artalis-io/hull-vm` at
-  `212b4237734f294c204beffc2b76c43d5093bfaa` on core-1, with the Keel submodule at `bedc7c63`.
+  `63ced593db18a555316b6ffad6d6d7af8b4136bd` (cloned as `212b423`: the same code, plus one log file and the host name in this document) on core-1, with the Keel submodule at `bedc7c63`.
 - **Build:** everything was built from that clone, with no edits:
   - runner `cffff8a5a8b89526b4d5e644d28f9f147fce2476d8d1ab91c3ef4aa80619a6ea`
   - CLI `2b5dc92ca97b3fdd6e41b5e0531cc7dc7e83cda40fbd699c0ac3a9a8c9128e2c`
