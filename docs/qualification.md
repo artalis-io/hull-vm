@@ -2,7 +2,8 @@
 
 ## Milestone 1: Linux x86-64, KVM, Firecracker
 
-**Status: QUALIFIED on 2026-12-12.** The runner was in system mode (root, Firecracker jailer)
+**Status: QUALIFIED on 2026-12-12, at commit `212b4237734f294c204beffc2b76c43d5093bfaa`**
+(see "Re-qualification at 212b423" at the end; the first run, below, was on the pre-commit tree). The runner was in system mode (root, Firecracker jailer)
 on a real KVM host. Every check went through the normal CLI.
 
 ### What was tested
@@ -104,3 +105,25 @@ Firecracker:
   reading from backing stream`. This is cosmetic.
 - **F2.** Guest kernels newer than 6.1 are not in Firecracker's CI matrix. 7.2.15 with the 6.1 CI
   config through `olddefconfig` boots and passes everything above.
+
+## Re-qualification at 212b423
+
+The fixes for the two issues above changed code, which voided the first run. The repository was
+then published, and the pushed commit was qualified on its own:
+
+- **Source:** a fresh `git clone` of `artalis-io/hull-vm` at
+  `212b4237734f294c204beffc2b76c43d5093bfaa` on core-1, with the Keel submodule at `bedc7c63`.
+- **Build:** everything was built from that clone, with no edits:
+  - runner `cffff8a5a8b89526b4d5e644d28f9f147fce2476d8d1ab91c3ef4aa80619a6ea`
+  - CLI `2b5dc92ca97b3fdd6e41b5e0531cc7dc7e83cda40fbd699c0ac3a9a8c9128e2c`
+  - images `vmlinux` `79c0fb94…`, `rootfs.ext4` `66584e14…`, `build-rootfs.ext4` `bcf3dce6…`;
+    Firecracker, jailer and hull as above
+  - `make test`: 11/11 and 6/6
+- **Install:** checked byte-for-byte against that build.
+- **Run:** `RESTART=1 runner/tests/e2e_kvm.sh`, once. **40 passed, 0 failed**: the 39 checks
+  above, plus "build intermediates removed, `built/` kept".
+
+Log: `docs/qualification/kvm-2026-12-12-212b423.log`. On the same commit,
+`runner/tests/e2e_process.sh` passed 31/31 on macOS.
+
+"Not verified" above still applies, unchanged.
