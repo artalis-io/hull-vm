@@ -209,11 +209,13 @@ if command -v docker >/dev/null; then
     as() { docker run --rm -u "$1" -e HULL_STATE_DIR=/tmp/st -v /run/hull-vm:/run/hull-vm -v "$CLI":/hv:ro "$IMG" bash -c "mkdir -m700 -p /tmp/st; /hv $2; echo rc=\$?" 2>&1 | tail -1; }
     [ "$(as 12345:12345 status)" = rc=6 ] && ok "uid outside group hull-vm: the socket refuses it (rc 6)" || bad "outside group"
     [ "$(as 12345:$G status)" = rc=11 ] && ok "uid with the socket's gid but not a member: runner refuses (rc 11)" || bad "peercred check"
-    lab=$(getent passwd 1001 | cut -d: -f3)
-    if [ -n "$lab" ]; then
-        [ "$(as 1001:$G "stop $R5")" = rc=4 ] && [ "$(as 1001:$G "allow $R5 https://example.com")" = rc=4 ] \
-            && ok "another member cannot see, stop or grant on this run (not_found)" || bad "ownership"
-    fi
+    # Another caller in the group: any other local account (uid >= 1000), or
+    # else nobody. Its own passwd entry is all the runner's check needs.
+    other=$(getent passwd | awk -F: -v me="$(id -u)" '$3>=1000 && $3<60000 && $3!=me {print $3; exit}')
+    [ -n "$other" ] || other=$(getent passwd nobody | cut -d: -f3)
+    echo "other caller: uid $other" >> "$LOG"
+    [ "$(as "$other:$G" "stop $R5")" = rc=4 ] && [ "$(as "$other:$G" "allow $R5 https://example.com")" = rc=4 ] \
+        && ok "another member cannot see, stop or grant on this run (not_found)" || bad "ownership"
     hv status "$R5" | grep -q '^status       ready' && ok "the run is untouched" || bad "run untouched"
     hv stop "$R5" >/dev/null
 fi
