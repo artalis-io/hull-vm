@@ -98,7 +98,10 @@ Implemented:
    - the control-port stop.
 
    Qualified on a DGX Spark (docs/qualification.md).
-3. **macOS ARM64:** a Virtualization.framework backend (a small native helper, since the
-   framework is Objective-C/Swift). The vsock and block mapping are as above.
+3. **macOS ARM64 (in progress).** The `vz` backend and the `hull-vm-vz` helper (Swift):
+   - development mode only;
+   - the full acceptance suite passes;
+   - not qualified: there is no confinement provider or launchd install yet
+     (docs/qualification.md, "Milestone 3").
 4. **Windows 11 x86-64:** Hyper-V / Windows Hypervisor Platform. Keel's IOCP backend for the
    runner, and hvsock for the transport.
