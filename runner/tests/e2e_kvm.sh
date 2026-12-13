@@ -220,11 +220,18 @@ if [ -n "${RESTART:-}" ]; then
 fi
 
 if [ -n "${CRASH:-}" ]; then
-    sec "runner crash (SIGKILL with a run live): stale VMM reaped, nothing revived"
+    # The unit has KillMode=mixed: when the main process dies, systemd SIGKILLs
+    # the rest of the service cgroup (the VMM) before the restart. So on KVM
+    # the stale VMM is killed by systemd; the runner's own reaper (pid plus
+    # /proc start time) is the fallback, covered by e2e_process.sh. What the
+    # restarted runner must do here: remove the jail and the VM cgroup, end the
+    # run, and revive no grant.
+    sec "runner crash (SIGKILL with a run live): stale VMM gone, nothing revived"
     hvy run "$W/pkg" > "$W/run7.out" 2>/dev/null; R7=$(field run "$W/run7.out"); U7=$(field url "$W/run7.out")
     hv allow "$R7" https://example.com --ttl 10m >/dev/null
     old=$(pgrep -o -x hull-vm-runner); vmm=$(pgrep -x firecracker | tr '\n' ' ')
     echo "runner pid $old, VMM pids $vmm, run $R7" >> "$LOG"
+    t0=$(date '+%Y-%m-%d %H:%M:%S')
     KILL="systemctl kill --kill-whom=main --signal=SIGKILL hull-vm-runner"
     if ! sudo -n /usr/bin/$KILL 2>/dev/null; then
         echo "  >> operator: run now on this host:  sudo $KILL" | tee -a "$LOG"
@@ -237,13 +244,17 @@ if [ -n "${CRASH:-}" ]; then
     sleep 2
     left=0; for p in $vmm; do kill -0 "$p" 2>/dev/null && left=1; done
     [ $left = 0 ] && [ "$(pgrep -c -x firecracker)" = 0 ] && ok "stale VMM gone" || bad "stale VMM" "$(pgrep -x firecracker | tr '\n' ' ')"
+    jr=$(sudo -n /usr/bin/journalctl -u hull-vm-runner --since "$t0" --no-pager -o cat 2>/dev/null)
+    by="the runner"; for p in $vmm; do echo "$jr" | grep -q "Killing process $p (firecracker)" && by="systemd (KillMode=mixed)"; done
+    echo "stale VMM killed by: $by" >> "$LOG"
+    echo "$jr" | grep -q 'ended runs left by a previous runner' && ok "restarted runner ended the stale run (VMM killed by $by)" || bad "no stale-run cleanup logged"
     curl -s --max-time 2 "$U7" >/dev/null && bad "loopback after crash" || ok "loopback gone after crash"
     [ ! -e "/srv/hull-vm/jail/firecracker/$R7" ] && ok "jail removed" || bad "jail left"
     ls -d /sys/fs/cgroup/system.slice/hull-vm-runner.service/vms/$R7 >/dev/null 2>&1 && bad "cgroup left" || ok "per-VM cgroup removed"
     hv status "$R7" > "$W/crash-status.out" 2>&1
     grep -q 'aborted' "$W/crash-status.out" && grep -q 'runner_restarted' "$W/crash-status.out" && ! grep -q ' active ' "$W/crash-status.out" \
         && ok "run aborted (runner_restarted), no grant revived" || bad "run state after crash" "$(head -5 "$W/crash-status.out")"
-    sudo -n /usr/bin/journalctl -u hull-vm-runner --since "-15min" --no-pager 2>/dev/null | grep -E 'SIGKILL|firecracker|Killing' >> "$LOG"
+    echo "$jr" | grep -E 'SIGKILL|firecracker|Killing|previous runner' >> "$LOG"
 fi
 
 echo "== $PASS passed, $FAIL failed" | tee -a "$LOG"

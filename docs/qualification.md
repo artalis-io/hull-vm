@@ -155,7 +155,15 @@ Changed since the qualified commit, so its results do not cover them:
 - packages built by a development Hull reported as `dev_hull_build`;
 - guest images without a distribution (docs/design.md §7 "Images"), with the build steps in C.
 
-Development runs of `e2e_kvm.sh` on core-1 (`RESTART=1 HULL_DEV=…`, new images) pass 44/44,
-including the cgroup limits on KVM. This is not a qualification: the tree was not a pushed commit
-cloned fresh. The crash test (`CRASH=1`) still needs the runner to be SIGKILLed, which the
-qualification host's sudo rule does not allow; the script waits for an operator to do it.
+Development runs of `e2e_kvm.sh` on core-1 (`RESTART=1 CRASH=1 HULL_DEV=…`, new images) pass
+51/51, including the cgroup limits on KVM and runner crash recovery. This is not a qualification:
+the tree was not a pushed commit cloned fresh.
+
+Crash recovery on KVM: the runner was SIGKILLed (`systemctl kill --kill-whom=main`) with a run
+live and a grant active. systemd restarted it. The stale VMM was gone, and so were the loopback
+listener, the jail and the per-VM cgroup. The run was aborted with `runner_restarted` and no grant
+was revived. The VMM was killed by **systemd**, not by the runner: the unit has `KillMode=mixed`,
+so when the main process dies systemd kills the rest of the service cgroup before the restart.
+The restarted runner then ended the stale run and removed what the VMM left behind. Under the
+shipped unit, the runner's own kill of a live stale VMM (`reap_stale`) is therefore a fallback
+that KVM does not reach; it is covered by the process backend.
