@@ -291,7 +291,9 @@ time and unpacked without dpkg (no maintainer scripts run). `build-images.sh` ch
 that every program the guest runs finds its loader and libraries in the image, makes
 the ext4 with `mkfs.ext4 -d` and root ownership with `debugfs`, with fixed times and
 identifiers. It needs no container for this; one is used only to compile the kernel
-and the static init.
+and the static init. Two builds of the same tree give byte-identical images (kernel and
+both root filesystems). The compilers for the kernel and the init are installed from
+the archive at build time, so builds far apart in time can differ there.
 
 **Host.**
 - The runner runs as root (a systemd unit).

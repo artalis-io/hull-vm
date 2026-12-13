@@ -40,6 +40,9 @@ docker run --rm -v "$tmp:/w" "$BASE_IMAGE" bash -euc '
                    --set-str LSM "landlock,lockdown,yama,loadpin,safesetid,integrity,selinux,smack,tomoyo,apparmor,bpf"
   make olddefconfig >/dev/null
   grep -q "^CONFIG_SECURITY_LANDLOCK=y" .config
+  # No build time, user, host or build count in the image (reproducible builds).
+  export KBUILD_BUILD_TIMESTAMP="2026-01-01 00:00:00 UTC" KBUILD_BUILD_USER=hull-vm \
+         KBUILD_BUILD_HOST=hull-vm KBUILD_BUILD_VERSION=1
   make -j"$(nproc)" vmlinux >/dev/null
   cp vmlinux /w/vmlinux && cp .config /w/vmlinux.config
   cd /w && rm -rf linux-*/

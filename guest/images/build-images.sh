@@ -131,8 +131,9 @@ mkimage() { # dir out.ext4 size_mib
     E2FSPROGS_FAKE_TIME=$EPOCH mkfs.ext4 -q -F -L rootfs -U 6c0e4f0e-4f6b-4b52-9a63-68756c6c766d \
         -E root_owner=0:0,hash_seed=6c0e4f0e-4f6b-4b52-9a63-68756c6c766d -d "$1" "$2"
     # mkfs.ext4 -d copies the builder's uid/gid; everything in a guest image is root's.
+    # sif stamps the inode's ctime with the real time, so ctime is set back after.
     ( cd "$1" && find . -mindepth 1 | sed 's|^\.||' | LC_ALL=C sort ) \
-        | awk '{print "sif \"" $0 "\" uid 0"; print "sif \"" $0 "\" gid 0"}' > "$tmp/own.cmds"
+        | awk -v e="$EPOCH" '{print "sif \"" $0 "\" uid 0"; print "sif \"" $0 "\" gid 0"; print "sif \"" $0 "\" ctime @" e}' > "$tmp/own.cmds"
     E2FSPROGS_FAKE_TIME=$EPOCH debugfs -w -f "$tmp/own.cmds" "$2" >/dev/null 2>"$tmp/own.err"
     if grep -v '^debugfs' "$tmp/own.err" | grep -q .; then cat "$tmp/own.err" >&2; exit 1; fi
     e2fsck -fn "$2" >/dev/null || { echo "e2fsck failed on $2" >&2; exit 1; }
