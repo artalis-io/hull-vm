@@ -51,7 +51,7 @@ Runner config (`/etc/hull-vm/runner.json`, read at start). Resource keys and the
 
 | key | default | what it bounds |
 | --- | --- | --- |
-| `vm.cgroups` | `"auto"` | `auto`: each VM gets `hull-vm-runner.service/vms/<run>` (the unit is `Delegate=yes`); the runner refuses to start if that fails. `off`: no per-VM cgroup |
+| `vm.cgroups` | `"auto"` | `auto`: each VM gets `hull-vm-runner.service/vms/<run>` (the unit is `Delegate=yes`, `DelegateSubgroup=runner`, systemd 254+ recommended); the runner refuses to start if that fails. `off`: no per-VM cgroup |
 | `vm.mem_overhead_mib` | 128 | `memory.max` = guest memory + this (the VMM's own) |
 | `vm.pids_max` | 256 | `pids.max` per VM; `cpu.max` is the vCPU count |
 | `vm.max_log_mib` | 16 | a run's (or build's) log; rotated once, so at most twice this |
@@ -105,6 +105,24 @@ export CLI=$PWD/cli/hull-vm HULL=OUT/hull SAMPLE=$PWD/sample
 SETUP_ONLY=1 runner/tests/e2e_kvm.sh WORK     # keys, packages, WORK/trust.json
 sudo packaging/install-system.sh runner/build/linux-x86_64/hull-vm-runner OUT "$USER" WORK/trust.json
 RESTART=1 runner/tests/e2e_kvm.sh WORK        # needs `sudo -n systemctl restart hull-vm-runner`
+```
+
+The full run adds `CRASH=1 REAPER=1 GUEST_EXIT=1 HULL_DEV=<hull source tree>`:
+
+- `CRASH=1` SIGKILLs the runner with a run live. It needs `sudo -n systemctl kill
+  --kill-whom=main --signal=SIGKILL hull-vm-runner`, or an operator at the prompt.
+- `REAPER=1` repeats that with `KillMode=process`, so the restarted runner itself must kill
+  the stale VMM.
+- `GUEST_EXIT=1` has the guest init kill the app after the run is ready (the "app exits on
+  its own" path).
+
+The last two need the qualification helper `runner/tests/qual-dropin.sh`. It adds runtime
+systemd drop-ins under `/run`, which the script removes again when it ends. Install it
+root-owned, and only on a host being qualified:
+
+```sh
+sudo install -o root -g root -m 0755 runner/tests/qual-dropin.sh /usr/local/lib/hull-vm-qual/
+# sudoers (NOPASSWD): /usr/local/lib/hull-vm-qual/qual-dropin.sh *
 ```
 
 ## Dev mode (no root, no jailer: not an isolation boundary)

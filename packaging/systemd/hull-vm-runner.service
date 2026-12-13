@@ -18,9 +18,15 @@ ExecStart=/usr/local/lib/hull-vm/hull-vm-runner --config /etc/hull-vm/runner.jso
 Restart=on-failure
 RestartSec=2
 KillMode=mixed
-# The runner creates <this unit>/runner (itself) and <this unit>/vms/<run> (one
-# bounded cgroup per VM); systemd still kills every VM with the unit.
+# The runner lives in <this unit>/runner and puts each VM in <this unit>/vms/<run>
+# (one bounded cgroup per VM); systemd still kills every VM with the unit.
+# DelegateSubgroup (systemd 254+) starts the runner in <this unit>/runner: if a
+# VMM outlives the runner (e.g. KillMode changed to process), the unit cgroup has
+# controllers enabled and cgroup v2 would refuse the new runner there
+# (status=219/CGROUP), so the runner could never start to reap it. Older systemd
+# ignores the key and the runner moves itself.
 Delegate=yes
+DelegateSubgroup=runner
 TimeoutStopSec=30
 UMask=0077
 NoNewPrivileges=no
