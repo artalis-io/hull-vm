@@ -91,8 +91,13 @@ Implemented:
 ## Roadmap
 
 1. **Linux x86-64 (done).**
-2. **Linux ARM64:** Firecracker supports aarch64, so the same backend applies. It needs an aarch64
-   kernel and images, and the `elf_arch` / host check.
+2. **Linux ARM64 (done).** The same backend:
+   - images built natively;
+   - the arm64 `Image` kernel;
+   - PSCI power-off;
+   - the control-port stop.
+
+   Qualified on a DGX Spark (docs/qualification.md).
 3. **macOS ARM64:** a Virtualization.framework backend (a small native helper, since the
    framework is Objective-C/Swift). The vsock and block mapping are as above.
 4. **Windows 11 x86-64:** Hyper-V / Windows Hypervisor Platform. Keel's IOCP backend for the

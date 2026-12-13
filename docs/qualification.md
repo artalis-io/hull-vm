@@ -1,5 +1,16 @@
 # Qualification
 
+| Milestone | Status | Commit |
+|---|---|---|
+| 1. Linux x86-64, KVM, Firecracker | **qualified**; regression-qualified again at `f23f697` | `0896ca9`, `f23f697` |
+| 2. Linux ARM64, KVM, Firecracker | **qualified** on hardware (see "Milestone 2" at the end) | `f23f697` |
+| 3. macOS ARM64 | not started | |
+| 4. Windows 11 x86-64 | not started | |
+
+VM qualification means `runner/tests/e2e_kvm.sh` on real KVM hardware, against a system install.
+The `process` backend's results (`e2e_process.sh`, CI) are development evidence; they are listed
+separately and are never VM qualification.
+
 ## Milestone 1: Linux x86-64, KVM, Firecracker
 
 **Status: QUALIFIED on 2026-12-13, at commit `0896ca97ad80a07d5dc3d149895ce9d4b43255f5`**
@@ -369,3 +380,101 @@ same build, install checks and command:
 - **A VMM other than Firecracker:** the interface is now neutral, but only Firecracker and the
   test double implement it.
 - **Milestones 2 to 4:** not started.
+
+## Milestone 2: Linux ARM64, KVM, Firecracker
+
+**Status: QUALIFIED on 2026-12-13, at commit `f23f697d3255d001112034f2627c83eb8450111d`**
+(branch `arm64`), on real ARM64 hardware with KVM. The same commit was regression-qualified on
+the Linux x86-64 host.
+
+### What changed for ARM64
+
+There is no separate ARM64 runner. Architecture-specific behaviour is in three places:
+- **The image builders.** They build for the host's architecture: the Firecracker release, the
+  compiler triplet, the package lock (`debs.arm64.lock`), and the kernel. On aarch64 the kernel
+  is the arm64 `Image`, from Firecracker's aarch64 CI config with Landlock added.
+- **The pins.** `deps.lock` pins both architectures.
+- **The Firecracker driver's boot arguments, chosen at compile time.**
+  - aarch64 has no `reboot=k`; the init powers off with PSCI `SYSTEM_OFF`, and Firecracker exits.
+  - aarch64 has no Ctrl-Alt-Del. The guest contract's vsock control port is the stop.
+
+The runner core, the guest init's source, the CLI and the security properties are the same code
+on both architectures.
+
+### What was tested
+
+| | |
+|---|---|
+| Host | spark-3eb0: NVIDIA DGX Spark (GB10: Cortex-X925 + A725, 20 cores), aarch64, Ubuntu 24.04, kernel 7.0.0-1024-nvidia, KVM, systemd 255 |
+| Source | a fresh `git clone` of `artalis-io/hull-vm` (branch `arm64`) at `f23f697d3255d001112034f2627c83eb8450111d`, Keel `bedc7c63`; nothing edited |
+| runner | `a7f091b113b24ba8e17d96ec9668c93827f9cbe8eac45bdba5af8c488452bcba` (linux-aarch64); `make test` 14/14, 6/6, 2/2 |
+| CLI | `070bae2f682b614a8dc8a57437375a0bb8404e6905248b7475c655569e6fa330` (linux-aarch64) |
+| `vmlinux` (arm64 Image) | `b634dacec09d4eece8a1ed71269faa94ef6001a1f24eb84da16cf23bae180aad` (7.2.15, Landlock, vsock) |
+| `rootfs.ext4` | `49564d1a9b5561633f22820b90cbb054a860cb6152e7656134840e8edfc6956f` |
+| `build-rootfs.ext4` | `f68ac3bb5049aa2b639bd4230476997f1156ce59812acacdc5d455a24919e160` |
+| Firecracker, jailer | v1.18.0 aarch64 (`6f9e08df…`, `7ea8f46a…`) |
+| Hull | v0.30.3 `hull-linux-aarch64` (`5759cf61…`, as in the release's signed manifest) |
+
+**Reproducible:** the three images were byte-identical to an earlier build of the same tree on
+the same host.
+
+**Install:**
+- The installer, the systemd unit and the qualification helper were root-owned copies identical
+  to the clone's.
+- Every installed file was checked byte-for-byte against the build.
+- The live unit had `Delegate=yes`, `DelegateSubgroup=runner` and `KillMode=mixed`, with no
+  drop-ins.
+
+**Run:** `RESTART=1 CRASH=1 REAPER=1 GUEST_EXIT=1 HULL_DEV=<Hull v0.30.3 built from source on
+aarch64> runner/tests/e2e_kvm.sh`, once. **68 passed, 0 failed.** These are the same 68 checks as
+on x86-64:
+
+| Area | Observed on aarch64 |
+|---|---|
+| Signed packages | Launch, loopback-only publication, input, host files absent, the guest's `/etc/hosts` |
+| Per-VM cgroups | Limits (`memory.max`, `cpu.max`, `pids.max`) and removal |
+| Broker | HTTPS to a real origin; grants, revoke, expiry; unrequested origins refused; cross-run isolation; live streams cut by revoke and by expiry |
+| Signature failures | Untrusted, missing, tampered manifest and binary, all refused. A development-Hull package refused as `dev_hull_build`. |
+| Approval binding | A re-signed change, a stale approval and a changed input, all refused |
+| Source tree | Built in the disposable build guest, signed locally, launched |
+| Teardown | Failed startup. Stop delivered through the guest contract's control port. PSCI power-off, then the VMM exits. No VMM, listener, jail or cgroup left. Grants end. |
+| Callers | Outside the group refused by the socket. The group's gid without membership refused by the runner. Another member (uid 65534 here: the host has no other account) cannot see, stop or grant. |
+| Restart, crash | Restart ends runs. Crash under the shipped unit: systemd kills the VMM. Crash with `KillMode=process`: the restarted runner kills the VMM itself (`vmms_killed 1`). Both: jail and cgroup removed, no grant revived. |
+| Guest exit | The test hook kills the app. The guest powers off, and the runner records `exited` / `guest_exited`. |
+
+On the same clone, `runner/tests/e2e_process.sh` passed 40/40, with the development-Hull case
+(process backend: development evidence, not VM qualification).
+
+### Linux x86-64 regression at f23f697
+
+A fresh clone of the same commit on the Milestone 1 host:
+- all six image artifacts (Firecracker, jailer, `vmlinux`, hull, both root filesystems) were
+  byte-identical to the images qualified at `0896ca9`;
+- runner `524167f498fe91779696cb9e54e67c1b2e14e329b55272820cd61e907851a634`;
+- the same command passed **68 of 68**;
+- `e2e_process.sh` passed 40/40.
+
+### CI
+
+At `f23f697`, CI ran the runner, sanitizer (ASan + UBSan) and guest-init jobs on `ubuntu-24.04`
+(x86-64) and `ubuntu-24.04-arm`, plus macOS, fuzzing, the CLI and the sample. These are build,
+unit and process-backend results, not VM qualification.
+
+### Not verified, or limited, for ARM64
+
+- **One ARM64 platform:** the DGX Spark (GB10, which mixes two core types), with its vendor
+  kernel 7.0.0-1024-nvidia.
+  - Other ARM64 hosts are not qualified. That includes AWS Graviton, the platform Firecracker
+    itself tests on, and other host kernels.
+  - Firecracker's upstream support matrix does not list GB10. Here it worked for every check, with
+    no CPU template.
+- **Images are built natively.** aarch64 images on an aarch64 host; cross-building is not
+  supported.
+- **ARM64 packages are pinned by hash, fetched from Launchpad.** Not from the archive snapshot,
+  which does not carry the ports archive.
+- Carried over from Milestone 1:
+  - an app ending its own process through a Hull API (Hull v0.30.3 has none; the test hook covers
+    the rest of that path);
+  - systemd older than 254;
+  - any VMM other than Firecracker. Separating the interface is not qualifying another VMM.
+

@@ -73,10 +73,17 @@ Milestone 1 (Linux x86-64, KVM, Firecracker) qualified at `0896ca9`; see
 
 Runs in flight are not carried across the upgrade. A runner restart ends them, as it always has.
 
+### Linux ARM64
+
+- **The same runner and code.** Images are built natively per architecture, and the Firecracker
+  driver chooses its boot arguments at compile time (PSCI power-off, no Ctrl-Alt-Del on aarch64).
+- **Pins:** `deps.lock` pins both architectures, and `debs.arm64.lock` pins the arm64 packages.
+- **Qualified** on a DGX Spark (Milestone 2); see `docs/qualification.md`.
+
 ### Limitations
 
-- Qualified only on Linux x86-64 with KVM and Firecracker. Linux ARM64 is in progress
-  (Milestone 2). macOS and Windows are not started.
+- Qualified on Linux x86-64 and Linux ARM64 with KVM and Firecracker. ARM64 is qualified on one
+  platform only: a DGX Spark with its vendor kernel. macOS and Windows are not started.
 - No VMM other than Firecracker is implemented. The interface is separated, but separation is not
   qualification of another VMM.
 - An app ending its own process is not qualified through a Hull API: Hull v0.30.3 has none. A
