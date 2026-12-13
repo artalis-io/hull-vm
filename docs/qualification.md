@@ -2,10 +2,10 @@
 
 ## Milestone 1: Linux x86-64, KVM, Firecracker
 
-**Status: QUALIFIED on 2026-12-13, at commit `db02e4809b7d5324d31b1a74da62c6c40612c9c7`**
-(see "Re-qualification at db02e48" at the end). Earlier qualifications: 2026-12-12 at
-`63ced59`, and 2026-12-13 at `553f810` and `0991910`; the first run, below, was on the
-pre-commit tree. The runner was in system mode (root, Firecracker jailer)
+**Status: QUALIFIED on 2026-12-13, at commit `0896ca97ad80a07d5dc3d149895ce9d4b43255f5`**
+(see "Re-qualification at db02e48, then 0896ca9" at the end). Earlier qualifications:
+2026-12-12 at `63ced59`, and 2026-12-13 at `553f810`, `0991910` and `db02e48`; the first run,
+below, was on the pre-commit tree. The runner was in system mode (root, Firecracker jailer)
 on a real KVM host. Every check went through the normal CLI.
 
 ### What was tested
@@ -287,7 +287,7 @@ qualification host.
   `KillMode=mixed`.
 - **Milestones 2 to 4** (Linux ARM64, macOS ARM64, Windows 11 x86-64): not started.
 
-## Re-qualification at db02e48
+## Re-qualification at db02e48, then 0896ca9
 
 Changed since 0991910 (branch `architecture`):
 - **The audits' fixes** (`docs/audits/2026-12-13-*.md`):
@@ -352,7 +352,17 @@ Found while preparing this run, before it (all fixed in db02e48; listed in
 - NSS modules loaded after the pledge for uids without a passwd entry;
 - the built app's execute bit lost by `debugfs dump`.
 
-### Not verified at db02e48
+**Then 0896ca9.** CI's sanitizer job found a leak in the new config unit tests, and gcc a false
+`-Wrestrict` in the test-only process backend. The fix (`0896ca9`) changes the runner binary, so
+the run was repeated from a fresh clone of `0896ca97ad80a07d5dc3d149895ce9d4b43255f5`, with the
+same build, install checks and command:
+- runner `4a403043d228ca63463a4433c7902bf5854805f9ca55efd2924a1d9f0f53d305`;
+- images byte-identical to db02e48's;
+- **68 passed, 0 failed**;
+- `e2e_process.sh`: 40/40 on core-1, 38/38 on macOS;
+- `make asan`: clean on Linux.
+
+### Not verified at 0896ca9
 
 - **An app that exits through its own decision** (H8): the test hook covers the rest of the path.
 - **systemd older than 254** (`DelegateSubgroup`).
