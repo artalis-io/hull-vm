@@ -37,7 +37,10 @@ ifneq ($(UNAME_S),Darwin)
 endif
 OPT        ?= -O2 -g
 SANFLAGS   ?=
-CFLAGS     := $(OPT) $(SANFLAGS) -std=c11 $(WARN) -D_GNU_SOURCE -D_DARWIN_C_SOURCE -fstack-protector-strong \
+# No build directory in the binaries (debug info, __FILE__): the same tree gives
+# the same runner wherever it is checked out.
+PREFIX_MAP := -ffile-prefix-map=$(abspath ..)/=
+CFLAGS     := $(OPT) $(SANFLAGS) $(PREFIX_MAP) -std=c11 $(WARN) -D_GNU_SOURCE -D_DARWIN_C_SOURCE -fstack-protector-strong \
               -D_FORTIFY_SOURCE=2 -fPIE \
               -Isrc -Ithird_party/hull/include -I$(KEEL)/include \
               -Ithird_party/hull/mbedtls/include -Ithird_party/hull/mbedtls \
@@ -55,7 +58,7 @@ all: $(BUILD)/hull-vm-runner $(BUILD)/hull-vm-build
 # The build guest's steps (compiled into the guest init), standalone for the
 # test-only process backend: the same code the build guest runs.
 $(BUILD)/hull-vm-build: ../guest/build/hull-vm-build.c | $(BUILD)
-	$(CC) $(OPT) $(SANFLAGS) -std=c11 $(WARN) -D_GNU_SOURCE -D_DARWIN_C_SOURCE -DHV_BUILD_MAIN -o $@ $<
+	$(CC) $(OPT) $(SANFLAGS) $(PREFIX_MAP) -std=c11 $(WARN) -D_GNU_SOURCE -D_DARWIN_C_SOURCE -DHV_BUILD_MAIN -o $@ $<
 
 $(BUILD)/hull-vm-runner: $(MAIN_OBJS) $(GLUE) $(LIBHULL) $(LIBKEEL)
 	$(CC) $(LDFLAGS) $(SANFLAGS) -o $@ $(MAIN_OBJS) $(LIBHULL) $(LIBKEEL) $(GLUE) $(LIBHULL) $(LDLIBS)
@@ -65,12 +68,12 @@ $(BUILD)/%.o: src/%.c src/hv.h | $(BUILD)
 
 # Keel's mbedTLS adapter: libhull's TLS transport links against it.
 $(GLUE): $(KEEL)/integrations/tls/mbedtls/tls_mbedtls.c | $(BUILD)
-	$(CC) -std=c11 -O2 -I$(KEEL)/include -I$(KEEL)/src -I$(KEEL)/integrations/tls/mbedtls \
+	$(CC) -std=c11 -O2 $(PREFIX_MAP) -I$(KEEL)/include -I$(KEEL)/src -I$(KEEL)/integrations/tls/mbedtls \
 	  -Ithird_party/hull/mbedtls/include -Ithird_party/hull/mbedtls \
 	  -DMBEDTLS_CONFIG_FILE='"hull_config.h"' -c -o $@ $<
 
 $(LIBKEEL):
-	$(MAKE) -C $(KEEL) libkeel.a
+	$(MAKE) -C $(KEEL) libkeel.a KEEL_EXTRA_CFLAGS="$(PREFIX_MAP)"
 
 $(BUILD):
 	mkdir -p $@
