@@ -330,6 +330,12 @@ UTEST(files, digest_independent_of_order)
 
 /* ── runner.json layout ─────────────────────────────────────────────────── */
 
+static void cfg_free(HvConfig *c)
+{
+    for (int i = 0; i < c->vm.jailer_argc; i++) free(c->vm.jailer_args[i]);
+    c->vm.jailer_argc = 0;
+}
+
 static int load_cfg(const char *json, HvConfig *c, HvErr *e)
 {
     char path[] = "/tmp/hv-cfg-XXXXXX";
@@ -338,6 +344,7 @@ static int load_cfg(const char *json, HvConfig *c, HvErr *e)
     ssize_t w = write(fd, json, strlen(json));
     close(fd);
     if (w != (ssize_t)strlen(json)) return -2;
+    cfg_free(c);
     memset(c, 0, sizeof *c);
     int rc = hv_config_load(c, path, e);
     unlink(path);
@@ -362,6 +369,7 @@ UTEST(config, nested_backend_confinement_and_disk_keys)
     ASSERT_EQ(2, c.vm.jailer_argc);
     ASSERT_STREQ("/opt/debugfs", c.vm.debugfs);
     ASSERT_STREQ("", c.deprecated);
+    cfg_free(&c);
 }
 
 UTEST(config, flat_keys_still_read_and_named)
@@ -376,6 +384,7 @@ UTEST(config, flat_keys_still_read_and_named)
     ASSERT_TRUE(strstr(c.deprecated, "vm.firecracker.binary") != NULL);
     ASSERT_TRUE(strstr(c.deprecated, "vm.jailer.base") != NULL);
     ASSERT_TRUE(strstr(c.deprecated, "vm.ext4.debugfs") != NULL);
+    cfg_free(&c);
 }
 
 UTEST(config, unknown_nested_key_and_bad_jailer_flag_refused)
@@ -387,6 +396,7 @@ UTEST(config, unknown_nested_key_and_bad_jailer_flag_refused)
     ASSERT_NE(0, load_cfg("{\"mode\":\"dev\",\"vm\":{\"jailer\":{\"args\":[\"--daemonize\"]}}}", &c, &e));
     ASSERT_TRUE(strstr(e.detail, "--daemonize") != NULL);
     hv_err_clear(&e);
+    cfg_free(&c);
 }
 
 UTEST_MAIN();

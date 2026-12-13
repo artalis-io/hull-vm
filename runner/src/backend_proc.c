@@ -85,8 +85,12 @@ static int p_prepare(const HvConfig *c, HvVm *vm, HvErr *e)
         hv_err_set(e, HV_FAILED, "confine", "cannot create %s", vm->be.root);
         return -1;
     }
-    for (int i = 0; i < vm->spec.ndrives; i++)
-        snprintf(vm->be.drive_paths[i], sizeof vm->be.drive_paths[i], "%s", vm->spec.drives[i].host_path);
+    for (int i = 0; i < vm->spec.ndrives; i++) {
+        /* (memcpy: gcc's -Wrestrict cannot tell these two fields of *vm apart) */
+        size_t l = strnlen(vm->spec.drives[i].host_path, sizeof vm->be.drive_paths[i] - 1);
+        memcpy(vm->be.drive_paths[i], vm->spec.drives[i].host_path, l);
+        vm->be.drive_paths[i][l] = 0;
+    }
     vm->be.uid = getuid();
     vm->be.gid = getgid();
     return 0;
