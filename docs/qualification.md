@@ -4,7 +4,7 @@
 |---|---|---|
 | 1. Linux x86-64, KVM, Firecracker | **qualified**; regression-qualified again at `f23f697` and `044ccab` | `0896ca9`, `f23f697`, `044ccab` |
 | 2. Linux ARM64, KVM, Firecracker | **qualified** on DGX Spark GB10 with the vendor 7.0 kernel (see "Milestone 2"); re-qualified at `044ccab` | `f23f697`, `044ccab` |
-| 3. macOS ARM64 | not started | |
+| 3. macOS ARM64, Virtualization.framework | **in progress**: development-mode acceptance only, not qualified (see "Milestone 3") | |
 | 4. Windows 11 x86-64 | not started | |
 
 VM qualification means `runner/tests/e2e_kvm.sh` on real KVM hardware, against a system install.
@@ -571,4 +571,69 @@ attempt passed.
 
 - **The `macos` branch** (Virtualization.framework, development only). It is not part of this
   tree and needs a rebase onto it.
+
+## Milestone 3: macOS ARM64, Virtualization.framework (in progress, not qualified)
+
+**Status: not qualified.** The backend runs only as a development runner (`mode: "dev"`,
+`isolation: "none"`).
+- No confinement provider wraps its VMM process yet; a macOS sandbox is the planned one.
+- There is no system-mode install (launchd) yet.
+
+So these results establish that the runner contract holds on the new backend. They do not
+establish isolation.
+
+**The contract test.** The existing VM interface needed no change for Virtualization.framework:
+
+| Contract | Firecracker | Virtualization.framework |
+|---|---|---|
+| Boot | `vm.json`, the jailer | `hull-vm-vz` (Swift): `VZLinuxBootLoader`, raw ext4 drives, virtio console; the same arm64 kernel and images as Milestone 2 |
+| Guest control | the control port, then Ctrl-Alt-Del (x86) | the control port, then `requestStop` |
+| Host brokering | hybrid vsock over UDS (`CONNECT`/`OK`, `<uds>_<port>`) | the helper speaks the same transport over `VZVirtioSocketDevice` |
+| Teardown | VMM exit on guest reboot/power-off; SIGKILL | the helper exits when the guest stops; SIGKILL |
+| Recovery | pid + `/proc` start time | pid + `sysctl` start time |
+
+**Acceptance run** (`HV_TARGET=macos-dev runner/tests/e2e_kvm.sh`, `RESTART=1 CRASH=1
+GUEST_EXIT=1`, packages built and signed on the aarch64 Linux host):
+
+| | |
+|---|---|
+| Host | MacBook Pro, Apple M1 Max, macOS 26.6.2, Hypervisor.framework (`kern.hv_support` 1) |
+| Source | branch `macos` at the commit that adds the backend, built on the Mac |
+| Guest images | the Milestone 2 arm64 set, byte-identical (`vmlinux` `b634dace…`, `rootfs.ext4` `49564d1a…`, `build-rootfs.ext4` `f68ac3bb…`) |
+| Result | **52 passed, 0 failed, 3 not applicable** |
+
+Every user-visible check of the Linux suite passed:
+- signed launch, loopback only, input and host isolation;
+- the broker, including cross-run isolation and cutting live streams;
+- signature failures and development Hull;
+- approval binding;
+- the source build in the build guest;
+- failed startup;
+- stop through the control port;
+- restart;
+- guest exit;
+- crash recovery: the restarted runner kills the stale VMM itself.
+
+Backend-specific checks were recorded as such (VM work directories removed). Three areas do not
+apply, and are logged as N/A with the reason:
+- per-VM cgroups: a Linux jailer feature;
+- caller identity through the socket group: system mode only;
+- the systemd crash variants.
+
+Found and fixed during this work:
+- **Shutdown left a VM behind.** It killed one VMM at a time, waiting for each. A second SIGTERM
+  during shutdown left later VMs running on macOS; systemd's cgroup hid this on Linux. Every
+  VMM is now killed before any is waited for.
+- **The suite's live-stream test hung.** It waited for every background job, which hangs when
+  the suite itself starts a dev runner.
+
+**Remaining before Milestone 3 can be qualified:**
+1. A confinement provider for the helper: a macOS sandbox profile, its own uid, limits.
+2. A system-mode install through launchd, with the socket group and peer-credential checks.
+3. Building the images on macOS. Today they come from an aarch64 Linux host.
+4. A qualification run on the system install.
+
+The runner changes of this work (`disk_ext4.c` moved out of the Firecracker driver, the shutdown
+order, host and backend selection) need the Linux x86-64 and ARM64 hosts re-qualified before the
+branch is merged.
 
