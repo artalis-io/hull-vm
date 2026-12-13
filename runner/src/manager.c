@@ -583,7 +583,7 @@ static char *stage_json(HvManager *m, const Stage *s)
         if (!strcmp(s->sig.status, "trusted") || !strcmp(s->sig.status, "untrusted")) {
             char why[256], app[800];
             snprintf(app, sizeof app, "%s/app", s->pkg);
-            if (m->be->binary_supported(app, why, sizeof why) != 0) {
+            if (hv_host_can_boot(m->be, app, why, sizeof why) != 0) {
                 sh_json_write_object_start(w);
                 sh_json_write_kv_string(w, "reason", "binary_unsupported");
                 sh_json_write_kv_string(w, "detail", why);
@@ -1126,7 +1126,7 @@ static void on_probe(int ok, void *ud)
     snprintf(r->url, sizeof r->url, "http://127.0.0.1:%d/", port);
     snprintf(r->status, sizeof r->status, "ready");
     r->ready_at = hv_wall();
-    hv_cgroup_expose(m->c, r->id);
+    if (m->be->ready) m->be->ready(m->c, &r->vm);
     run_eventf(r, "ready", "\"url\":\"%s\"", r->url);
     run_persist(m, r);
     if (r->launch_reply) {
@@ -1220,7 +1220,7 @@ static void launch_work(void *ud)
     }
     char why[256], app[900];
     snprintf(app, sizeof app, "%s/app", tree);
-    if (m->be->binary_supported(app, why, sizeof why) != 0) {
+    if (hv_host_can_boot(m->be, app, why, sizeof why) != 0) {
         hv_err_set(e, HV_REFUSED, "binary_unsupported", "%s", why);
         return;
     }
@@ -1244,7 +1244,7 @@ static void launch_work(void *ud)
     char base[800], ddir[800];
     snprintf(ddir, sizeof ddir, "%s/drives", r->dir);
     if (hv_mkdirs(ddir, 0700) != 0) {
-        hv_err_set(e, HV_FAILED, "drive", "cannot create %s", ddir);
+        hv_err_set(e, HV_FAILED, "disk_make", "cannot create %s", ddir);
         return;
     }
     snprintf(base, sizeof base, "%s/pkg", ddir);
@@ -1376,10 +1376,8 @@ static void launch_prepare_done(void *ud)
     }
     /* The broker endpoint exists before the guest boots. */
     r->broker = hv_broker_new(m->ev, m->dns_pool, m->c, r->id, run_event, r);
-    char bpath[700];
-    m->be->host_listen_path(&r->vm, EGRESS_PORT, bpath, sizeof bpath);
-    if (!r->broker || hv_broker_listen(r->broker, bpath, e) != 0 ||
-        m->be->prepare_listener(&r->vm, bpath) != 0) {
+    int lfd = r->broker ? m->be->stream_listen(m->c, &r->vm, EGRESS_PORT, e) : -1;
+    if (lfd < 0 || hv_broker_listen(r->broker, lfd, e) != 0) {
         if (!e->code) hv_err_set(e, HV_FAILED, "broker", "cannot prepare the broker endpoint");
         r->vm_started = 1;
         r->vm_gone = 1;
@@ -1404,12 +1402,21 @@ out:
     launch_job_free(j);
 }
 
+/* VMs on this host: active runs plus builds in flight (a build boots a VM). */
+static int vms_total(HvManager *m)
+{
+    int all = 0;
+    for (Run *r = m->runs; r; r = r->next)
+        if (active(r->status)) all++;
+    for (int i = 0; i < 64; i++) all += m->building[i].n;
+    return all;
+}
+
 static int quota_run(HvManager *m, uid_t uid, HvErr *e)
 {
-    int mine = 0, all = 0;
+    int mine = 0, all = vms_total(m);
     for (Run *r = m->runs; r; r = r->next) {
         if (!active(r->status)) continue;
-        all++;
         if (r->owner == uid) mine++;
     }
     if (mine >= m->c->limits.max_runs_per_user) {
@@ -1489,7 +1496,7 @@ static void build_prep_work(void *ud)
     char ddir[800];
     snprintf(ddir, sizeof ddir, "%s/drives", b->dir);
     if (hv_mkdirs(ddir, 0700) != 0) {
-        hv_err_set(e, HV_FAILED, "drive", "cannot create %s", ddir);
+        hv_err_set(e, HV_FAILED, "disk_make", "cannot create %s", ddir);
         return;
     }
     snprintf(base, sizeof base, "%s/src", ddir);
@@ -1671,7 +1678,7 @@ done:
 static void build_vm_exit(pid_t pid, int status, void *ud);
 
 /* A build's VMM, for recovery after a runner crash: the same backend record a
- * run persists (runs/<id>/state.json "backend"), in builds/<id>/vm.json. */
+ * run persists (runs/<id>/state.json "backend"), in builds/<id>/vm-record.json. */
 static void build_persist_vm(BuildJob *b)
 {
     HvJson j;
@@ -1679,7 +1686,7 @@ static void build_persist_vm(BuildJob *b)
     b->m->be->meta_json(&b->vm, &j.w);
     char *t = hv_json_take(&j);
     char p[700];
-    snprintf(p, sizeof p, "%s/vm.json", b->dir);
+    snprintf(p, sizeof p, "%s/vm-record.json", b->dir);
     if (!t || hv_write_file(p, t, strlen(t), 0600) != 0)
         hv_log("cannot record a build's VMM; recovery may not find it", "\"build\":\"%s\"", b->id);
     free(t);
@@ -1784,7 +1791,7 @@ static void build_cleanup_vm(BuildJob *b)
     if (b->vm_started) b->m->be->cleanup(b->m->c, &b->vm);
     b->vm_started = 0;
     char vj[700];
-    snprintf(vj, sizeof vj, "%s/vm.json", b->dir);
+    snprintf(vj, sizeof vj, "%s/vm-record.json", b->dir);
     unlink(vj);                    /* the VMM record goes with the VMM */
     if (b->slot >= 0) free_slot(b->m, b->slot);
     b->slot = -1;
@@ -2258,8 +2265,9 @@ static void h_health(KlHttpRequest *req, KlHttpResponse *res, void *ud)
     if (authorize(m, req, &c, &e) != 0) return respond_err(res, &e);
     HvBuf b = {0};
     hv_buf_fmt(&b, "{\"ok\":true,\"version\":\"%s\",\"mode\":\"%s\",\"backend\":\"%s\","
-                   "\"isolation\":\"%s\",\"uid\":%d}", HV_VERSION, m->c->system ? "system" : "dev",
-               m->be->name, m->c->vm.isolation, (int)c.uid);
+                   "\"isolation\":\"%s\",\"hypervisor\":\"%s\",\"uid\":%d}", HV_VERSION,
+               m->c->system ? "system" : "dev", m->be->name, m->c->vm.isolation, m->c->hypervisor,
+               (int)c.uid);
     respond(res, 200, hv_buf_take(&b));
 }
 
@@ -2348,6 +2356,9 @@ static void h_build(KlHttpRequest *req, KlHttpResponse *res, void *ud)
         hv_err_set(&e, HV_USAGE, "not_source", "stage %s is a package, not a source tree", sid);
     if (!e.code && strcmp(rd, st->review_digest))
         hv_err_set(&e, HV_REFUSED, "review_stale", "the build review changed; review it again");
+    if (!e.code && vms_total(m) >= m->c->limits.max_runs)
+        hv_err_set(&e, HV_BUSY, "quota_runs_total", "the host runs %d VMs (limit %d)", vms_total(m),
+                   m->c->limits.max_runs);
     if (!e.code && building_count(m, c.uid) >= m->c->limits.max_builds_per_user)
         hv_err_set(&e, HV_BUSY, "quota_builds", "you have %d builds running (limit %d)",
                    building_count(m, c.uid), m->c->limits.max_builds_per_user);
@@ -2863,10 +2874,7 @@ HvManager *hv_manager_new(HvConfig *c, const HvBackend *be, KlHttpServer *srv, K
 static int reap_record(HvManager *m, const ShJsonValue *meta, const char *what)
 {
     const char *bn = meta && sh_json_type(meta) == SH_JSON_OBJECT ? hv_json_str(meta, "backend") : NULL;
-    const HvBackend *rb = !bn ? NULL
-                          : !strcmp(bn, "firecracker") ? hv_backend_firecracker()
-                          : (!strcmp(bn, "process") && !m->c->system) ? hv_backend_process()
-                          : NULL;
+    const HvBackend *rb = hv_backend_named(bn, m->c->system);
     if (rb) return rb->reap_stale(m->c, meta) > 0;
     if (meta)
         hv_log("cannot reap a VM left by another backend; ending it only", "\"id\":\"%s\"", what);
@@ -2877,14 +2885,14 @@ int hv_manager_recover(HvManager *m, int *reaped)
 {
     *reaped = 0;
     char dir[700], p[900];
-    /* Builds first: their VMM records live in builds/<id>/vm.json, which the
+    /* Builds first: their VMM records live in builds/<id>/vm-record.json, which the
      * purge below removes. */
     {
         DIR *bd = opendir(hv_state(m->c, dir, sizeof dir, "builds", NULL));
         struct dirent *de;
         while (bd && (de = readdir(bd))) {
             if (de->d_name[0] == '.') continue;
-            snprintf(p, sizeof p, "%s/%s/vm.json", dir, de->d_name);
+            snprintf(p, sizeof p, "%s/%s/vm-record.json", dir, de->d_name);
             char *t = NULL;
             size_t n = 0;
             if (hv_read_file(p, 1u << 16, &t, &n) != 0) continue;

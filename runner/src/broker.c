@@ -95,7 +95,6 @@ struct HvBroker {
     HvEventFn ev_fn;
     void *ud;
     int lfd;
-    char path[512];
     Grant *grants;
     Conn *conns;
     int nconns, pending, closed, want_free;
@@ -677,33 +676,14 @@ HvBroker *hv_broker_new(KlEventCtx *ev, KlThreadPool *pool, const HvConfig *c,
     return b;
 }
 
-int hv_broker_listen(HvBroker *b, const char *path, HvErr *e)
+int hv_broker_listen(HvBroker *b, int fd, HvErr *e)
 {
-    struct sockaddr_un sa;
-    memset(&sa, 0, sizeof sa);
-    sa.sun_family = AF_UNIX;
-    if (strlen(path) >= sizeof sa.sun_path) {
-        hv_err_set(e, HV_FAILED, "path_too_long", "broker socket path too long: %s", path);
-        return -1;
-    }
-    snprintf(sa.sun_path, sizeof sa.sun_path, "%s", path);
-    unlink(path);
-    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
-    if (fd < 0 || bind(fd, (struct sockaddr *)&sa, sizeof sa) != 0 || listen(fd, 64) != 0) {
-        if (fd >= 0) close(fd);
-        hv_err_set(e, HV_FAILED, "broker_listen", "cannot listen on %s: %s", path, strerror(errno));
-        return -1;
-    }
-    chmod(path, 0600);
-    hv_set_nonblock(fd);
-    hv_set_cloexec(fd);
     if (kl_watcher_add(b->ev, fd, KL_EVENT_READ, on_accept, b) != 0) {
         close(fd);
         hv_err_set(e, HV_FAILED, "broker_listen", "cannot watch the broker socket");
         return -1;
     }
     b->lfd = fd;
-    snprintf(b->path, sizeof b->path, "%s", path);
     return 0;
 }
 
@@ -720,8 +700,7 @@ void hv_broker_close(HvBroker *b)
     if (b->lfd >= 0) {
         kl_watcher_del(b->ev, b->lfd);
         close(b->lfd);
-        b->lfd = -1;
-        unlink(b->path);
+        b->lfd = -1;            /* the socket file goes with the VM's directory */
     }
 }
 

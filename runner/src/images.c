@@ -55,7 +55,7 @@ static int copy_one(const char *s, const char *d, int exec)
 int hv_copy_plain(const char *src_root, const char *dst_root, const HvFileSet *only, HvErr *e)
 {
     if (hv_mkdirs(dst_root, 0755) != 0) {
-        hv_err_set(e, HV_FAILED, "image_tree", "cannot create %s", dst_root);
+        hv_err_set(e, HV_FAILED, "disk_make", "cannot create %s", dst_root);
         return -1;
     }
     char s[4096], d[4096];
@@ -83,7 +83,7 @@ int hv_copy_plain(const char *src_root, const char *dst_root, const HvFileSet *o
     chmod(dst_root, 0555);
     return 0;
 fail:
-    hv_err_set(e, HV_FAILED, "image_tree", "cannot copy %s into the image tree", only->f[0].name);
+    hv_err_set(e, HV_FAILED, "disk_make", "cannot copy %s into the image tree", only->f[0].name);
     return -1;
 }
 
@@ -91,13 +91,13 @@ int hv_mkfs_ext4(const HvConfig *c, const char *tree, const char *img, const cha
                  int size_mib, uid_t owner, HvErr *e)
 {
     if (size_mib <= 0 || size_mib > 65536) {
-        hv_err_set(e, HV_FAILED, "image", "bad image size %d MiB for %s", size_mib, label);
+        hv_err_set(e, HV_FAILED, "disk_make", "bad image size %d MiB for %s", size_mib, label);
         return -1;
     }
     int fd = open(img, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0 || ftruncate(fd, (off_t)size_mib << 20) != 0) {
         if (fd >= 0) close(fd);
-        hv_err_set(e, HV_FAILED, "image", "cannot create %s: %s", img, strerror(errno));
+        hv_err_set(e, HV_FAILED, "disk_make", "cannot create %s: %s", img, strerror(errno));
         return -1;
     }
     close(fd);
@@ -125,7 +125,7 @@ int hv_mkfs_ext4(const HvConfig *c, const char *tree, const char *img, const cha
     char *out = NULL;
     size_t n = 0;
     if (hv_run(&s, &status, &out, &n) != 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-        hv_err_set(e, HV_FAILED, "mkfs_failed", "mkfs.ext4 %s: %s", label, out ? out : "did not run");
+        hv_err_set(e, HV_FAILED, "disk_make", "mkfs.ext4 %s: %s", label, out ? out : "did not run");
         free(out);
         return -1;
     }
@@ -137,7 +137,7 @@ int hv_mkfs_ext4(const HvConfig *c, const char *tree, const char *img, const cha
         HvSpawn d = {.argv = dargv, .timeout_s = 60, .out_max = 1024, .stdout_fd = -1};
         out = NULL;
         if (hv_run(&d, &status, &out, &n) != 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-            hv_err_set(e, HV_FAILED, "mkfs_failed", "debugfs (lost+found) %s: %s", label,
+            hv_err_set(e, HV_FAILED, "disk_make", "debugfs (lost+found) %s: %s", label,
                        out ? out : "did not run");
             free(out);
             return -1;

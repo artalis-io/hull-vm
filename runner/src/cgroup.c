@@ -44,7 +44,7 @@ static int enable_controllers(const char *dir, HvErr *e)
     const char *ctl[] = {"+cpu", "+memory", "+pids", NULL};
     for (int i = 0; ctl[i]; i++) {
         if (write_str(p, ctl[i]) != 0) {
-            hv_err_set(e, HV_DEPENDENCY, "cgroup",
+            hv_err_set(e, HV_DEPENDENCY, "confine",
                        "cannot enable %s in %s: %s (is the unit Delegate=yes?)", ctl[i] + 1, dir,
                        strerror(errno));
             return -1;
@@ -67,7 +67,7 @@ int hv_cgroup_setup(HvConfig *c, HvErr *e)
     }
     if (f) fclose(f);
     if (!own[0] || !strcmp(own, "/")) {
-        hv_err_set(e, HV_DEPENDENCY, "cgroup",
+        hv_err_set(e, HV_DEPENDENCY, "confine",
                    "no cgroup v2 service cgroup (run under systemd, or set vm.cgroups \"off\")");
         return -1;
     }
@@ -79,7 +79,7 @@ int hv_cgroup_setup(HvConfig *c, HvErr *e)
     snprintf(leaf, sizeof leaf, "%s/runner", base);
     snprintf(vms, sizeof vms, "%s/vms", base);
     if ((mkdir(leaf, 0755) != 0 && errno != EEXIST) || (mkdir(vms, 0755) != 0 && errno != EEXIST)) {
-        hv_err_set(e, HV_DEPENDENCY, "cgroup", "cannot create cgroups under %s: %s", base,
+        hv_err_set(e, HV_DEPENDENCY, "confine", "cannot create cgroups under %s: %s", base,
                    strerror(errno));
         return -1;
     }
@@ -87,14 +87,14 @@ int hv_cgroup_setup(HvConfig *c, HvErr *e)
     snprintf(procs, sizeof procs, "%s/cgroup.procs", leaf);
     snprintf(pid, sizeof pid, "%d", (int)getpid());
     if (write_str(procs, pid) != 0) {
-        hv_err_set(e, HV_DEPENDENCY, "cgroup", "cannot move the runner into %s: %s", leaf,
+        hv_err_set(e, HV_DEPENDENCY, "confine", "cannot move the runner into %s: %s", leaf,
                    strerror(errno));
         return -1;
     }
     /* The unit's UMask (0077) would make these 0700; limits are not secret,
      * and systemd's own cgroups are 0755. */
     if (chmod(leaf, 0755) != 0 || chmod(vms, 0755) != 0) {
-        hv_err_set(e, HV_DEPENDENCY, "cgroup", "cannot set the mode of %s: %s", vms, strerror(errno));
+        hv_err_set(e, HV_DEPENDENCY, "confine", "cannot set the mode of %s: %s", vms, strerror(errno));
         return -1;
     }
     if (enable_controllers(base, e) != 0 || enable_controllers(vms, e) != 0) return -1;

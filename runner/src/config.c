@@ -410,10 +410,6 @@ int hv_config_preflight(HvConfig *c, HvErr *e)
             return -1;
         }
     }
-    if (fc && !c->system && access("/dev/kvm", R_OK | W_OK) != 0) {
-        hv_err_set(e, HV_PRIV, "no_kvm", "no read/write access to /dev/kvm (add the user to group kvm)");
-        return -1;
-    }
     HvTrust t;
     if (hv_trust_load(c, &t, e) != 0) return -1;
     HvLocalPolicy lp;

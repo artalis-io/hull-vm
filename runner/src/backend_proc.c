@@ -63,15 +63,6 @@ static int copy_tree(const char *src, const char *dst, mode_t fmode_ro)
     return rc;
 }
 
-static int p_binary_supported(const char *path, char *why, size_t n)
-{
-    if (access(path, X_OK) != 0) {
-        snprintf(why, n, "the app binary is not executable");
-        return -1;
-    }
-    return 0;
-}
-
 static int p_drive_from_tree(const HvConfig *c, const char *tree, const char *out_base,
                              const char *label, int ro, int size_mib, uid_t owner, char *path_out,
                              size_t n, HvErr *e)
@@ -83,28 +74,28 @@ static int p_drive_from_tree(const HvConfig *c, const char *tree, const char *ou
     } else if (copy_tree(tree, out_base, ro ? 0444 : 0644) == 0) {
         return 0;
     }
-    hv_err_set(e, HV_FAILED, "drive", "cannot prepare %s", out_base);
+    hv_err_set(e, HV_FAILED, "disk_make", "cannot prepare %s", out_base);
     return -1;
 }
 
 static int p_prepare(const HvConfig *c, HvVm *vm, HvErr *e)
 {
-    snprintf(vm->root, sizeof vm->root, "%s/vms/%s", c->state_dir, vm->spec.run_id);
-    if (hv_mkdirs(vm->root, 0700) != 0) {
-        hv_err_set(e, HV_FAILED, "workdir", "cannot create %s", vm->root);
+    snprintf(vm->be.root, sizeof vm->be.root, "%s/vms/%s", c->state_dir, vm->spec.run_id);
+    if (hv_mkdirs(vm->be.root, 0700) != 0) {
+        hv_err_set(e, HV_FAILED, "confine", "cannot create %s", vm->be.root);
         return -1;
     }
     for (int i = 0; i < vm->spec.ndrives; i++)
-        snprintf(vm->drive_paths[i], sizeof vm->drive_paths[i], "%s", vm->spec.drives[i].host_path);
-    vm->uid = getuid();
-    vm->gid = getgid();
+        snprintf(vm->be.drive_paths[i], sizeof vm->be.drive_paths[i], "%s", vm->spec.drives[i].host_path);
+    vm->be.uid = getuid();
+    vm->be.gid = getgid();
     return 0;
 }
 
 static const char *drive(HvVm *vm, const char *name)
 {
     for (int i = 0; i < vm->spec.ndrives; i++)
-        if (!strcmp(vm->spec.drives[i].name, name)) return vm->drive_paths[i];
+        if (!strcmp(vm->spec.drives[i].name, name)) return vm->be.drive_paths[i];
     return NULL;
 }
 
@@ -158,16 +149,12 @@ fail:
     return -1;
 }
 
-static int p_host_listen_path(HvVm *vm, uint32_t port, char *out, size_t n)
+static int p_stream_listen(const HvConfig *c, HvVm *vm, uint32_t port, HvErr *e)
 {
-    snprintf(out, n, "%s/v.sock_%u", vm->root, port);
-    return 0;
-}
-
-static int p_prepare_listener(HvVm *vm, const char *path)
-{
-    (void)vm;
-    return chmod(path, 0600);
+    (void)c;
+    char path[700];
+    snprintf(path, sizeof path, "%s/v.sock_%u", vm->be.root, port);
+    return hv_listen_unix(path, 0, 0, 0, e);
 }
 
 static int free_port(void)
@@ -192,13 +179,13 @@ static int p_start(const HvConfig *c, HvVm *vm, HvErr *e)
      * never straight to a file the guest could fill. */
     int cp[2];
     if (pipe(cp) != 0) {
-        hv_err_set(e, HV_FAILED, "log", "cannot create the console pipe");
+        hv_err_set(e, HV_FAILED, "vmm_start", "cannot create the console pipe");
         return -1;
     }
     hv_set_cloexec(cp[0]);
     int log = cp[1];
     char home[700], cwd[700], port[16], app[700], sig[700], script[1024];
-    snprintf(home, sizeof home, "HOME=%s/home", vm->root);
+    snprintf(home, sizeof home, "HOME=%s/home", vm->be.root);
     hv_mkdirs(home + 5, 0700);
     const char *argv[16];
     const char *envp[8];
@@ -222,7 +209,7 @@ static int p_start(const HvConfig *c, HvVm *vm, HvErr *e)
         envp[4] = hullv;
         envp[5] = "LC_ALL=C";
         envp[6] = NULL;
-        snprintf(cwd, sizeof cwd, "%s", vm->root);
+        snprintf(cwd, sizeof cwd, "%s", vm->be.root);
     } else {
         snprintf(cwd, sizeof cwd, "%s/app", drive(vm, "data"));
         hv_mkdirs(cwd, 0755);
@@ -232,8 +219,8 @@ static int p_start(const HvConfig *c, HvVm *vm, HvErr *e)
             snprintf(dst, sizeof dst, "%s/input", cwd);
             copy_tree(in, dst, 0444);
         }
-        vm->proc_port = free_port();
-        snprintf(port, sizeof port, "%d", vm->proc_port);
+        vm->be.proc_port = free_port();
+        snprintf(port, sizeof port, "%d", vm->be.proc_port);
         snprintf(app, sizeof app, "%s/app", drive(vm, "pkg"));
         snprintf(sig, sizeof sig, "%s/signer.pub", drive(vm, "pkg"));
         char sigsrc[800], sigdst[800];
@@ -258,13 +245,13 @@ static int p_start(const HvConfig *c, HvVm *vm, HvErr *e)
         envp[2] = "LC_ALL=C";
         envp[3] = NULL;
         dprintf(log, "hull-vm-init: (process backend, NO isolation) app on 127.0.0.1:%d\n",
-                vm->proc_port);
+                vm->be.proc_port);
     }
     pid_t pid = fork();
     if (pid < 0) {
         close(log);
         close(cp[0]);
-        hv_err_set(e, HV_FAILED, "fork", "cannot start");
+        hv_err_set(e, HV_FAILED, "vmm_start", "cannot start");
         return -1;
     }
     if (pid == 0) {
@@ -285,13 +272,13 @@ static int p_start(const HvConfig *c, HvVm *vm, HvErr *e)
     close(log);
     vm->console_fd = cp[0];
     vm->pid = pid;
-    vm->starttime = hv_proc_starttime(pid);
+    vm->be.starttime = hv_proc_starttime(pid);
     return 0;
 }
 
-static int p_connect(HvVm *vm, uint32_t port)
+static int p_connect_fd(HvVm *vm, uint32_t port)
 {
-    if (port != 80 || vm->proc_port <= 0) return -1;
+    if (port != 80 || vm->be.proc_port <= 0) return -1;
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return -1;
     hv_set_nonblock(fd);
@@ -299,7 +286,7 @@ static int p_connect(HvVm *vm, uint32_t port)
     struct sockaddr_in a;
     memset(&a, 0, sizeof a);
     a.sin_family = AF_INET;
-    a.sin_port = htons((uint16_t)vm->proc_port);
+    a.sin_port = htons((uint16_t)vm->be.proc_port);
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (connect(fd, (struct sockaddr *)&a, sizeof a) != 0 && errno != EINPROGRESS) {
         close(fd);
@@ -308,10 +295,13 @@ static int p_connect(HvVm *vm, uint32_t port)
     return fd;
 }
 
-static int p_connect_preamble(HvVm *vm, uint32_t port, char *out, size_t n)
+/* The test double's "guest" listens on a loopback TCP port: no handshake. */
+static int p_stream_connect(KlEventCtx *ev, HvVm *vm, uint32_t port, int timeout_ms, HvDialCb cb,
+                            void *ud)
 {
-    (void)vm; (void)port; (void)out; (void)n;
-    return 0;
+    int fd = p_connect_fd(vm, port);
+    if (fd < 0) return -1;
+    return hv_dial_fd(ev, fd, NULL, NULL, timeout_ms, cb, ud);
 }
 
 static int p_request_stop(HvVm *vm)
@@ -327,7 +317,7 @@ static int p_kill(HvVm *vm)
 static int p_cleanup(const HvConfig *c, HvVm *vm)
 {
     (void)c;
-    return hv_rmtree(vm->root);
+    return hv_rmtree(vm->be.root);
 }
 
 static int p_reap_stale(const HvConfig *c, const ShJsonValue *meta)
@@ -349,23 +339,20 @@ static int p_meta_json(HvVm *vm, ShJsonWriter *w)
     sh_json_write_object_start(w);
     sh_json_write_kv_string(w, "backend", "process");
     sh_json_write_kv_string(w, "run_id", vm->spec.run_id);
-    sh_json_write_kv_string(w, "root", vm->root);
+    sh_json_write_kv_string(w, "root", vm->be.root);
     sh_json_write_kv_int(w, "pid", vm->pid);
-    sh_json_write_kv_int(w, "starttime", (int64_t)vm->starttime);
+    sh_json_write_kv_int(w, "starttime", (int64_t)vm->be.starttime);
     return sh_json_write_object_end(w);
 }
 
 static const HvBackend PROC = {
     .name = "process",
-    .binary_supported = p_binary_supported,
     .drive_from_tree = p_drive_from_tree,
     .prepare = p_prepare,
     .disk_extract = p_disk_extract,
-    .host_listen_path = p_host_listen_path,
-    .prepare_listener = p_prepare_listener,
+    .stream_listen = p_stream_listen,
     .start = p_start,
-    .connect = p_connect,
-    .connect_preamble = p_connect_preamble,
+    .stream_connect = p_stream_connect,
     .request_stop = p_request_stop,
     .kill = p_kill,
     .cleanup = p_cleanup,

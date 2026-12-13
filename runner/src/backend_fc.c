@@ -2,7 +2,8 @@
  * backend_fc.c - Firecracker on Linux/KVM, through the jailer (system mode)
  * or directly (dev mode, vm.isolation "none": not an isolation boundary).
  *
- * Jail layout (<jail_base>/firecracker/<run>/root, the VMM's chroot):
+ * Files in the VM's root (confine.c: with the jailer, its chroot
+ * <jail_base>/firecracker/<run>/root):
  *   vmlinux, rootfs.ext4         hard links (or copies) of the shared images
  *   pkg.ext4, data.ext4, ...     private drives, owned by the run's uid, 0600
  *   vm.json                      Firecracker --config-file
@@ -29,32 +30,11 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
-#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #define BOOT_ARGS "console=ttyS0 reboot=k panic=1 pci=off quiet loglevel=3 root=/dev/vda ro " \
                   "rootfstype=ext4 init=/sbin/hull-vm-init random.trust_cpu=on"
-
-static int fc_binary_supported(const char *path, char *why, size_t n)
-{
-    char arch[16];
-    if (hv_elf_arch(path, arch, sizeof arch, why, n) != 0) {
-        size_t l = strlen(why);
-        struct utsname u;
-        uname(&u);
-        snprintf(why + l, n - l, "; this host boots linux-%s guests", u.machine);
-        return -1;
-    }
-    struct utsname u;
-    uname(&u);
-    const char *host = !strcmp(u.machine, "arm64") ? "aarch64" : u.machine;
-    if (strcmp(arch, host)) {
-        snprintf(why, n, "the app binary is linux-%s; this host boots linux-%s guests", arch, host);
-        return -1;
-    }
-    return 0;
-}
 
 static int fc_drive_from_tree(const HvConfig *c, const char *tree, const char *out_base,
                               const char *label, int ro, int size_mib, uid_t owner,
@@ -75,11 +55,12 @@ static int fc_disk_extract(const HvConfig *c, HvVm *vm, const char *drive, const
                            const uint64_t *caps, int n, const char *dest, uid_t *uid_out,
                            gid_t *gid_out, HvErr *e)
 {
-    uid_t xuid = vm->jailed ? vm->uid : c->helper_uid;
-    gid_t xgid = vm->jailed ? vm->gid : c->helper_gid;
+    uid_t xuid;
+    gid_t xgid;
+    hv_confiner_select(c)->extract_identity(c, vm, &xuid, &xgid);
     int drop = c->system;
     char jimg[700], img[700];
-    if (snprintf(jimg, sizeof jimg, "%s/%s.ext4", vm->root, drive) >= (int)sizeof jimg ||
+    if (snprintf(jimg, sizeof jimg, "%s/%s.ext4", vm->be.root, drive) >= (int)sizeof jimg ||
         snprintf(img, sizeof img, "%s/%s.ext4", scratch, drive) >= (int)sizeof img) {
         hv_err_set(e, HV_FAILED, "disk_extract", "path too long");
         return -1;
@@ -162,39 +143,21 @@ static int link_or_copy(const char *src, const char *dst)
 
 static int fc_prepare(const HvConfig *c, HvVm *vm, HvErr *e)
 {
-    vm->jailed = !strcmp(c->vm.isolation, "jailer");
-    if (vm->jailed) {
-        vm->uid = (uid_t)(c->vm.jail_uid_base + vm->spec.slot);
-        vm->gid = (gid_t)(c->vm.jail_uid_base + vm->spec.slot);
-        snprintf(vm->root, sizeof vm->root, "%s/firecracker/%s/root", c->vm.jail_base,
-                 vm->spec.run_id);
-    } else {
-        vm->uid = getuid();
-        vm->gid = getgid();
-        snprintf(vm->root, sizeof vm->root, "%s/vms/%s", c->state_dir, vm->spec.run_id);
-    }
-    if (hv_mkdirs(vm->root, 0750) != 0) {
-        hv_err_set(e, HV_FAILED, "jail", "cannot create %s: %s", vm->root, strerror(errno));
-        return -1;
-    }
-    if (vm->jailed && chown(vm->root, 0, vm->gid) != 0) {
-        hv_err_set(e, HV_FAILED, "jail", "cannot chown %s", vm->root);
-        return -1;
-    }
+    const HvConfiner *cf = hv_confiner_select(c);
+    if (cf->place(c, vm, "firecracker", e) != 0) return -1;
     char p[700];
-    snprintf(p, sizeof p, "%s/vmlinux", vm->root);
+    snprintf(p, sizeof p, "%s/vmlinux", vm->be.root);
     if (link_or_copy(vm->spec.kernel, p) != 0) goto fail_img;
-    snprintf(p, sizeof p, "%s/rootfs.ext4", vm->root);
+    snprintf(p, sizeof p, "%s/rootfs.ext4", vm->be.root);
     if (link_or_copy(vm->spec.rootfs, p) != 0) goto fail_img;
     for (int i = 0; i < vm->spec.ndrives; i++) {
-        snprintf(p, sizeof p, "%s/%s.ext4", vm->root, vm->spec.drives[i].name);
+        snprintf(p, sizeof p, "%s/%s.ext4", vm->be.root, vm->spec.drives[i].name);
         if (hv_move_file(vm->spec.drives[i].host_path, p) != 0) goto fail_img;
-        if (vm->jailed && chown(p, vm->uid, vm->gid) != 0) goto fail_img;
+        if (cf->own(vm, p) != 0) goto fail_img;
         chmod(p, 0600);
         snprintf(vm->spec.drives[i].host_path, sizeof vm->spec.drives[i].host_path, "%s", p);
     }
-    /* vm.json */
-    const char *pre = vm->jailed ? "" : vm->root;
+    /* vm.json: paths as the VMM sees them (in its chroot, when confined). */
     HvJson j;
     hv_json_init(&j);
     ShJsonWriter *w = &j.w;
@@ -206,7 +169,7 @@ static int fc_prepare(const HvConfig *c, HvVm *vm, HvErr *e)
     sh_json_write_object_start(w);
     sh_json_write_key(w, "boot-source");
     sh_json_write_object_start(w);
-    snprintf(path, sizeof path, "%s/vmlinux", pre);
+    cf->vmm_path(vm, "vmlinux", path, sizeof path);
     sh_json_write_kv_string(w, "kernel_image_path", path);
     sh_json_write_kv_string(w, "boot_args", args);
     sh_json_write_object_end(w);
@@ -214,7 +177,7 @@ static int fc_prepare(const HvConfig *c, HvVm *vm, HvErr *e)
     sh_json_write_array_start(w);
     sh_json_write_object_start(w);
     sh_json_write_kv_string(w, "drive_id", "rootfs");
-    snprintf(path, sizeof path, "%s/rootfs.ext4", pre);
+    cf->vmm_path(vm, "rootfs.ext4", path, sizeof path);
     sh_json_write_kv_string(w, "path_on_host", path);
     sh_json_write_kv_bool(w, "is_root_device", true);
     sh_json_write_kv_bool(w, "is_read_only", true);
@@ -222,7 +185,9 @@ static int fc_prepare(const HvConfig *c, HvVm *vm, HvErr *e)
     for (int i = 0; i < vm->spec.ndrives; i++) {
         sh_json_write_object_start(w);
         sh_json_write_kv_string(w, "drive_id", vm->spec.drives[i].name);
-        snprintf(path, sizeof path, "%s/%s.ext4", pre, vm->spec.drives[i].name);
+        char dn[64];
+        snprintf(dn, sizeof dn, "%s.ext4", vm->spec.drives[i].name);
+        cf->vmm_path(vm, dn, path, sizeof path);
         sh_json_write_kv_string(w, "path_on_host", path);
         sh_json_write_kv_bool(w, "is_root_device", false);
         sh_json_write_kv_bool(w, "is_read_only", vm->spec.drives[i].read_only);
@@ -238,34 +203,37 @@ static int fc_prepare(const HvConfig *c, HvVm *vm, HvErr *e)
     sh_json_write_key(w, "vsock");
     sh_json_write_object_start(w);
     sh_json_write_kv_int(w, "guest_cid", 3);
-    snprintf(path, sizeof path, "%s/v.sock", pre);
+    cf->vmm_path(vm, "v.sock", path, sizeof path);
     sh_json_write_kv_string(w, "uds_path", path);
     sh_json_write_object_end(w);
     sh_json_write_object_end(w);
     char *cfg = hv_json_take(&j);
-    snprintf(p, sizeof p, "%s/vm.json", vm->root);
+    snprintf(p, sizeof p, "%s/vm.json", vm->be.root);
     int rc = hv_write_file(p, cfg, strlen(cfg), 0400);
     free(cfg);
-    if (rc != 0 || (vm->jailed && chown(p, vm->uid, vm->gid) != 0)) {
-        hv_err_set(e, HV_FAILED, "jail", "cannot write %s", p);
+    if (rc != 0 || cf->own(vm, p) != 0) {
+        hv_err_set(e, HV_FAILED, "vmm_start", "cannot write %s", p);
         return -1;
     }
     return 0;
 fail_img:
-    hv_err_set(e, HV_FAILED, "jail", "cannot place %s: %s", p, strerror(errno));
+    hv_err_set(e, HV_FAILED, "vmm_start", "cannot place %s: %s", p, strerror(errno));
     return -1;
 }
 
-static int fc_host_listen_path(HvVm *vm, uint32_t port, char *out, size_t n)
+/* Firecracker forwards a guest connection to vsock port P to <uds>_P: the
+ * listener lives in the jail, owned by the VM's uid (only its VMM connects). */
+static int fc_stream_listen(const HvConfig *c, HvVm *vm, uint32_t port, HvErr *e)
 {
-    snprintf(out, n, "%s/v.sock_%u", vm->root, port);
-    return 0;
-}
-
-static int fc_prepare_listener(HvVm *vm, const char *path)
-{
-    if (vm->jailed && chown(path, vm->uid, vm->gid) != 0) return -1;
-    return chmod(path, 0600);
+    char path[700];
+    snprintf(path, sizeof path, "%s/v.sock_%u", vm->be.root, port);
+    int fd = hv_listen_unix(path, 0, 0, 0, e);
+    if (fd >= 0 && hv_confiner_select(c)->own(vm, path) != 0) {
+        close(fd);
+        hv_err_set(e, HV_FAILED, "transport", "cannot hand %s to the VM", path);
+        return -1;
+    }
+    return fd;
 }
 
 static int fc_start(const HvConfig *c, HvVm *vm, HvErr *e)
@@ -274,45 +242,27 @@ static int fc_start(const HvConfig *c, HvVm *vm, HvErr *e)
      * never straight to a file the guest could fill. */
     int cp[2];
     if (pipe(cp) != 0) {
-        hv_err_set(e, HV_FAILED, "log", "cannot create the console pipe");
+        hv_err_set(e, HV_FAILED, "vmm_start", "cannot create the console pipe");
         return -1;
     }
     hv_set_cloexec(cp[0]);
     int log = cp[1];
-    const char *argv[56];
-    int k = 0;
-    char uid[16], gid[16], api[600], cfgp[600];
-    char cgstore[4][96];
-    if (vm->jailed) {
-        snprintf(uid, sizeof uid, "%u", (unsigned)vm->uid);
-        snprintf(gid, sizeof gid, "%u", (unsigned)vm->gid);
-        argv[k++] = c->vm.jailer;
-        argv[k++] = "--id";
-        argv[k++] = vm->spec.run_id;
-        argv[k++] = "--exec-file";
-        argv[k++] = c->vm.firecracker;
-        argv[k++] = "--uid";
-        argv[k++] = uid;
-        argv[k++] = "--gid";
-        argv[k++] = gid;
-        argv[k++] = "--chroot-base-dir";
-        argv[k++] = c->vm.jail_base;
-        for (int i = 0; i < c->vm.jailer_argc && k < 30; i++) argv[k++] = c->vm.jailer_args[i];
-        k += hv_cgroup_jailer_args(c, vm->spec.mem_mib, vm->spec.vcpus, cgstore, argv + k, 40 - k);
-        argv[k++] = "--";
-        argv[k++] = "--api-sock";
-        argv[k++] = "/api.sock";
-        argv[k++] = "--config-file";
-        argv[k++] = "/vm.json";
-    } else {
-        snprintf(api, sizeof api, "%s/api.sock", vm->root);
-        snprintf(cfgp, sizeof cfgp, "%s/vm.json", vm->root);
-        argv[k++] = c->vm.firecracker;
-        argv[k++] = "--api-sock";
-        argv[k++] = api;
-        argv[k++] = "--config-file";
-        argv[k++] = cfgp;
+    const HvConfiner *cf = hv_confiner_select(c);
+    const char *argv[64];
+    char store[8][96], api[600], cfgp[600];
+    int k = cf->wrap(c, vm, c->vm.firecracker, argv, 48, store);
+    if (k < 0) {
+        close(log);
+        close(cp[0]);
+        hv_err_set(e, HV_FAILED, "confine", "cannot build the confined command");
+        return -1;
     }
+    cf->vmm_path(vm, "api.sock", api, sizeof api);
+    cf->vmm_path(vm, "vm.json", cfgp, sizeof cfgp);
+    argv[k++] = "--api-sock";
+    argv[k++] = api;
+    argv[k++] = "--config-file";
+    argv[k++] = cfgp;
     argv[k++] = "--level";
     argv[k++] = "Warning";
     argv[k++] = "--show-level";
@@ -321,7 +271,7 @@ static int fc_start(const HvConfig *c, HvVm *vm, HvErr *e)
     if (pid < 0) {
         close(log);
         close(cp[0]);
-        hv_err_set(e, HV_FAILED, "fork", "cannot start the VMM");
+        hv_err_set(e, HV_FAILED, "vmm_start", "cannot start the VMM");
         return -1;
     }
     if (pid == 0) {
@@ -331,7 +281,7 @@ static int fc_start(const HvConfig *c, HvVm *vm, HvErr *e)
         dup2(log, 1);
         dup2(log, 2);
         hv_close_from3();
-        if (chdir(vm->root) != 0) _exit(126);
+        if (chdir(vm->be.root) != 0) _exit(126);
         sigset_t none;
         sigemptyset(&none);
         sigprocmask(SIG_SETMASK, &none, NULL);
@@ -343,17 +293,16 @@ static int fc_start(const HvConfig *c, HvVm *vm, HvErr *e)
     close(log);
     vm->console_fd = cp[0];
     vm->pid = pid;
-    vm->starttime = hv_proc_starttime(pid);
+    vm->be.starttime = hv_proc_starttime(pid);
     return 0;
 }
 
-static int fc_connect(HvVm *vm, uint32_t port)
+static int fc_connect(HvVm *vm)
 {
-    (void)port;
     struct sockaddr_un sa;
     memset(&sa, 0, sizeof sa);
     sa.sun_family = AF_UNIX;
-    if (snprintf(sa.sun_path, sizeof sa.sun_path, "%s/v.sock", vm->root) >= (int)sizeof sa.sun_path)
+    if (snprintf(sa.sun_path, sizeof sa.sun_path, "%s/v.sock", vm->be.root) >= (int)sizeof sa.sun_path)
         return -1;
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return -1;
@@ -367,10 +316,16 @@ static int fc_connect(HvVm *vm, uint32_t port)
     return fd;
 }
 
-static int fc_connect_preamble(HvVm *vm, uint32_t port, char *out, size_t n)
+/* Firecracker's hybrid vsock: connect to the run's v.sock, send
+ * "CONNECT <port>\n", and the stream is the guest's once "OK <n>\n" arrives. */
+static int fc_stream_connect(KlEventCtx *ev, HvVm *vm, uint32_t port, int timeout_ms, HvDialCb cb,
+                             void *ud)
 {
-    (void)vm;
-    return snprintf(out, n, "CONNECT %u\n", port);
+    int fd = fc_connect(vm);
+    if (fd < 0) return -1;
+    char pre[32];
+    snprintf(pre, sizeof pre, "CONNECT %u\n", port);
+    return hv_dial_fd(ev, fd, pre, "OK ", timeout_ms, cb, ud);
 }
 
 /* PUT /actions {"action_type":"SendCtrlAltDel"}: the guest init gets SIGINT. */
@@ -379,7 +334,7 @@ static int fc_request_stop(HvVm *vm)
     struct sockaddr_un sa;
     memset(&sa, 0, sizeof sa);
     sa.sun_family = AF_UNIX;
-    if (snprintf(sa.sun_path, sizeof sa.sun_path, "%s/api.sock", vm->root) >= (int)sizeof sa.sun_path)
+    if (snprintf(sa.sun_path, sizeof sa.sun_path, "%s/api.sock", vm->be.root) >= (int)sizeof sa.sun_path)
         return -1;
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return -1;
@@ -409,29 +364,9 @@ static int fc_kill(HvVm *vm)
     return 0;
 }
 
-static void cleanup_paths(const HvConfig *c, int jailed, const char *root, const char *run_id)
-{
-    if (jailed) {
-        /* The jail is <jail_base>/firecracker/<run>/root: remove its top from
-         * the recorded root (jail_base may have changed since), or else from
-         * the configured jail_base. */
-        char top[700], tail[64];
-        snprintf(tail, sizeof tail, "/firecracker/%s/root", run_id);
-        size_t rl = root ? strlen(root) : 0, tl = strlen(tail);
-        if (rl > tl && rl - 5 < sizeof top && !strcmp(root + rl - tl, tail))
-            snprintf(top, sizeof top, "%.*s", (int)(rl - 5), root);
-        else
-            snprintf(top, sizeof top, "%s/firecracker/%s", c->vm.jail_base, run_id);
-        hv_rmtree(top);
-        hv_cgroup_remove(c, run_id);
-    } else if (root && root[0]) {
-        hv_rmtree(root);
-    }
-}
-
 static int fc_cleanup(const HvConfig *c, HvVm *vm)
 {
-    cleanup_paths(c, vm->jailed, vm->root, vm->spec.run_id);
+    hv_confiner_select(c)->remove(c, "firecracker", vm->be.root, vm->spec.run_id);
     return 0;
 }
 
@@ -445,29 +380,21 @@ static int fc_reap_stale(const HvConfig *c, const ShJsonValue *meta)
         for (int i = 0; i < 50 && (double)hv_proc_starttime(pid) == st; i++) usleep(100000);
     }
     const char *root = hv_json_str(meta, "root"), *id = hv_json_str(meta, "run_id");
-    int jailed = sh_json_as_bool(sh_json_get(meta, "jailed"), false);
-    if (id) cleanup_paths(c, jailed, root, id);
+    /* Removed by the confinement that made it, as recorded. */
+    const char *conf = hv_json_str(meta, "confinement");
+    if (!conf) conf = sh_json_as_bool(sh_json_get(meta, "jailed"), false) ? "jailer" : "none";
+    if (id) hv_confiner_named(conf)->remove(c, "firecracker", root, id);
     return killed;
 }
 
-/* Startup sweep: every per-VM cgroup (and any VMM still in it), and every
- * jail under <jail_base>/firecracker: nothing is live yet. */
 static int fc_sweep(const HvConfig *c)
 {
-    int killed = hv_cgroup_sweep(c);
-    if (strcmp(c->vm.isolation, "jailer")) return killed;
-    char top[700];
-    snprintf(top, sizeof top, "%s/firecracker", c->vm.jail_base);
-    DIR *d = opendir(top);
-    struct dirent *de;
-    while (d && (de = readdir(d))) {
-        if (de->d_name[0] == '.') continue;
-        char p[1000];
-        snprintf(p, sizeof p, "%s/%s", top, de->d_name);
-        hv_rmtree(p);
-    }
-    if (d) closedir(d);
-    return killed;
+    return hv_confiner_select(c)->sweep(c, "firecracker");
+}
+
+static void fc_ready(const HvConfig *c, HvVm *vm)
+{
+    hv_confiner_select(c)->ready(c, vm);
 }
 
 static int fc_meta_json(HvVm *vm, ShJsonWriter *w)
@@ -475,39 +402,31 @@ static int fc_meta_json(HvVm *vm, ShJsonWriter *w)
     sh_json_write_object_start(w);
     sh_json_write_kv_string(w, "backend", "firecracker");
     sh_json_write_kv_string(w, "run_id", vm->spec.run_id);
-    sh_json_write_kv_string(w, "root", vm->root);
-    sh_json_write_kv_bool(w, "jailed", vm->jailed);
-    sh_json_write_kv_int(w, "uid", (int64_t)vm->uid);
+    sh_json_write_kv_string(w, "root", vm->be.root);
+    sh_json_write_kv_string(w, "confinement", vm->be.jailed ? "jailer" : "none");
+    sh_json_write_kv_bool(w, "jailed", vm->be.jailed);
+    sh_json_write_kv_int(w, "uid", (int64_t)vm->be.uid);
     sh_json_write_kv_int(w, "pid", vm->pid);
-    sh_json_write_kv_int(w, "starttime", (int64_t)vm->starttime);
+    sh_json_write_kv_int(w, "starttime", (int64_t)vm->be.starttime);
     return sh_json_write_object_end(w);
 }
 
 static const HvBackend FC = {
     .name = "firecracker",
-    .binary_supported = fc_binary_supported,
+    .hypervisor = "kvm",
     .drive_from_tree = fc_drive_from_tree,
     .prepare = fc_prepare,
     .disk_extract = fc_disk_extract,
-    .host_listen_path = fc_host_listen_path,
-    .prepare_listener = fc_prepare_listener,
+    .stream_listen = fc_stream_listen,
     .start = fc_start,
-    .connect = fc_connect,
-    .connect_preamble = fc_connect_preamble,
+    .stream_connect = fc_stream_connect,
     .request_stop = fc_request_stop,
     .kill = fc_kill,
     .cleanup = fc_cleanup,
     .reap_stale = fc_reap_stale,
     .sweep = fc_sweep,
+    .ready = fc_ready,
     .meta_json = fc_meta_json,
 };
 
 const HvBackend *hv_backend_firecracker(void) { return &FC; }
-
-const HvBackend *hv_backend_select(const HvConfig *c, HvErr *e)
-{
-    if (!strcmp(c->vm.backend, "firecracker")) return hv_backend_firecracker();
-    if (!strcmp(c->vm.backend, "process") && !c->system) return hv_backend_process();
-    hv_err_set(e, HV_USAGE, "bad_backend", "unknown or disallowed vm.backend %s", c->vm.backend);
-    return NULL;
-}

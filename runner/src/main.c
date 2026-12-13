@@ -113,12 +113,11 @@ int main(int argc, char **argv)
     }
     const HvBackend *be = hv_backend_select(&cfg, &e);
     if (!be) return fail(&e);
-#if defined(__linux__)
-    if (strcmp(cmd, "check-config") && hv_cgroup_setup(&cfg, &e) != 0) return fail(&e);
-#endif
+    if (strcmp(cmd, "check-config") && hv_confiner_select(&cfg)->setup(&cfg, &e) != 0) return fail(&e);
     if (!strcmp(cmd, "check-config")) {
-        printf("{\"ok\":true,\"mode\":\"%s\",\"backend\":\"%s\",\"isolation\":\"%s\",\"socket\":\"%s\"}\n",
-               cfg.system ? "system" : "dev", be->name, cfg.vm.isolation, cfg.socket);
+        printf("{\"ok\":true,\"mode\":\"%s\",\"backend\":\"%s\",\"isolation\":\"%s\","
+               "\"hypervisor\":\"%s\",\"socket\":\"%s\"}\n",
+               cfg.system ? "system" : "dev", be->name, cfg.vm.isolation, cfg.hypervisor, cfg.socket);
         return 0;
     }
 
@@ -189,13 +188,18 @@ int main(int argc, char **argv)
         hv_err_set(&e, HV_FAILED, "routes", "cannot register the API");
         return fail(&e);
     }
+    /* Per-VM memory, CPU and pids limits are enforced by the jailer's cgroups
+     * only: say so when they are not (dev isolation, or cgroups off). */
+    if (!hv_confiner_select(&cfg)->limits_enforced(&cfg))
+        hv_log("per-VM memory, CPU and pids limits are NOT enforced by this confinement",
+               "\"isolation\":\"%s\",\"cgroups\":\"%s\"", cfg.vm.isolation, cfg.vm.cgroups);
     if (cfg.test_guest_exit_s)
         hv_log("TEST HOOK: run guests kill their app after a fixed time (qualification only)",
                "\"seconds\":%d", cfg.test_guest_exit_s);
     hv_log("serving", "\"socket\":\"%s\",\"mode\":\"%s\",\"backend\":\"%s\",\"isolation\":\"%s\","
-                      "\"version\":\"%s\"",
+                      "\"hypervisor\":\"%s\",\"version\":\"%s\"",
            act > 0 ? "(socket activation)" : cfg.socket, cfg.system ? "system" : "dev", be->name,
-           cfg.vm.isolation, HV_VERSION);
+           cfg.vm.isolation, cfg.hypervisor, HV_VERSION);
     int run_rc = kl_http_server_run(&srv);
     if (run_rc != 0) {
         hv_log("the server stopped with an error", "\"error\":\"%s\"", kl_strerror(srv.last_error));

@@ -1,9 +1,8 @@
 /*
  * ingress.c - loopback publication of the guest's HTTP service, and readiness.
  *
- * A host-initiated stream to a guest port is dialled through the backend
- * (Firecracker: the run's v.sock, `CONNECT <port>\n` -> `OK <n>\n`). The
- * runner binds 127.0.0.1:<kernel-chosen port> only AFTER the guest answered
+ * A host-initiated stream to a guest port is dialled through the backend's
+ * transport (backend.stream_connect). The runner binds 127.0.0.1:<kernel-chosen port> only AFTER the guest answered
  * HTTP once (readiness), and splices each accepted connection to a fresh
  * guest stream. Nothing listens on a non-loopback address.
  *
@@ -22,108 +21,12 @@
 
 #define GUEST_INGRESS_PORT 80
 
-/* ── guest dial: connect + backend preamble, under a deadline ───────────── */
-
-typedef void (*DialCb)(int fd, void *ud);
-
-typedef struct {
-    KlEventCtx *ev;
-    int fd;
-    int stage;               /* 0 connecting, 1 reading the OK line */
-    char pre[64];
-    size_t prelen;
-    char line[64];
-    size_t linelen;
-    int64_t timer;
-    DialCb cb;
-    void *ud;
-} Dial;
-
-static void dial_end(Dial *d, int ok)
-{
-    if (d->timer >= 0) kl_timer_cancel(d->ev, d->timer);
-    kl_watcher_del(d->ev, d->fd);
-    int fd = d->fd;
-    if (!ok) {
-        close(fd);
-        fd = -1;
-    }
-    DialCb cb = d->cb;
-    void *ud = d->ud;
-    free(d);
-    cb(fd, ud);
-}
-
-static void dial_timeout(void *ud)
-{
-    Dial *d = ud;
-    d->timer = -1;
-    dial_end(d, 0);
-}
-
-static void dial_ready(KlSocketHandle fd, KlEventMask ready, void *ud)
-{
-    Dial *d = ud;
-    if (d->stage == 0) {
-        int soerr = 0;
-        socklen_t sl = sizeof soerr;
-        if (!(ready & KL_EVENT_WRITE) || getsockopt(fd, SOL_SOCKET, SO_ERROR, &soerr, &sl) != 0 ||
-            soerr) {
-            dial_end(d, 0);
-            return;
-        }
-        if (d->prelen == 0) {
-            dial_end(d, 1);
-            return;
-        }
-        if (send(fd, d->pre, d->prelen, 0) != (ssize_t)d->prelen) {
-            dial_end(d, 0);
-            return;
-        }
-        d->stage = 1;
-        kl_watcher_mod(d->ev, fd, KL_EVENT_READ);
-        return;
-    }
-    for (;;) {
-        char ch;
-        ssize_t n = recv(fd, &ch, 1, 0);
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return;
-        if (n <= 0 || d->linelen >= sizeof d->line - 1) {
-            dial_end(d, 0);
-            return;
-        }
-        d->line[d->linelen++] = ch;
-        if (ch == '\n') {
-            d->line[d->linelen] = 0;
-            dial_end(d, !strncmp(d->line, "OK ", 3));
-            return;
-        }
-    }
-}
-
+/* A host-initiated stream to a guest port: the backend's transport (it owns
+ * any handshake); cb gets a connected fd, or -1. */
 static int guest_dial(KlEventCtx *ev, const HvBackend *be, HvVm *vm, uint32_t port, int timeout_ms,
-                      DialCb cb, void *ud)
+                      HvDialCb cb, void *ud)
 {
-    int fd = be->connect(vm, port);
-    if (fd < 0) return -1;
-    Dial *d = calloc(1, sizeof *d);
-    if (!d) {
-        close(fd);
-        return -1;
-    }
-    d->ev = ev;
-    d->fd = fd;
-    d->cb = cb;
-    d->ud = ud;
-    d->prelen = (size_t)be->connect_preamble(vm, port, d->pre, sizeof d->pre);
-    d->timer = kl_timer_add(ev, (uint64_t)timeout_ms, dial_timeout, d);
-    if (kl_watcher_add(ev, fd, KL_EVENT_WRITE, dial_ready, d) != 0) {
-        if (d->timer >= 0) kl_timer_cancel(ev, d->timer);
-        close(fd);
-        free(d);
-        return -1;
-    }
-    return 0;
+    return be->stream_connect(ev, vm, port, timeout_ms, cb, ud);
 }
 
 /* ── readiness probe ────────────────────────────────────────────────────── */

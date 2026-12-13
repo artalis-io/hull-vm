@@ -220,12 +220,25 @@ static void run_guest(Guest *g, int pump_ms)
     pthread_join(t, NULL);
 }
 
+static char g_socks[16][200];
+static int g_nsocks;
+
+static void unlink_socks(void)
+{
+    for (int i = 0; i < g_nsocks; i++) unlink(g_socks[i]);
+}
+
 static HvBroker *broker(const char *name, char *path_out)
 {
     snprintf(path_out, 200, "/tmp/hvb-%d-%s.sock", (int)getpid(), name);
     HvBroker *b = hv_broker_new(&g_ev, g_pool, &g_cfg, name, on_event, NULL);
     HvErr e = {0};
-    if (hv_broker_listen(b, path_out, &e) != 0) {
+    int lfd = hv_listen_unix(path_out, 0, 0, 0, &e);
+    if (lfd >= 0 && g_nsocks < 16) {
+        if (!g_nsocks) atexit(unlink_socks);
+        snprintf(g_socks[g_nsocks++], sizeof g_socks[0], "%s", path_out);
+    }
+    if (lfd < 0 || hv_broker_listen(b, lfd, &e) != 0) {
         fprintf(stderr, "listen: %s\n", e.detail);
         return NULL;
     }

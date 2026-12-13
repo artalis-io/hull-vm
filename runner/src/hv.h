@@ -162,6 +162,7 @@ typedef struct {
      * on its own after it is ready" can be tested (Hull gives an app no way to
      * exit; docs/qualification.md H8). 0 = off. */
     int test_guest_exit_s;
+    char hypervisor[64];              /* probed at startup, for reporting ("kvm (x86_64)") */
 } HvConfig;
 
 int hv_config_load(HvConfig *c, const char *path, HvErr *e);
@@ -276,21 +277,58 @@ typedef struct {
     char log_path[512];
 } HvVmSpec;
 
-typedef struct HvVm {
-    HvVmSpec spec;
+/* Backend and confinement state of one VM. The core never reads it (the
+ * axis audit greps for it): it is what the VM interface hides. */
+typedef struct {
     char root[512];                         /* jail root / workdir */
-    uid_t uid; gid_t gid; int jailed;
-    pid_t pid; uint64_t starttime; int exited;
-    int console_fd;                         /* read end of the VMM's stdout/stderr, or -1 */
+    uid_t uid; gid_t gid; int jailed;       /* the VM's confinement identity */
+    uint64_t starttime;                     /* with pid: the VMM's identity */
     int proc_port;                          /* process backend: app port */
     char drive_paths[4][512];               /* process backend: drive dirs */
+} HvVmPriv;
+
+typedef struct HvVm {
+    HvVmSpec spec;                          /* what the core asks for */
+    pid_t pid; int exited;                  /* the VMM process, as the core watches it */
+    int console_fd;                         /* read end of the VMM's stdout/stderr, or -1 */
+    HvVmPriv be;                            /* backend-private */
 } HvVm;
 
-typedef void (*HvConnectCb)(int fd, void *ud);   /* fd < 0 on failure */
+/* Confinement of the VMM process (confine.c; docs/architecture.md §2.3). */
+typedef struct HvConfiner {
+    const char *name;                                       /* "jailer" | "none" */
+    int  (*supports)(const char *vmm);                      /* valid VMM pairs */
+    int  (*setup)(HvConfig *c, HvErr *e);                   /* startup (cgroups) */
+    /* The VM's identity and the root its VMM sees: vm->be.{uid,gid,root,jailed}. */
+    int  (*place)(const HvConfig *c, struct HvVm *vm, const char *vmm, HvErr *e);
+    void (*vmm_path)(const struct HvVm *vm, const char *name, char *out, size_t n);
+    int  (*own)(const struct HvVm *vm, const char *path);   /* hand a root file to the VM */
+    /* argv prefix that execs `exec` confined (its own arguments follow);
+     * store holds the strings. Slots used, or -1. */
+    int  (*wrap)(const HvConfig *c, struct HvVm *vm, const char *exec, const char **argv,
+                 int max, char store[][96]);
+    void (*ready)(const HvConfig *c, const struct HvVm *vm);  /* limits visible */
+    void (*remove)(const HvConfig *c, const char *vmm, const char *root, const char *run_id);
+    int  (*sweep)(const HvConfig *c, const char *vmm);      /* startup; VMMs killed */
+    /* Who parses what this VM wrote (never root; never shared while it runs). */
+    void (*extract_identity)(const HvConfig *c, const struct HvVm *vm, uid_t *uid, gid_t *gid);
+    int  (*limits_enforced)(const HvConfig *c);             /* per-VM memory/CPU/pids */
+} HvConfiner;
+const HvConfiner *hv_confiner_select(const HvConfig *c);   /* by vm.isolation */
+const HvConfiner *hv_confiner_named(const char *name);     /* "jailer" | "none" */
+
+typedef void (*HvDialCb)(int fd, void *ud);      /* fd < 0 on failure */
+/* Host plumbing (dial.c): finish connecting fd (owned) under a deadline; if
+ * pre is set, send it and wait for one line starting with expect. */
+int hv_dial_fd(KlEventCtx *ev, int fd, const char *pre, const char *expect, int timeout_ms,
+               HvDialCb cb, void *ud);
+/* A listening Unix socket at path (0600, owned by uid/gid when chown_it),
+ * nonblocking and close-on-exec; -1 with e set. */
+int hv_listen_unix(const char *path, int chown_it, uid_t uid, gid_t gid, HvErr *e);
 
 typedef struct HvBackend {
     const char *name;
-    int  (*binary_supported)(const char *path, char *why, size_t n);
+    const char *hypervisor;      /* what the VMM needs ("kvm"), probed by host.c; NULL: no VM */
     int  (*drive_from_tree)(const HvConfig *c, const char *tree, const char *out_base,
                             const char *label, int ro, int size_mib, uid_t owner,
                             char *path_out, size_t n, HvErr *e);
@@ -305,14 +343,16 @@ typedef struct HvBackend {
                          const char *const *guest_paths, const char *const *names,
                          const uint64_t *caps, int n, const char *dest, uid_t *uid_out,
                          gid_t *gid_out, HvErr *e);
-    int  (*host_listen_path)(HvVm *vm, uint32_t port, char *out, size_t n);
-    int  (*prepare_listener)(HvVm *vm, const char *path);
+    /* Guest-initiated streams to host port `port` arrive on the returned
+     * listening fd (nonblocking): every stream on it belongs to this VM. -1
+     * with e set. */
+    int  (*stream_listen)(const HvConfig *c, HvVm *vm, uint32_t port, HvErr *e);
     int  (*start)(const HvConfig *c, HvVm *vm, HvErr *e);     /* fork/exec; pid set */
-    int  (*connect)(HvVm *vm, uint32_t port);                 /* blocking-free: returns a
-                                                                 nonblocking fd that is
-                                                                 connecting, or -1 */
-    int  (*connect_preamble)(HvVm *vm, uint32_t port, char *out, size_t n); /* bytes to send
-                                                                 first, 0 if none */
+    /* A host-initiated stream to guest port `port`: connect and complete any
+     * transport handshake without blocking; cb(fd) on the loop with a
+     * connected fd, or -1 on failure or after timeout_ms. 0 if started. */
+    int  (*stream_connect)(KlEventCtx *ev, HvVm *vm, uint32_t port, int timeout_ms,
+                           HvDialCb cb, void *ud);
     int  (*request_stop)(HvVm *vm);
     int  (*kill)(HvVm *vm);
     int  (*cleanup)(const HvConfig *c, HvVm *vm);
@@ -323,12 +363,24 @@ typedef struct HvBackend {
     /* At startup, after reap_stale, with nothing live: remove everything this
      * backend could have left (records or not). Returns the VMMs it killed. */
     int  (*sweep)(const HvConfig *c);
+    /* The guest is ready (limits may be made visible). Optional. */
+    void (*ready)(const HvConfig *c, HvVm *vm);
     int  (*meta_json)(HvVm *vm, ShJsonWriter *w);
 } HvBackend;
 
+/* host.c: probed and reported, never driven. */
+const char *hv_host_arch(void);                    /* "x86_64", "aarch64" */
+int hv_hypervisor_probe(const char *hv, int system, char *detail, size_t n, HvErr *e);
+int hv_host_can_boot(const HvBackend *be, const char *app, char *why, size_t n);
+
 const HvBackend *hv_backend_firecracker(void);
 const HvBackend *hv_backend_process(void);
-const HvBackend *hv_backend_select(const HvConfig *c, HvErr *e);
+/* host.c: the backend x isolation combination (refused if invalid) and the
+ * probed hypervisor, recorded in c->hypervisor for reporting. */
+const HvBackend *hv_backend_select(HvConfig *c, HvErr *e);
+/* A backend by the name it records (for recovery); the test-only process
+ * backend is never returned in system mode. */
+const HvBackend *hv_backend_named(const char *name, int system);
 
 /* ── event-loop plumbing ────────────────────────────────────────────────── */
 
@@ -353,7 +405,7 @@ typedef struct HvBroker HvBroker;
 typedef void (*HvEventFn)(void *ud, const char *json_object);    /* audit line */
 HvBroker *hv_broker_new(KlEventCtx *ev, KlThreadPool *pool, const HvConfig *c,
                         const char *run_id, HvEventFn ev_fn, void *ud);
-int  hv_broker_listen(HvBroker *b, const char *path, HvErr *e);
+int  hv_broker_listen(HvBroker *b, int lfd, HvErr *e);   /* takes the listening fd */
 int  hv_broker_allow(HvBroker *b, const char *host, int ttl_s, uid_t by, char **grant_json);
 int  hv_broker_revoke(HvBroker *b, const char *host, uid_t by, char **grant_json);
 int  hv_broker_write_grants(HvBroker *b, ShJsonWriter *w);
