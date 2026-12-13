@@ -1,0 +1,253 @@
+/*
+ * backend_vz.c - Virtualization.framework on macOS (Apple silicon), through the
+ * hull-vm-vz helper (runner/vz/hull-vm-vz.swift), one process per VM: it is to
+ * this driver what Firecracker is to backend_fc.c.
+ *
+ * Files in the VM's root (confine.c "none": <state>/vms/<run>):
+ *   vmlinux, rootfs.ext4         copies (or links) of the shared images
+ *   pkg.ext4, data.ext4, ...     the run's drives (disk_ext4.c), raw images
+ *   vz.json                      the helper's configuration
+ *   v.sock                       host-initiated streams ("CONNECT <port>", the
+ *                                same handshake as Firecracker's hybrid vsock)
+ *   v.sock_<port>                guest-initiated streams (the runner listens)
+ *
+ * Status: development only. No confinement provider wraps the helper yet (a
+ * macOS sandbox is the planned one), so backend selection allows it only in
+ * dev mode with vm.isolation "none" (host.c).
+ *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+#include "hv.h"
+
+#if defined(__APPLE__)
+
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+/* Its part of the kernel command line: the virtio console, the root device,
+ * and how the guest ends the VM (the helper exits when the guest stops). */
+#define VZ_BOOT_ARGS "console=hvc0 panic=1 quiet loglevel=3 root=/dev/vda ro rootfstype=ext4 " \
+                     "hullvm.exit=poweroff"
+#define VZ_EGRESS_PORT 1080   /* the guest contract's guest-initiated port */
+
+static int copy_or_link(const char *src, const char *dst)
+{
+    if (link(src, dst) == 0) return 0;
+    int in = open(src, O_RDONLY | O_CLOEXEC), out = -1;
+    if (in < 0) return -1;
+    out = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0444);
+    if (out < 0) {
+        close(in);
+        return -1;
+    }
+    char buf[1 << 16];
+    ssize_t r;
+    int rc = 0;
+    while ((r = read(in, buf, sizeof buf)) > 0)
+        if (write(out, buf, (size_t)r) != r) { rc = -1; break; }
+    close(in);
+    if (close(out) != 0) rc = -1;
+    return rc;
+}
+
+static int vz_prepare(const HvConfig *c, HvVm *vm, HvErr *e)
+{
+    const HvConfiner *cf = hv_confiner_select(c);
+    if (cf->place(c, vm, "vz", e) != 0) return -1;
+    char p[700], k[700], rfs[700];
+    snprintf(k, sizeof k, "%s/vmlinux", vm->be.root);
+    snprintf(rfs, sizeof rfs, "%s/rootfs.ext4", vm->be.root);
+    if (copy_or_link(vm->spec.kernel, k) != 0 || copy_or_link(vm->spec.rootfs, rfs) != 0) {
+        hv_err_set(e, HV_FAILED, "vmm_start", "cannot place the images: %s", strerror(errno));
+        return -1;
+    }
+    HvJson j;
+    hv_json_init(&j);
+    ShJsonWriter *w = &j.w;
+    char args[1024];
+    snprintf(args, sizeof args, "%s %s", VZ_BOOT_ARGS, vm->spec.guest_args);
+    sh_json_write_object_start(w);
+    sh_json_write_kv_string(w, "kernel", k);
+    sh_json_write_kv_string(w, "cmdline", args);
+    sh_json_write_kv_string(w, "rootfs", rfs);
+    sh_json_write_key(w, "drives");
+    sh_json_write_array_start(w);
+    for (int i = 0; i < vm->spec.ndrives; i++) {
+        snprintf(p, sizeof p, "%s/%s.ext4", vm->be.root, vm->spec.drives[i].name);
+        if (hv_move_file(vm->spec.drives[i].host_path, p) != 0) {
+            hv_json_free(&j);
+            hv_err_set(e, HV_FAILED, "vmm_start", "cannot place %s: %s", p, strerror(errno));
+            return -1;
+        }
+        chmod(p, 0600);
+        snprintf(vm->spec.drives[i].host_path, sizeof vm->spec.drives[i].host_path, "%s", p);
+        sh_json_write_object_start(w);
+        sh_json_write_kv_string(w, "path", p);
+        sh_json_write_kv_bool(w, "ro", vm->spec.drives[i].read_only);
+        sh_json_write_object_end(w);
+    }
+    sh_json_write_array_end(w);
+    sh_json_write_kv_int(w, "cpus", vm->spec.vcpus);
+    sh_json_write_kv_int(w, "mem_mib", vm->spec.mem_mib);
+    snprintf(p, sizeof p, "%s/v.sock", vm->be.root);
+    sh_json_write_kv_string(w, "uds", p);
+    sh_json_write_key(w, "listen");
+    sh_json_write_array_start(w);
+    if (!strcmp(vm->spec.kind, "run")) sh_json_write_int(w, VZ_EGRESS_PORT);
+    sh_json_write_array_end(w);
+    sh_json_write_object_end(w);
+    char *cfg = hv_json_take(&j);
+    snprintf(p, sizeof p, "%s/vz.json", vm->be.root);
+    int rc = cfg ? hv_write_file(p, cfg, strlen(cfg), 0400) : -1;
+    free(cfg);
+    if (rc != 0) {
+        hv_err_set(e, HV_FAILED, "vmm_start", "cannot write %s", p);
+        return -1;
+    }
+    return 0;
+}
+
+static int vz_start(const HvConfig *c, HvVm *vm, HvErr *e)
+{
+    int cp[2];
+    if (pipe(cp) != 0) {
+        hv_err_set(e, HV_FAILED, "vmm_start", "cannot create the console pipe");
+        return -1;
+    }
+    hv_set_cloexec(cp[0]);
+    char cfgp[700];
+    snprintf(cfgp, sizeof cfgp, "%s/vz.json", vm->be.root);
+    pid_t pid = fork();
+    if (pid < 0) {
+        close(cp[0]);
+        close(cp[1]);
+        hv_err_set(e, HV_FAILED, "vmm_start", "cannot start the VMM");
+        return -1;
+    }
+    if (pid == 0) {
+        setsid();
+        int null = open("/dev/null", O_RDONLY);
+        if (null >= 0) dup2(null, 0);
+        dup2(cp[1], 1);
+        dup2(cp[1], 2);
+        hv_close_from3();
+        if (chdir(vm->be.root) != 0) _exit(126);
+        sigset_t none;
+        sigemptyset(&none);
+        sigprocmask(SIG_SETMASK, &none, NULL);
+        signal(SIGPIPE, SIG_DFL);
+        const char *argv[] = {c->vm.vz, cfgp, NULL};
+        const char *envp[] = {"PATH=/usr/bin:/bin", NULL};
+        execve(argv[0], (char *const *)argv, (char *const *)envp);
+        _exit(127);
+    }
+    close(cp[1]);
+    vm->console_fd = cp[0];
+    vm->pid = pid;
+    vm->be.starttime = hv_proc_starttime(pid);
+    return 0;
+}
+
+static int vz_stream_connect(KlEventCtx *ev, HvVm *vm, uint32_t port, int timeout_ms, HvDialCb cb,
+                             void *ud)
+{
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sun_family = AF_UNIX;
+    if (snprintf(sa.sun_path, sizeof sa.sun_path, "%s/v.sock", vm->be.root) >= (int)sizeof sa.sun_path)
+        return -1;
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    hv_set_nonblock(fd);
+    hv_set_cloexec(fd);
+    if (connect(fd, (struct sockaddr *)&sa, sizeof sa) != 0 && errno != EINPROGRESS && errno != EAGAIN) {
+        close(fd);
+        return -1;
+    }
+    char pre[32];
+    snprintf(pre, sizeof pre, "CONNECT %u\n", port);
+    return hv_dial_fd(ev, fd, pre, "OK ", timeout_ms, cb, ud);
+}
+
+static int vz_stream_listen(const HvConfig *c, HvVm *vm, uint32_t port, HvErr *e)
+{
+    (void)c;
+    char path[700];
+    snprintf(path, sizeof path, "%s/v.sock_%u", vm->be.root, port);
+    return hv_listen_unix(path, 0, 0, 0, e);
+}
+
+/* The VMM's own stop: the helper asks the guest (requestStop). The guest
+ * contract's control port is tried first, by the core. */
+static int vz_request_stop(HvVm *vm)
+{
+    return (vm->pid > 0 && !vm->exited) ? kill(vm->pid, SIGTERM) : 0;
+}
+
+static int vz_kill(HvVm *vm)
+{
+    return (vm->pid > 0 && !vm->exited) ? kill(vm->pid, SIGKILL) : 0;
+}
+
+static int vz_cleanup(const HvConfig *c, HvVm *vm)
+{
+    hv_confiner_select(c)->remove(c, "vz", vm->be.root, vm->spec.run_id);
+    return 0;
+}
+
+static int vz_reap_stale(const HvConfig *c, const ShJsonValue *meta)
+{
+    int pid = sh_json_as_int(sh_json_get(meta, "pid"), 0);
+    double st = sh_json_as_double(sh_json_get(meta, "starttime"), 0);
+    int killed = 0;
+    if (pid > 0 && st > 0 && (double)hv_proc_starttime(pid) == st) {
+        killed = kill(pid, SIGKILL) == 0;
+        for (int i = 0; i < 50 && (double)hv_proc_starttime(pid) == st; i++) usleep(100000);
+    }
+    const char *root = hv_json_str(meta, "root"), *id = hv_json_str(meta, "run_id");
+    if (id) hv_confiner_named("none")->remove(c, "vz", root, id);
+    return killed;
+}
+
+static int vz_meta_json(HvVm *vm, ShJsonWriter *w)
+{
+    sh_json_write_object_start(w);
+    sh_json_write_kv_string(w, "backend", "vz");
+    sh_json_write_kv_string(w, "run_id", vm->spec.run_id);
+    sh_json_write_kv_string(w, "root", vm->be.root);
+    sh_json_write_kv_string(w, "confinement", "none");
+    sh_json_write_kv_int(w, "pid", vm->pid);
+    sh_json_write_kv_int(w, "starttime", (int64_t)vm->be.starttime);
+    return sh_json_write_object_end(w);
+}
+
+static const HvBackend VZ = {
+    .name = "vz",
+    .hypervisor = "hvf",
+    .drive_from_tree = hv_ext4_drive_from_tree,
+    .disk_extract = hv_ext4_disk_extract,
+    .prepare = vz_prepare,
+    .stream_listen = vz_stream_listen,
+    .start = vz_start,
+    .stream_connect = vz_stream_connect,
+    .request_stop = vz_request_stop,
+    .kill = vz_kill,
+    .cleanup = vz_cleanup,
+    .reap_stale = vz_reap_stale,
+    .meta_json = vz_meta_json,
+};
+
+const HvBackend *hv_backend_vz(void) { return &VZ; }
+
+#else
+const HvBackend *hv_backend_vz(void) { return NULL; }
+#endif

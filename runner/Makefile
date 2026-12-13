@@ -66,6 +66,15 @@ all: $(BUILD)/hull-vm-runner $(BUILD)/hull-vm-build
 $(BUILD)/hull-vm-build: ../guest/build/hull-vm-build.c | $(BUILD)
 	$(CC) $(OPT) $(SANFLAGS) $(PREFIX_MAP) -std=c11 $(WARN) -D_GNU_SOURCE -D_DARWIN_C_SOURCE -DHV_BUILD_MAIN -o $@ $<
 
+# macOS: the Virtualization.framework VMM helper (backend_vz.c execs it), signed
+# ad hoc with the virtualization entitlement it needs.
+ifeq ($(UNAME_S),Darwin)
+all: $(BUILD)/hull-vm-vz
+$(BUILD)/hull-vm-vz: vz/hull-vm-vz.swift vz/vz.entitlements | $(BUILD)
+	swiftc -O -swift-version 5 -o $@ vz/hull-vm-vz.swift
+	codesign -s - --force --entitlements vz/vz.entitlements $@
+endif
+
 $(BUILD)/hull-vm-runner: $(MAIN_OBJS) $(GLUE) $(LIBHULL) $(LIBKEEL)
 	$(CC) $(LDFLAGS) $(SANFLAGS) -o $@ $(MAIN_OBJS) $(LIBHULL) $(LIBKEEL) $(GLUE) $(LIBHULL) $(LDLIBS)
 

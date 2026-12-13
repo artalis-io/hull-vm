@@ -140,7 +140,7 @@ typedef struct {
     char exe[4096];                   /* this binary, for worker re-exec */
     char cgroup_vms[400];             /* "<service>/vms" under /sys/fs/cgroup, or "" */
     struct {
-        char backend[32], firecracker[512], jailer[512], kernel[512], rootfs[512],
+        char backend[32], firecracker[512], jailer[512], vz[512], kernel[512], rootfs[512],
              build_rootfs[512], isolation[16], jail_base[512], mkfs[512], debugfs[512];
         int jail_uid_base, jail_uid_count, vcpus, mem_mib, build_vcpus, build_mem_mib,
             data_mib, boot_timeout_s, build_timeout_s, stop_grace_s, max_log_mib,
@@ -380,7 +380,17 @@ const char *hv_host_arch(void);                    /* "x86_64", "aarch64" */
 int hv_hypervisor_probe(const char *hv, int system, char *detail, size_t n, HvErr *e);
 int hv_host_can_boot(const HvBackend *be, const char *app, char *why, size_t n);
 
+/* disk_ext4.c: the raw ext4 disk format, for drivers that attach raw images. */
+int hv_ext4_drive_from_tree(const HvConfig *c, const char *tree, const char *out_base,
+                            const char *label, int ro, int size_mib, uid_t owner,
+                            char *path_out, size_t n, HvErr *e);
+int hv_ext4_disk_extract(const HvConfig *c, HvVm *vm, const char *drive, const char *scratch,
+                         const char *const *gpaths, const char *const *names,
+                         const uint64_t *caps, int n, const char *dest, uid_t *uid_out,
+                         gid_t *gid_out, HvErr *e);
+
 const HvBackend *hv_backend_firecracker(void);
+const HvBackend *hv_backend_vz(void);              /* macOS only: NULL elsewhere */
 const HvBackend *hv_backend_process(void);
 /* host.c: the backend x isolation combination (refused if invalid) and the
  * probed hypervisor, recorded in c->hypervisor for reporting. */
