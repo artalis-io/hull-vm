@@ -91,37 +91,30 @@ Later milestones: Linux ARM64, macOS ARM64 (Virtualization.framework), Windows 1
 x86-64 (Hyper-V or WHP).
 
 Package handling, verification, approval, policy, broker and ingress are
-backend-independent. The backend interface holds only what Firecracker needs:
-
-```c
-typedef struct HvBackend {            /* a vtable, as Hull's backend_vtables.md */
-    const char *name;
-    int  (*binary_supported)(const char *path, char *why, size_t n);   /* ELF arch vs host */
-    int  (*drive_from_tree)(const char *tree, const char *out, const char *label,
-                            int ro, int size_mib, uid_t owner, char *path_out, size_t n);
-    int  (*prepare)(const HvVmSpec *spec, HvVm *vm);          /* jail, images, config */
-    int  (*host_listen_path)(HvVm *vm, uint32_t port, char *out, size_t n);
-    int  (*prepare_listener)(HvVm *vm, const char *path);     /* chown to the jail uid */
-    int  (*start)(HvVm *vm, KlEventCtx *ev);                  /* pidfd watched by Keel */
-    int  (*connect)(HvVm *vm, uint32_t port, HvConnectCb cb, void *ud); /* host->guest */
-    int  (*request_stop)(HvVm *vm);                           /* Ctrl-Alt-Del */
-    int  (*kill)(HvVm *vm);
-    int  (*cleanup)(HvVm *vm);                                /* idempotent */
-    int  (*reap_stale)(const HvVmMeta *meta);                 /* after runner restart */
-} HvBackend;
-```
+backend-independent. Below them is the VM interface (`HvBackend` in `runner/src/hv.h`). It is
+composed from separate axes: the VMM driver, confinement (`HvConfiner`), the transport, the disk
+format, and the hypervisor, which is only probed. `docs/architecture.md` describes the layers
+and their contracts, and `docs/backends.md` lists the operations.
 
 A test-only `process` backend runs the guest contract as host processes for
 non-KVM CI. Config refuses it in system mode.
 
 Linux and Firecracker assumptions that future backends must revisit
 (`docs/backends.md`):
-- **vsock transport:** host side is a UDS speaking `CONNECT <port>\n`, and guest-initiated streams arrive at `<uds>_<port>`.
-- **Drives:** ext4 images built with `mkfs.ext4 -d`; build output extracted with `debugfs`.
-- **Jail:** per-run uid isolation through the jailer, cgroup v2.
+- **vsock transport:** Firecracker's host side is a UDS speaking `CONNECT <port>\n`, and
+  guest-initiated streams arrive at `<uds>_<port>`. Both are inside its driver
+  (`stream_connect`, `stream_listen`).
+- **Drives:** ext4 images built with `mkfs.ext4 -d`, found in the guest by label. Three files
+  of the build output are read back with `debugfs` (`disk_extract`).
+- **Jail:** per-run uid isolation through the jailer, cgroup v2 (`confine.c`).
 - **Kernel:** a CI kernel with virtio-vsock, virtio-blk and ext4.
-- **Guest binary:** the guest app is a Linux ELF, so on macOS and Windows the guest is still Linux. Package architecture must match the guest.
-- **Shutdown:** SendCtrlAltDel as graceful stop, and `reboot=k` making the VMM exit.
+- **Guest binary:** the guest app is a Linux ELF, so on macOS and Windows the guest is still
+  Linux. Package architecture must match the guest.
+- **Shutdown:**
+  - A stop is "stop" on the guest's vsock control port, with the VMM's own stop
+    (SendCtrlAltDel) as a fallback.
+  - The guest ends the VM as its driver says (`hullvm.exit`; Firecracker: a reboot, which
+    `reboot=k` turns into the VMM's exit).
 
 ## 4. Packages, signatures, trust
 

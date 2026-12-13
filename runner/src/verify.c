@@ -114,7 +114,9 @@ int hv_parse_untrusted(const HvConfig *c, const char *kind, const char *path, ui
     }
     char empty[700];
     hv_state(c, empty, sizeof empty, "empty", NULL);
-    if (hv_mkdirs(empty, 0755) != 0) {
+    /* 0755 explicitly: the unit's UMask (0077) would leave it 0700, and the
+     * worker (another uid) must enter it to seal. */
+    if (hv_mkdirs(empty, 0755) != 0 || chmod(empty, 0755) != 0) {
         close(fd);
         hv_err_set(e, HV_FAILED, "parse_worker", "cannot create %s", empty);
         return -1;
@@ -132,19 +134,34 @@ int hv_parse_untrusted(const HvConfig *c, const char *kind, const char *path, ui
     unlink(tp);
     hv_set_cloexec(sfd);
     const char *argv[] = {c->exe, "parse-worker", kind, empty, NULL};
-    HvSpawn s = {.argv = argv, .cwd = "/", .uid = uid, .gid = gid, .drop = drop, .timeout_s = 60,
+    /* HOME set: nothing in the worker needs to look its user up. */
+    const char *envp[] = {"PATH=/usr/bin:/bin", "LC_ALL=C", "HOME=/nonexistent", NULL};
+    HvSpawn s = {.argv = argv, .envp = envp, .cwd = "/", .uid = uid, .gid = gid, .drop = drop, .timeout_s = 60,
                  .out_max = 4096, .stdout_fd = sfd, .stdin_fd = fd};
     int status = 0;
     char *log = NULL;
     size_t ln = 0;
     int rc = hv_run(&s, &status, &log, &ln);
     close(fd);
-    free(log);
     if (rc != 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
         close(sfd);
+        /* The tail of its stderr (libhull's and libc's messages), escaped. */
+        HvJson j;
+        hv_json_init(&j);
+        sh_json_write_object_start(&j.w);
+        sh_json_write_kv_string(&j.w, "msg", "parse worker failed");
+        sh_json_write_kv_string(&j.w, "kind", kind);
+        sh_json_write_kv_int(&j.w, "status", status);
+        sh_json_write_kv_string(&j.w, "stderr_tail", log ? (ln > 300 ? log + ln - 300 : log) : "");
+        sh_json_write_object_end(&j.w);
+        char *t = hv_json_take(&j);
+        if (t) fprintf(stderr, "hull-vm-runner: %s\n", t);
+        free(t);
+        free(log);
         hv_err_set(e, HV_FAILED, "parse_worker", "the parse worker failed (status %d)", status);
         return -1;
     }
+    free(log);
     HvBuf b = {0};
     char tmp[65536];
     ssize_t r;

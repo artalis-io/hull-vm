@@ -1,14 +1,18 @@
 /*
  * hull-vm-init - PID 1 of a Hull-VM guest (run and build guests).
  *
- * The guest contract (docs/guest.md). The kernel command line carries
- * hullvm.mode=run|build and, for run, hullvm.port / ingress / egress / input.
+ * The guest contract (docs/architecture.md §2.8), the same for every VMM.
+ * The kernel command line carries hullvm.mode=run|build and, for run,
+ * hullvm.port / ingress / egress / input / control; hullvm.exit says how this
+ * guest ends its VM (reboot, the default, or poweroff), which the VMM driver
+ * chooses. Drives are found by their ext4 label (the host writes it), never
+ * by device name:
  *
  * run:
- *   /dev/vda  root (read-only image: base OS, this init, resolv.conf)
- *   /dev/vdb  package (read-only)   -> /pkg   app, package.sig, signer.pub, sources
- *   /dev/vdc  data (read-write)     -> /data  guest-owned; the app works in /data/app
- *   /dev/vdd  input (read-only, optional) -> bind-mounted read-only at /data/app/input
+ *   root      the root image (read-only: base OS, this init, resolv.conf)
+ *   pkg       package (read-only)    -> /pkg   app, package.sig, signer.pub, sources
+ *   data      data (read-write)      -> /data  guest-owned; the app works in /data/app
+ *   input     input (read-only, optional) -> bind-mounted read-only at /data/app/input
  *
  *   The app runs as uid/gid 1000 in /data/app, where /pkg/package.sig is
  *   bind-mounted read-only:
@@ -23,11 +27,13 @@
  *
  *   No network device exists; these vsock streams are the only way in or out.
  *   The helpers bind as root, then drop to nobody (65534).
- *   When the app exits, the guest powers off. SIGINT (Ctrl-Alt-Del from the
- *   VMM) or SIGTERM asks the app to stop, with a 5 s grace.
+ *   When the app exits, the guest ends its VM (hullvm.exit). A stop asks the
+ *   app to stop, with a 5 s grace: "stop" from the host (CID 2) on the vsock
+ *   control port (any VMM), or SIGINT / SIGTERM (the VMM's own stop, e.g.
+ *   Firecracker's Ctrl-Alt-Del).
  *
  * build:
- *   /dev/vdb  source (read-only) -> /src,  /dev/vdc  output (rw) -> /out
+ *   src  source (read-only) -> /src,  out  output (rw) -> /out
  *   Runs the build steps (guest/build/hull-vm-build.c, compiled in) as uid
  *   1000, then powers off.
  *   No vsock, no network: the build guest cannot reach anything.
@@ -45,6 +51,7 @@
 #include "../build/hull-vm-build.c"
 
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
@@ -74,6 +81,8 @@
 
 static char g_mode[16] = "run";
 static int g_port = 8080, g_ingress = 80, g_egress = 1080, g_input = 0, g_test_exit_s = 0;
+static int g_control = 0;              /* vsock port for the host's stop request, 0: none */
+static int g_exit_cmd = RB_AUTOBOOT;   /* how this guest ends its VM: hullvm.exit */
 static volatile sig_atomic_t g_stop = 0;
 
 static void logf_(const char *fmt, ...)
@@ -94,7 +103,7 @@ static void die_poweroff(const char *what)
 {
     logf_("fatal: %s: %s", what, strerror(errno));
     sync();
-    reboot(RB_AUTOBOOT);
+    reboot(g_exit_cmd);
     _exit(1);
 }
 
@@ -108,6 +117,14 @@ static int mnt(const char *src, const char *dst, const char *type, unsigned long
         return -1;
     }
     return 0;
+}
+
+static void num(const char *v, long lo, long hi, int *out)
+{
+    char *end = NULL;
+    errno = 0;
+    long n = strtol(v, &end, 10);
+    if (!errno && end != v && *end == 0 && n >= lo && n <= hi) *out = (int)n;
 }
 
 static void read_cmdline(void)
@@ -124,12 +141,16 @@ static void read_cmdline(void)
         char *k = tok + 7, *v = strchr(k, '=');
         if (!v) continue;
         *v++ = 0;
+        /* Bad values are ignored and the defaults kept. */
         if (!strcmp(k, "mode")) snprintf(g_mode, sizeof g_mode, "%s", v);
-        else if (!strcmp(k, "port")) g_port = atoi(v);
-        else if (!strcmp(k, "ingress")) g_ingress = atoi(v);
-        else if (!strcmp(k, "egress")) g_egress = atoi(v);
-        else if (!strcmp(k, "input")) g_input = atoi(v);
-        else if (!strcmp(k, "test_exit_s")) g_test_exit_s = atoi(v);
+        else if (!strcmp(k, "port")) num(v, 1, 65535, &g_port);
+        else if (!strcmp(k, "ingress")) num(v, 1, 0x7fffffff, &g_ingress);
+        else if (!strcmp(k, "egress")) num(v, 1, 0x7fffffff, &g_egress);
+        else if (!strcmp(k, "control")) num(v, 1, 0x7fffffff, &g_control);
+        else if (!strcmp(k, "input")) num(v, 0, 1, &g_input);
+        else if (!strcmp(k, "test_exit_s")) num(v, 1, 3600, &g_test_exit_s);
+        else if (!strcmp(k, "exit"))
+            g_exit_cmd = !strcmp(v, "poweroff") ? RB_POWER_OFF : RB_AUTOBOOT;
     }
 }
 
@@ -216,6 +237,10 @@ static void forwarder(int ls, int (*dial)(int), int arg, const char *name)
             _exit(1);
         }
         pid_t pid = fork();
+        if (pid < 0) {                 /* out of processes: refuse this one */
+            close(c);
+            continue;
+        }
         if (pid == 0) {
             close(ls);
             int d = dial(arg);
@@ -235,6 +260,7 @@ static pid_t spawn_ingress(void)
     if (ls < 0 || bind(ls, (struct sockaddr *)&a, sizeof a) != 0 || listen(ls, 64) != 0)
         die_poweroff("ingress listen");
     pid_t pid = fork();
+    if (pid < 0) die_poweroff("fork ingress");
     if (pid == 0) {
         drop_to(NOBODY, NOBODY);
         forwarder(ls, tcp_connect_lo, g_port, "ingress");
@@ -253,6 +279,7 @@ static pid_t spawn_egress(void)
     if (ls < 0 || bind(ls, (struct sockaddr *)&a, sizeof a) != 0 || listen(ls, 64) != 0)
         die_poweroff("egress listen");
     pid_t pid = fork();
+    if (pid < 0) die_poweroff("fork egress");
     if (pid == 0) {
         drop_to(NOBODY, NOBODY);
         forwarder(ls, vsock_connect_host, g_egress, "egress");
@@ -269,6 +296,7 @@ static pid_t spawn_dns(void)
     a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (s < 0 || bind(s, (struct sockaddr *)&a, sizeof a) != 0) die_poweroff("dns bind");
     pid_t pid = fork();
+    if (pid < 0) die_poweroff("fork dns");
     if (pid != 0) {
         close(s);
         return pid;
@@ -307,9 +335,100 @@ static pid_t spawn_dns(void)
     }
 }
 
+/* The host's stop request, independent of the VMM: a stream from the host
+ * (CID 2 only) to the control port carrying "stop" ends the app as a stop
+ * signal to PID 1 would. It stays root: only root may signal PID 1. */
+static pid_t spawn_control(void)
+{
+    if (g_control <= 0) return 0;
+    int ls = socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    struct sockaddr_vm a = {.svm_family = AF_VSOCK, .svm_cid = VMADDR_CID_ANY,
+                            .svm_port = (unsigned)g_control};
+    if (ls < 0 || bind(ls, (struct sockaddr *)&a, sizeof a) != 0 || listen(ls, 4) != 0)
+        die_poweroff("control listen");
+    pid_t pid = fork();
+    if (pid < 0) die_poweroff("fork control");
+    if (pid != 0) {
+        close(ls);
+        return pid;
+    }
+    for (;;) {
+        struct sockaddr_vm peer;
+        socklen_t pl = sizeof peer;
+        int c = accept4(ls, (struct sockaddr *)&peer, &pl, SOCK_CLOEXEC);
+        if (c < 0) {
+            if (errno == EINTR) continue;
+            _exit(1);
+        }
+        if (peer.svm_cid != HOST_CID) {
+            close(c);
+            continue;
+        }
+        struct timeval tv = {2, 0};
+        setsockopt(c, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+        char buf[16];
+        ssize_t n = read(c, buf, sizeof buf - 1);
+        if (n >= 4 && !memcmp(buf, "stop", 4)) {
+            logf_("stop requested by the host (control port)");
+            kill(1, SIGTERM);
+            ssize_t w = write(c, "ok\n", 3);
+            (void)w;
+        }
+        close(c);
+    }
+}
+
+/* The block device whose ext4 label is `label`. The host labels every drive
+ * it makes (pkg, data, input, src, out); device names are the VMM's business
+ * (virtio-blk vdX, SCSI sdX), so the guest does not rely on them. Exactly one
+ * device may carry a label. */
+static int find_label(const char *label, char *dev, size_t n)
+{
+    DIR *d = opendir("/sys/block");
+    if (!d) return -1;
+    struct dirent *de;
+    int found = 0;
+    while ((de = readdir(d))) {
+        if (de->d_name[0] == '.' || !strncmp(de->d_name, "loop", 4) || !strncmp(de->d_name, "ram", 3))
+            continue;
+        char p[300];
+        snprintf(p, sizeof p, "/dev/%s", de->d_name);
+        int fd = open(p, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;
+        unsigned char sb[136];
+        ssize_t r = pread(fd, sb, sizeof sb, 1024);   /* the ext4 superblock */
+        close(fd);
+        if (r != (ssize_t)sizeof sb || sb[56] != 0x53 || sb[57] != 0xEF) continue;
+        char vol[17];
+        memcpy(vol, sb + 120, 16);                     /* s_volume_name */
+        vol[16] = 0;
+        if (strcmp(vol, label)) continue;
+        if (found++) {
+            closedir(d);
+            errno = EEXIST;
+            return -1;                                 /* two drives claim it */
+        }
+        snprintf(dev, n, "%s", p);
+    }
+    closedir(d);
+    if (!found) errno = ENOENT;
+    return found == 1 ? 0 : -1;
+}
+
+static int mnt_label(const char *label, const char *dst, unsigned long fl, const char *data)
+{
+    char dev[300];
+    if (find_label(label, dev, sizeof dev) != 0) {
+        logf_("no single drive labelled %s: %s", label, strerror(errno));
+        return -1;
+    }
+    return mnt(dev, dst, "ext4", fl, data);
+}
+
 static pid_t spawn_app(void)
 {
     pid_t pid = fork();
+    if (pid < 0) die_poweroff("fork app");
     if (pid != 0) return pid;
     setsid();
     signal(SIGINT, SIG_DFL);
@@ -333,6 +452,7 @@ static pid_t spawn_app(void)
 static pid_t spawn_build(void)
 {
     pid_t pid = fork();
+    if (pid < 0) die_poweroff("fork build");
     if (pid != 0) return pid;
     setsid();
     signal(SIGINT, SIG_DFL);
@@ -409,18 +529,18 @@ int main(void)
     lo_up();
 
     pid_t main_pid;
-    pid_t helpers[3] = {0, 0, 0};
+    pid_t helpers[4] = {0, 0, 0, 0};
     if (!strcmp(g_mode, "build")) {
-        if (mnt("/dev/vdb", "/src", "ext4", MS_RDONLY | MS_NOSUID | MS_NODEV, NULL) != 0 ||
-            mnt("/dev/vdc", "/out", "ext4", MS_NOSUID | MS_NODEV, NULL) != 0)
+        if (mnt_label("src", "/src", MS_RDONLY | MS_NOSUID | MS_NODEV, NULL) != 0 ||
+            mnt_label("out", "/out", MS_NOSUID | MS_NODEV, NULL) != 0)
             die_poweroff("build volumes");
         ensure_dir("/tmp/home", 0700, APP_UID, APP_GID);
         show_mounts();
         main_pid = spawn_build();
         logf_("build started pid=%d", (int)main_pid);
     } else {
-        if (mnt("/dev/vdb", "/pkg", "ext4", MS_RDONLY | MS_NOSUID | MS_NODEV, NULL) != 0 ||
-            mnt("/dev/vdc", "/data", "ext4", MS_NOSUID | MS_NODEV, NULL) != 0)
+        if (mnt_label("pkg", "/pkg", MS_RDONLY | MS_NOSUID | MS_NODEV, NULL) != 0 ||
+            mnt_label("data", "/data", MS_NOSUID | MS_NODEV, NULL) != 0)
             die_poweroff("run volumes");
         ensure_dir("/data/app", 0755, APP_UID, APP_GID);
         ensure_dir("/data/home", 0700, APP_UID, APP_GID);
@@ -432,8 +552,8 @@ int main(void)
                   MS_BIND | MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) != 0)
             die_poweroff("package.sig bind");
         if (g_input) {
-            if (mnt("/dev/vdd", "/run/input", "ext4",
-                    MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC, NULL) != 0)
+            if (mnt_label("input", "/run/input", MS_RDONLY | MS_NOSUID | MS_NODEV | MS_NOEXEC,
+                          NULL) != 0)
                 die_poweroff("input volume");
             ensure_dir("/data/app/input", 0555, 0, 0);
             if (mount("/run/input", "/data/app/input", NULL, MS_BIND, NULL) != 0 ||
@@ -446,6 +566,7 @@ int main(void)
         helpers[0] = spawn_dns();
         helpers[1] = spawn_egress();
         helpers[2] = spawn_ingress();
+        helpers[3] = spawn_control();
         main_pid = spawn_app();
         logf_("app started pid=%d port=%d ingress=vsock:%d egress=vsock:%d input=%d",
               (int)main_pid, g_port, g_ingress, g_egress, g_input);
@@ -491,7 +612,7 @@ int main(void)
                       WTERMSIG(status));
             break;
         }
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < 4; i++) {
             if (helpers[i] && pid == helpers[i]) {
                 logf_("helper %d exited unexpectedly; stopping the app", i);
                 helpers[i] = 0;
@@ -499,10 +620,10 @@ int main(void)
             }
         }
     }
-    for (int i = 0; i < 3; i++)
-        if (helpers[i]) kill(helpers[i], SIGKILL);
+    for (int i = 0; i < 4; i++)
+        if (helpers[i] > 0) kill(helpers[i], SIGKILL);
     sync();
     logf_("powering off");
-    reboot(RB_AUTOBOOT);
+    reboot(g_exit_cmd);
     return 0;
 }

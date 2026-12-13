@@ -378,7 +378,10 @@ int hv_config_load(HvConfig *c, const char *path, HvErr *e)
                 const char *name = ov->u.object_val.members[i].key;
                 const char *val = sh_json_as_string(ov->u.object_val.members[i].value, NULL);
                 const char *colon = val ? strrchr(val, ':') : NULL;
-                int port = colon ? atoi(colon + 1) : 0;
+                char *pend = NULL;
+                long lport = colon ? strtol(colon + 1, &pend, 10) : 0;
+                int port = (colon && pend && *pend == 0 && pend != colon + 1 && lport > 0 &&
+                            lport <= 65535) ? (int)lport : 0;
                 if (!hv_valid_hostname(name) || !colon || port <= 0 || port > 65535) {
                     hv_err_set(e, HV_USAGE, "bad_value",
                                "broker.resolve_overrides: \"name\": \"addr:port\"");

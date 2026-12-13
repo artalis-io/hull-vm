@@ -33,8 +33,12 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+/* Firecracker's part of the kernel command line: its console and root device,
+ * and how its guest ends the VM (reboot=k: a guest reboot exits Firecracker,
+ * so the init ends the VM with a reboot). The guest contract's own arguments
+ * (init=, hullvm.*) come from the core. */
 #define BOOT_ARGS "console=ttyS0 reboot=k panic=1 pci=off quiet loglevel=3 root=/dev/vda ro " \
-                  "rootfstype=ext4 init=/sbin/hull-vm-init random.trust_cpu=on"
+                  "rootfstype=ext4 random.trust_cpu=on hullvm.exit=reboot"
 
 static int fc_drive_from_tree(const HvConfig *c, const char *tree, const char *out_base,
                               const char *label, int ro, int size_mib, uid_t owner,
@@ -89,7 +93,10 @@ static int fc_disk_extract(const HvConfig *c, HvVm *vm, const char *drive, const
     }
     for (int i = 0; i < n; i++) {
         char cmd[1400];
-        if (snprintf(cmd, sizeof cmd, "dump %s %s/%s", gpaths[i], dest, names[i]) >= (int)sizeof cmd) {
+        /* -p: the file's mode from the image (the built app is executable);
+         * its owner cannot be set by this uid and is not used: the stage
+         * worker keeps only the exec bit. */
+        if (snprintf(cmd, sizeof cmd, "dump -p %s %s/%s", gpaths[i], dest, names[i]) >= (int)sizeof cmd) {
             hv_err_set(e, HV_FAILED, "disk_extract", "path too long");
             goto out;
         }

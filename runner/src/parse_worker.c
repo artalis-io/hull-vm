@@ -32,6 +32,7 @@
 #include "hv.h"
 
 #include <errno.h>
+#include <pwd.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -169,6 +170,14 @@ int hv_parse_worker_main(int argc, char **argv)
         if (r == 0) break;
         if (in.len + (size_t)r > PW_MAX_IN) return invalid("too large");
         if (hv_buf_add(&in, tmp, (size_t)r) != 0) return 3;
+    }
+    /* Any user lookup must happen before the pledge: for a uid without a
+     * passwd entry, glibc may load further NSS modules (an executable mmap,
+     * which phase 1 forbids). Do it now, so they are already loaded. */
+    {
+        struct passwd pwb, *pw = NULL;
+        char pwbuf[4096];
+        (void)getpwuid_r(getuid(), &pwb, pwbuf, sizeof pwbuf, &pw);
     }
     HlEmbed *e = hl_embed_new(argv[3]);
     if (!e || hl_embed_sandbox_phase1(e) != 0 || hl_embed_seal(e, NULL) != 0) {

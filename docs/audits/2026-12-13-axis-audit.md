@@ -717,3 +717,33 @@ Re-checked against the code, then fixed (tests as in the C audit's follow-up):
 | Others | **Open**, in docs/architecture.md §4 (G11–G18) and the migration in §6. |
 
 `docs/architecture.md` §4 was replaced with the appendix above, updated for these fixes.
+
+## Follow-up 2 (2026-12-13): the rest
+
+Every gap G1-G19 was closed on branch `architecture` (docs/architecture.md §4 lists how). The
+other findings:
+- N1/G12: fixed.
+- N2/G13: fixed.
+- N4, N5/G16: fixed.
+- N7/G11 (`hullvm.exit`): fixed.
+- N10/G17: fixed.
+- N11/G18: fixed.
+- N12 (jailer flag allowlist): fixed.
+- N13: fixed.
+- N14 (record-less runs removed, plus the startup sweep): fixed.
+- N15/G15: fixed.
+- Informational:
+  - I1: shutdown waits are bounded and stay outside the loop.
+  - I2: tree removal moved to a worker.
+  - I4: the guest finds drives by label; the core supplies `init=`.
+  - I5: design.md now points at the real interface.
+  - I3 and I6: unchanged. A bounded 64-byte ELF read, and listener attribution, which holds by
+    construction (each listener is in its own run's root, owned by that run's uid).
+
+The core files pass the skill's grep, apart from display strings (`be->name` in logs and
+health) and `vm.jailer.uid_count` sizing the VM slots.
+
+The development KVM suite passed 68/68, with these checks added:
+- stop over the guest contract's control port;
+- guest exit;
+- both crash cases.

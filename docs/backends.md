@@ -3,22 +3,32 @@
 The layering and the contracts every backend must keep are in `docs/architecture.md`. This
 document lists the interface as it is today and the platform assumptions.
 
-The backend vtable (`runner/src/hv.h`, `HvBackend`) holds only what the Firecracker integration
-needs:
+The VM interface (`runner/src/hv.h`, `HvBackend`):
 
 | Operation | Purpose |
 |---|---|
-| `binary_supported` | Can this backend run the package's app binary? |
-| `drive_from_tree` | Turn a staged tree into a drive. |
-| `prepare` | Workspace, images, config. |
-| `host_listen_path` / `prepare_listener` | Where guest-initiated streams arrive. |
-| `start` | Start the VMM. |
-| `connect` / `connect_preamble` | Host-initiated stream to a guest port. |
-| `request_stop` | Ask the guest to stop. |
+| `hypervisor` | What the VMM needs (`"kvm"`). `host.c` probes it and checks that the app can boot. |
+| `drive_from_tree` | Turn a staged tree into a drive, in the backend's disk format. |
+| `disk_extract` | Read listed files back from a guest-written drive, unprivileged, each under a cap. |
+| `prepare` | The VM's root (through confinement), images, VMM config. Runs on a worker. |
+| `stream_listen` | A listening fd for guest-initiated streams to a host port. |
+| `start` | Start the VMM (confined). |
+| `stream_connect` | A host-initiated stream to a guest port, with any handshake done. |
+| `ready` | The guest is up (limits made visible). |
+| `request_stop` | The VMM's own stop. The guest contract's control port is tried first. |
 | `kill` | End the VMM. |
-| `cleanup` | Remove the workspace. |
-| `reap_stale` | After a runner restart. |
-| `meta_json` | What to persist. |
+| `cleanup` | Remove the VM's root and limits. |
+| `meta_json` / `reap_stale` | What to persist, and reaping after a runner restart. |
+| `sweep` | At startup: remove everything the backend could have left. |
+
+Confinement (`HvConfiner`, `confine.c`): `jailer` or `none`.
+- It owns the identity, the root and paths in it, file ownership, the exec wrapper, limits,
+  removal and the sweep.
+- It declares the VMMs it can wrap.
+
+Host plumbing:
+- `dial.c`: connect with an optional one-line handshake, and Unix listeners.
+- `util.c`: process identity.
 
 These stay above the interface, unchanged for every backend:
 - staging;
@@ -42,8 +52,11 @@ Implemented:
    Run identity is that endpoint. Other options: macOS Virtualization.framework
    `VZVirtioSocketDevice` (listener / connect APIs), and Hyper-V sockets (hvsock, `AF_HYPERV`
    with service GUIDs) on Windows.
-2. **Guest image format.** ext4 images from `mkfs.ext4 -d`, attached as virtio-blk. The build
-   output is read back with `debugfs`. Read-only attachment is enforced by the VMM.
+2. **Guest image format.** ext4 images from `mkfs.ext4 -d`, each labelled with its role
+   (`pkg`, `data`, `input`, `src`, `out`). The guest finds drives by label, not by device name,
+   so virtio-blk (`vdX`) and SCSI (`sdX`) both work. Three files of the build output are read
+   back with `debugfs` (`disk_extract`). Read-only attachment is enforced by the VMM. Hyper-V
+   needs VHDX: a different `drive_from_tree` / `disk_extract`.
 3. **Guest kernel.** It must have virtio-vsock, virtio-blk, ext4, a serial console and
    **Landlock** (Hull fails closed without it). The kernel must also be new enough for Hull's
    build sandbox (H6: 7.2 works, 6.1 and 6.12 do not).
@@ -55,10 +68,14 @@ Implemented:
    sandboxed XPC service or helper on macOS, or an AppContainer / low-integrity job object on
    Windows.
 6. **Lifecycle signals.**
-   - Graceful stop is `SendCtrlAltDel`: the guest init receives SIGINT and powers off.
-   - The kernel cmdline `reboot=k` makes Firecracker exit on guest reboot.
+   - Graceful stop is "stop" on the guest's vsock control port (`hullvm.control`), accepted
+     only from the host CID. Firecracker's `SendCtrlAltDel` (SIGINT to the init) is the
+     fallback.
+   - The guest ends its VM as `hullvm.exit` says. Firecracker uses `reboot`, with `reboot=k`
+     making Firecracker exit on a guest reboot. A VMM with ACPI power-off would use
+     `poweroff`.
    - Exit is observed through SIGCHLD.
-   - Stale VMMs are identified by pid plus `/proc/<pid>/stat` start time.
+   - Stale VMMs are identified by pid plus start time (`hv_proc_starttime`).
 7. **Host plumbing.** The runner relies on:
    - peer credentials: SO_PEERCRED, or getpeereid on macOS;
    - group-permissioned Unix sockets;

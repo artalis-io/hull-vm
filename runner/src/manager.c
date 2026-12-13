@@ -37,6 +37,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -46,6 +47,7 @@
 #define LOG_CHUNK 65536
 #define LOG_WAIT_MS 25000
 #define EGRESS_PORT 1080
+#define CONTROL_PORT 7         /* guest contract: the host's stop request */
 
 static const char *const SOURCE_SKIP[] = {".git", ".hull", "node_modules", "toolchain", NULL};
 
@@ -382,13 +384,30 @@ static void stop_req_work(void *ud)
 
 static void stop_req_done(void *ud) { free(ud); }
 
+/* First the guest contract's own stop ("stop" on the control port, any VMM);
+ * if the guest cannot be reached that way, the VMM's stop on a worker. */
+static void stop_ctl_dialled(int fd, void *ud)
+{
+    StopReq *s = ud;
+    if (fd >= 0) {
+        ssize_t w = send(fd, "stop\n", 5, 0);
+        close(fd);
+        if (w == 5) {
+            free(s);
+            return;
+        }
+    }
+    if (submit(s->m, stop_req_work, stop_req_done, s) != 0) free(s);   /* the grace kill remains */
+}
+
 static void request_stop_async(HvManager *m, const HvVm *vm)
 {
     StopReq *s = hv_xcalloc(1, sizeof *s);
     s->m = m;
     s->vm = *vm;
     s->vm.console_fd = -1;
-    if (submit(m, stop_req_work, stop_req_done, s) != 0) free(s);   /* the grace kill remains */
+    if (m->be->stream_connect(m->ev, &s->vm, CONTROL_PORT, 2000, stop_ctl_dialled, s) != 0)
+        stop_ctl_dialled(-1, s);
 }
 
 static int quota_run(HvManager *m, uid_t uid, HvErr *e);
@@ -1330,9 +1349,11 @@ static void launch_done(void *ud)
     sp->vcpus = m->c->vm.vcpus;
     sp->mem_mib = m->c->vm.mem_mib;
     sp->slot = r->slot;
+    /* The guest contract's arguments (the same for every VMM). */
     snprintf(sp->guest_args, sizeof sp->guest_args,
-             "hullvm.mode=run hullvm.port=8080 hullvm.ingress=80 hullvm.egress=%d hullvm.input=%d",
-             EGRESS_PORT, j->ndrives == 3 ? 1 : 0);
+             "init=/sbin/hull-vm-init hullvm.mode=run hullvm.port=8080 hullvm.ingress=80 "
+             "hullvm.egress=%d hullvm.control=%d hullvm.input=%d",
+             EGRESS_PORT, CONTROL_PORT, j->ndrives == 3 ? 1 : 0);
     if (m->c->test_guest_exit_s > 0) {
         size_t used = strlen(sp->guest_args);
         snprintf(sp->guest_args + used, sizeof sp->guest_args - used, " hullvm.test_exit_s=%d",
@@ -1727,7 +1748,7 @@ static void build_prep_done(void *ud)
     sp->vcpus = m->c->vm.build_vcpus;
     sp->mem_mib = m->c->vm.build_mem_mib;
     sp->slot = b->slot;
-    snprintf(sp->guest_args, sizeof sp->guest_args, "hullvm.mode=build");
+    snprintf(sp->guest_args, sizeof sp->guest_args, "init=/sbin/hull-vm-init hullvm.mode=build");
     snprintf(sp->log_path, sizeof sp->log_path, "%s/build.log", b->dir);
     /* prepare on a worker (it may copy images and drives), start back here. */
     if (submit(m, build_prepare_vm_work, build_start_vm, b) != 0) {
