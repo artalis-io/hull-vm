@@ -65,10 +65,11 @@ backend, confinement and disk format has its own object
 }
 ```
 
-Earlier versions used flat keys: `vm.firecracker` and `vm.jailer` as paths, `jail_base`,
+Version 0.1 used flat keys: `vm.firecracker` and `vm.jailer` as paths, `jail_base`,
 `jail_uid_base`, `jail_uid_count`, `jailer_args`, `cgroups`, `mem_overhead_mib`, `pids_max`,
 `mkfs` and `debugfs`. They are still read for now, and the runner names each one it finds in a
-startup warning ("deprecated configuration keys").
+startup warning ("deprecated configuration keys"). The key-by-key migration table is in
+`CHANGELOG.md` ("Upgrading from 0.1").
 
 `vm.jailer.args` takes only `--cgroup-version`, `--cgroup`, `--resource-limit` and `--netns`.
 The runner sets the jailer's other flags itself and watches the pid it forked.

@@ -19,7 +19,7 @@ import { check, run } from "./commands/review.ts";
 import { allow, logs, revoke, status, stop } from "./commands/runs.ts";
 import { devKey } from "./commands/devkey.ts";
 
-const VERSION = "0.1.0";
+const VERSION = "0.2.0";
 
 app.manifest({
     modules: ["hull/http-client@1", "hull/fs@1", "hull/crypto@1", "hull/encoding@1"],

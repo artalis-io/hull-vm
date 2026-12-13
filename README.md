@@ -26,14 +26,16 @@ $ hull-vm allow r-9e61a0b01748 https://api.example.com --ttl 5m
 - **Source trees.** `hull-vm run ./app-source` builds in a disposable build guest with no network,
   signs on the host with your local developer identity, and then reviews the result as a package.
 
-Status: Linux x86-64 with KVM is qualified (docs/qualification.md). Linux ARM64, macOS ARM64 and
-Windows 11 are on the roadmap (docs/backends.md).
+Status: version 0.2.0. Linux x86-64 with KVM and Firecracker is qualified
+(docs/qualification.md). Linux ARM64 is in progress. macOS ARM64 and Windows 11 are on the
+roadmap (docs/backends.md). Changes, the upgrade from 0.1 and the current limitations are in
+[CHANGELOG.md](CHANGELOG.md).
 
 | | |
 |---|---|
 | `cli/` | `hull-vm`, a Hull app in TypeScript |
 | `runner/` | `hull-vm-runner`, in C on Keel and libhull, run as root via systemd |
-| `guest/` | Guest init, build script and pinned image builders |
+| `guest/` | Guest init, build steps (C) and pinned image builders |
 | `sample/` | The TypeScript sample app |
 | `docs/` | [runbook](docs/runbook.md), [design](docs/design.md), [security](docs/security.md), [permissions](docs/permissions.md), [backends](docs/backends.md), [references](docs/references.md), [qualification](docs/qualification.md) |
 

@@ -1,0 +1,90 @@
+# Changelog
+
+## 0.2.0 (2026-12-13)
+
+Milestone 1 (Linux x86-64, KVM, Firecracker) qualified at `0896ca9`; see
+`docs/qualification.md`.
+
+### Changed
+
+- **Configuration layout.**
+  - `runner.json` gives each backend, confinement and disk format its own object:
+    `vm.firecracker{}`, `vm.jailer{}` and `vm.ext4{}`.
+  - The flat keys of 0.1 are still read. The runner names each one it finds, with its
+    replacement, in a startup warning.
+  - See "Upgrading from 0.1" below and `docs/runbook.md` "Configuration".
+- **Backend separation.**
+  - The VM interface is split along its axes (`docs/architecture.md`): VMM driver, confinement
+    (`jailer`, `none`), transport, disk format, and a probed hypervisor.
+  - The core names no backend, path or disk tool.
+- **Guest contract.** The runner and the guest images go together: 0.2 guests need a 0.2 runner
+  and the reverse. Rebuild the images with `guest/images/build-images.sh`.
+  - A stop is "stop" on a vsock control port, with the VMM's own stop as the fallback.
+  - How the guest ends its VM is a boot argument, `hullvm.exit`.
+  - Drives are found by their ext4 label, not by device name.
+- **Errors.** Backend failures use stable reasons: `vmm_start`, `confine`, `disk_make`,
+  `disk_extract`, `transport`, `no_hypervisor`, `hypervisor_access`.
+
+### Security
+
+- `package.sig` and a build guest's JSON are parsed only by a sealed, unprivileged parse worker.
+- Build output: only `app`, `package.sig` and `result.json` leave the guest, each under a size
+  cap. `debugfs` expands sparse files in full.
+- Helpers are reaped with deadlines.
+- Resolves are capped per run and bounded in time.
+- Grant history is capped.
+- The descriptor limit is raised.
+- Staged input is validated.
+- The verifier's directory is handed over safely.
+- User lookups are reentrant.
+- Source stages are private.
+- Linux builds link with `-pie -z relro -z now`.
+- The full list is in `docs/audits/`.
+
+### Lifecycle
+
+- No blocking VM work on the event loop: `prepare` and the stop request run on workers.
+- Builds are tracked: stopped at shutdown, and reaped after a crash.
+- A startup sweep removes leftover jails and per-VM cgroups (`cgroup.kill`).
+- Recovery reaps with the backend recorded for each VM.
+- Builds count against `limits.max_runs`.
+- The systemd unit has `DelegateSubgroup=runner` (systemd 254+). Without it, a VMM that
+  outlived the runner kept the runner from restarting.
+
+### Upgrading from 0.1
+
+1. Build the 0.2 runner, CLI and images (`docs/runbook.md` "Build").
+2. Install with `packaging/install-system.sh`. It replaces the unit, which adds
+   `DelegateSubgroup=runner`.
+3. `runner.json` keeps working. To clear the startup warning, move the keys:
+
+   | 0.1 | 0.2 |
+   |---|---|
+   | `vm.firecracker` (a path) | `vm.firecracker.binary` |
+   | `vm.jailer` (a path) | `vm.jailer.binary` |
+   | `vm.jail_base` | `vm.jailer.base` |
+   | `vm.jail_uid_base`, `vm.jail_uid_count` | `vm.jailer.uid_base`, `vm.jailer.uid_count` |
+   | `vm.jailer_args` | `vm.jailer.args` (only `--cgroup-version`, `--cgroup`, `--resource-limit`, `--netns`) |
+   | `vm.cgroups`, `vm.mem_overhead_mib`, `vm.pids_max` | `vm.jailer.cgroups`, `.mem_overhead_mib`, `.pids_max` |
+   | `vm.mkfs`, `vm.debugfs` | `vm.ext4.mkfs`, `vm.ext4.debugfs` |
+
+4. `hull-vm-runner --config /etc/hull-vm/runner.json check-config` reports the combination it
+   will use (backend, isolation, hypervisor).
+
+Runs in flight are not carried across the upgrade. A runner restart ends them, as it always has.
+
+### Limitations
+
+- Qualified only on Linux x86-64 with KVM and Firecracker. Linux ARM64 is in progress
+  (Milestone 2). macOS and Windows are not started.
+- No VMM other than Firecracker is implemented. The interface is separated, but separation is not
+  qualification of another VMM.
+- An app ending its own process is not qualified through a Hull API: Hull v0.30.3 has none. A
+  root-only test hook covers the rest of that path.
+- systemd older than 254 is not qualified (`DelegateSubgroup`).
+- The `process` backend and `isolation: "none"` are development tools without isolation. Their
+  test results are not VM qualification.
+
+## 0.1.0 (2026-12-12)
+
+First release. Milestone 1 qualified at `63ced59`.
