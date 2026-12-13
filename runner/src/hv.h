@@ -116,6 +116,7 @@ typedef struct {
     size_t out_max;                     /* combined stdout+stderr capture */
     int stdout_fd;                      /* >= 0: stdout goes here, not captured */
     uint64_t fsize_max;                 /* > 0: RLIMIT_FSIZE for the child (SIGXFSZ ends it) */
+    int stdin_fd;                       /* > 0: the child's stdin (else /dev/null) */
 } HvSpawn;
 int hv_run(const HvSpawn *s, int *status_out, char **out, size_t *out_len);  /* 0 = ran */
 /* Reap pid, waiting until deadline_ms (hv_now_ms clock) at most; past it, SIGKILL
@@ -226,6 +227,14 @@ int hv_copy_in(const HvConfig *c, const char *src, int is_file, const char *dest
                uid_t uid, gid_t gid, int drop, const char *const *skip, HvFileSet *out,
                HvErr *e);
 int hv_stage_worker_main(int argc, char **argv);            /* "stage-worker" mode */
+int hv_parse_worker_main(int argc, char **argv);            /* "parse-worker" mode */
+/* Untrusted JSON (package.sig, a build guest's result.json) is parsed only by
+ * the sealed parse worker (parse_worker.c), run as uid/gid (drop=1) with the
+ * file on its stdin. *out is the worker's fixed-shape summary (an object with
+ * "valid"), the only thing root parses. 0 on success; -1 with e set if the
+ * file cannot be opened or the worker failed. */
+int hv_parse_untrusted(const HvConfig *c, const char *kind, const char *path, uid_t uid,
+                       gid_t gid, int drop, SHArena **arena, ShJsonValue **out, HvErr *e);
 int hv_stage_read_frames(int fd, int dfd, HvFileSet *out, HvErr *e);
 int hv_seal_tree(const char *root, HvFileSet *fs, gid_t group, int private_, HvErr *e);
 int hv_rehash(const char *root, const HvFileSet *want, char digest_out[72], HvErr *e);

@@ -664,8 +664,12 @@ int hv_run(const HvSpawn *s, int *status_out, char **out, size_t *out_len)
     if (pid == 0) {
         /* Child: async-signal-safe calls only until exec. */
         setsid();
-        int null = open("/dev/null", O_RDONLY);
-        if (null >= 0) dup2(null, 0);
+        if (s->stdin_fd > 0) {
+            dup2(s->stdin_fd, 0);
+        } else {
+            int null = open("/dev/null", O_RDONLY);
+            if (null >= 0) dup2(null, 0);
+        }
         dup2(s->stdout_fd >= 0 ? s->stdout_fd : pfd[1], 1);
         dup2(pfd[1], 2);
         if (s->cwd && chdir(s->cwd) != 0) _exit(126);

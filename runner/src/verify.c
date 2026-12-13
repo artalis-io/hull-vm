@@ -99,6 +99,74 @@ static int is_hex(const char *s, size_t n)
     return 1;
 }
 
+int hv_parse_untrusted(const HvConfig *c, const char *kind, const char *path, uid_t uid,
+                       gid_t gid, int drop, SHArena **arena, ShJsonValue **out, HvErr *e)
+{
+    *arena = NULL;
+    *out = NULL;
+    /* Root opens (never parses): a regular file, not followed, bounded. */
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > (off_t)(4u << 20)) {
+        if (fd >= 0) close(fd);
+        hv_err_set(e, HV_FAILED, "parse_input", "not a readable file of at most 4 MiB");
+        return -1;
+    }
+    char empty[700];
+    hv_state(c, empty, sizeof empty, "empty", NULL);
+    if (hv_mkdirs(empty, 0755) != 0) {
+        close(fd);
+        hv_err_set(e, HV_FAILED, "parse_worker", "cannot create %s", empty);
+        return -1;
+    }
+    /* The summary goes to its own unlinked file (stderr carries libhull's log
+     * lines): read back bounded once the worker has exited. */
+    char tp[760];
+    snprintf(tp, sizeof tp, "%s/.summary-XXXXXX", empty);
+    int sfd = mkstemp(tp);
+    if (sfd < 0) {
+        close(fd);
+        hv_err_set(e, HV_FAILED, "parse_worker", "cannot create a summary file");
+        return -1;
+    }
+    unlink(tp);
+    hv_set_cloexec(sfd);
+    const char *argv[] = {c->exe, "parse-worker", kind, empty, NULL};
+    HvSpawn s = {.argv = argv, .cwd = "/", .uid = uid, .gid = gid, .drop = drop, .timeout_s = 60,
+                 .out_max = 4096, .stdout_fd = sfd, .stdin_fd = fd};
+    int status = 0;
+    char *log = NULL;
+    size_t ln = 0;
+    int rc = hv_run(&s, &status, &log, &ln);
+    close(fd);
+    free(log);
+    if (rc != 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        close(sfd);
+        hv_err_set(e, HV_FAILED, "parse_worker", "the parse worker failed (status %d)", status);
+        return -1;
+    }
+    HvBuf b = {0};
+    char tmp[65536];
+    ssize_t r;
+    int over = 0;
+    if (lseek(sfd, 0, SEEK_SET) != 0) over = 1;
+    while (!over && (r = read(sfd, tmp, sizeof tmp)) > 0)
+        if (b.len + (size_t)r > (16u << 20) || hv_buf_add(&b, tmp, (size_t)r) != 0) over = 1;
+    close(sfd);
+    if (over) {
+        hv_buf_free(&b);
+        hv_err_set(e, HV_FAILED, "parse_worker", "the parse worker's summary is too large");
+        return -1;
+    }
+    *out = b.len ? hv_json_parse(b.p, b.len, arena) : NULL;   /* our worker's bounded summary */
+    hv_buf_free(&b);
+    if (!*out || sh_json_type(*out) != SH_JSON_OBJECT) {
+        hv_err_set(e, HV_FAILED, "parse_worker", "the parse worker returned no summary");
+        return -1;
+    }
+    return 0;
+}
+
 void hv_sigreport_free(HvSigReport *r)
 {
     hv_buf_free(&r->detail);
@@ -136,14 +204,12 @@ static void keep_failures(HvSigReport *r, const char *out)
 
 /* A release Hull (gethull.dev) writes package.sig.platform.gethull: the signed
  * manifest of the platform archives the app links. A Hull built from source
- * has none to embed (and builds only with --no-verify-platform). */
-static int has_release_layer(const ShJsonValue *sig)
+ * has none to embed (and builds only with --no-verify-platform). The parse
+ * worker reports whether the layer is there (r->sig is its summary). */
+static int has_release_layer(const ShJsonValue *summary)
 {
-    const ShJsonValue *plat = sh_json_get(sig, "platform");
-    const ShJsonValue *gh = (plat && sh_json_type(plat) == SH_JSON_OBJECT) ? sh_json_get(plat, "gethull") : NULL;
-    if (!gh || sh_json_type(gh) != SH_JSON_OBJECT) return 0;
-    const char *m = hv_json_str(gh, "manifest"), *g = hv_json_str(gh, "signature");
-    return m && *m && g && *g;
+    const ShJsonValue *v = sh_json_get(summary, "release_layer");
+    return v && sh_json_type(v) == SH_JSON_BOOL && v->u.bool_val;
 }
 
 static void dev_hull(HvSigReport *r)
@@ -173,17 +239,27 @@ int hv_verify_decide(const HvConfig *c, const HvTrust *t, const char *pkg, HvSig
             set(r, "missing", "no_signature", "the package has no package.sig");
         return 0;
     }
-    char *text = NULL;
-    size_t n = 0;
-    if (!S_ISREG(st.st_mode) || st.st_size > MAX_SIG_BYTES ||
-        hv_read_file(p, MAX_SIG_BYTES, &text, &n) != 0) {
+    if (!S_ISREG(st.st_mode) || st.st_size > MAX_SIG_BYTES) {
         set(r, "invalid", "malformed_signature", "package.sig is not a readable file");
         return 0;
     }
-    r->sig = hv_json_parse(text, n, &r->arena);
-    free(text);
-    if (!r->sig || sh_json_type(r->sig) != SH_JSON_OBJECT) {
-        set(r, "invalid", "malformed_signature", "package.sig is not a JSON object");
+    /* package.sig is parsed by the sealed parse worker as the helper uid;
+     * r->sig is its summary (docs/security.md). */
+    {
+        HvErr pe = {0};
+        if (hv_parse_untrusted(c, "sig", p, c->helper_uid, c->helper_gid,
+                               c->system && geteuid() == 0, &r->arena, &r->sig, &pe) != 0) {
+            set(r, "invalid", "malformed_signature", "package.sig could not be parsed");
+            hv_err_clear(&pe);
+            return 0;
+        }
+    }
+    const ShJsonValue *valid = sh_json_get(r->sig, "valid");
+    if (!valid || sh_json_type(valid) != SH_JSON_BOOL || !valid->u.bool_val) {
+        const char *why = hv_json_str(r->sig, "why");
+        char l[160];
+        snprintf(l, sizeof l, "package.sig is not a well-formed JSON object (%s)", why ? why : "?");
+        set(r, "invalid", "malformed_signature", l);
         return 0;
     }
     const ShJsonValue *m = sh_json_get(r->sig, "manifest");

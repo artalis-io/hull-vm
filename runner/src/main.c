@@ -71,6 +71,7 @@ static int fail(HvErr *e)
 int main(int argc, char **argv)
 {
     if (argc >= 2 && !strcmp(argv[1], "stage-worker")) return hv_stage_worker_main(argc, argv);
+    if (argc >= 2 && !strcmp(argv[1], "parse-worker")) return hv_parse_worker_main(argc, argv);
 
     const char *path = "/etc/hull-vm/runner.json";
     const char *cmd = "serve";

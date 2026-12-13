@@ -770,19 +770,19 @@ static void classify_prune(Stage *st, const char *as, HvErr *e)
 }
 
 /* Keep exactly what the signature speaks for: package.sig, app, sig.files. */
-static void prune_to_signed(Stage *st)
+static void prune_to_signed(const HvConfig *c, Stage *st)
 {
     SHArena *a = NULL;
-    ShJsonValue *sig = NULL;
+    ShJsonValue *sig = NULL;       /* the parse worker's summary of package.sig */
     char p[800];
     snprintf(p, sizeof p, "%s/package.sig", st->pkg);
-    char *text = NULL;
-    size_t n = 0;
-    if (hv_read_file(p, 4u << 20, &text, &n) == 0) {
-        sig = hv_json_parse(text, n, &a);
-        free(text);
-    }
-    const ShJsonValue *files = sig ? sh_json_get(sig, "files") : NULL;
+    HvErr pe = {0};
+    if (hv_parse_untrusted(c, "sig", p, c->helper_uid, c->helper_gid,
+                           c->system && geteuid() == 0, &a, &sig, &pe) != 0)
+        hv_err_clear(&pe);
+    const ShJsonValue *valid = sig ? sh_json_get(sig, "valid") : NULL;
+    const ShJsonValue *files = valid && sh_json_type(valid) == SH_JSON_BOOL && valid->u.bool_val
+                                   ? sh_json_get(sig, "files") : NULL;
     HvJson ig;
     hv_json_init(&ig);
     sh_json_write_array_start(&ig.w);
@@ -857,7 +857,7 @@ static void stage_work(void *ud)
         return;
     classify_prune(st, j->as, &j->err);
     if (j->err.code) return;
-    if (st->is_package) prune_to_signed(st);
+    if (st->is_package) prune_to_signed(m->c, st);
     if (j->input[0]) {
         char idir[700];
         snprintf(idir, sizeof idir, "%s/input", st->dir);
@@ -1439,23 +1439,28 @@ static void build_extract_work(void *ud)
         return;
     char rp[900];
     snprintf(rp, sizeof rp, "%s/result.json", out);
-    size_t n = 0;
-    if (hv_read_file(rp, 65536, &b->result_text, &n) != 0) {
-        hv_err_set(e, HV_FAILED, "build_failed", "the build guest reported no result");
-        return;
-    }
-    /* Guest text: parsed, and only re-encoded JSON reaches the reply. */
+    int xdrop = m->c->system && xuid != geteuid();
+    /* Guest text: parsed by the sealed parse worker as the extracting uid;
+     * only its re-encoded summary reaches root and the reply. */
     {
         SHArena *ra = NULL;
-        ShJsonValue *rv = hv_json_parse(b->result_text, n, &ra);
-        const char *rs = rv && sh_json_type(rv) == SH_JSON_OBJECT ? hv_json_str(rv, "status") : NULL;
+        ShJsonValue *rv = NULL;
+        HvErr pe = {0};
+        if (hv_parse_untrusted(m->c, "result", rp, xuid, xgid, xdrop, &ra, &rv, &pe) != 0) {
+            hv_err_clear(&pe);
+            if (ra) sh_arena_free(ra);
+            hv_err_set(e, HV_FAILED, "build_failed", "the build guest reported no result");
+            return;
+        }
+        const ShJsonValue *valid = sh_json_get(rv, "valid");
+        int vok = valid && sh_json_type(valid) == SH_JSON_BOOL && valid->u.bool_val;
+        const char *rs = vok ? hv_json_str(rv, "status") : NULL;
         int ok = rs && !strcmp(rs, "ok");
-        free(b->result_text);
-        b->result_text = NULL;
-        if (rv && sh_json_type(rv) == SH_JSON_OBJECT) {
+        const ShJsonValue *doc = vok ? sh_json_get(rv, "document") : NULL;
+        if (doc && sh_json_type(doc) == SH_JSON_OBJECT) {
             HvJson j;
             hv_json_init(&j);
-            hv_json_write_value(&j.w, rv);
+            hv_json_write_value(&j.w, doc);
             b->result_text = hv_json_take(&j);
         }
         if (ra) sh_arena_free(ra);
@@ -1511,23 +1516,31 @@ static void build_extract_work(void *ud)
     }
     char sp[900];
     snprintf(sp, sizeof sp, "%s/package.sig", built);
-    if (hv_read_file(sp, 4u << 20, &b->sig_text, &n) != 0) {
-        hv_err_set(e, HV_FAILED, "build_unsigned", "the build produced no package.sig");
-        return;
-    }
     /* Binding: the ephemeral package.sig must describe the built binary and
-     * exactly the staged sources before a developer key will sign it. */
+     * exactly the staged sources before a developer key will sign it. It is
+     * parsed by the parse worker (as the extracting uid); sig is its summary,
+     * whose files/generated/binary_hash keep package.sig's own names. */
     SHArena *a = NULL;
-    ShJsonValue *sig = hv_json_parse(b->sig_text, n, &a);
-    if (!sig || sh_json_type(sig) != SH_JSON_OBJECT) {
-        hv_err_set(e, HV_VERIFY, "build_binding", "package.sig is not a JSON object");
+    ShJsonValue *sig = NULL;
+    {
+        HvErr pe = {0};
+        if (hv_parse_untrusted(m->c, "sig", sp, xuid, xgid, xdrop, &a, &sig, &pe) != 0) {
+            hv_err_clear(&pe);
+            hv_err_set(e, HV_FAILED, "build_unsigned", "the build produced no readable package.sig");
+            goto done;
+        }
+    }
+    const ShJsonValue *valid = sh_json_get(sig, "valid");
+    const ShJsonValue *doc = sh_json_get(sig, "document");
+    if (!valid || sh_json_type(valid) != SH_JSON_BOOL || !valid->u.bool_val || !doc ||
+        sh_json_type(doc) != SH_JSON_OBJECT) {
+        hv_err_set(e, HV_VERIFY, "build_binding", "package.sig is not a well-formed JSON object");
         goto done;
     }
     {
         HvJson j;           /* the reply carries the re-encoded document */
         hv_json_init(&j);
-        hv_json_write_value(&j.w, sig);
-        free(b->sig_text);
+        hv_json_write_value(&j.w, doc);
         b->sig_text = hv_json_take(&j);
     }
     const char *bh = hv_json_str(sig, "binary_hash");
@@ -1889,7 +1902,7 @@ static void sign_work(void *ud)
     }
     hv_files_sort(&set);
     st->files = set;
-    prune_to_signed(st);
+    prune_to_signed(m->c, st);
     if (hv_seal_tree(st->pkg, &st->files, m->c->system ? m->c->helper_gid : (gid_t)-1, 0, e) != 0)
         goto out;
     hv_files_digest(&st->files, st->artifact);

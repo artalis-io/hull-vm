@@ -37,26 +37,35 @@ Untrusted input is parsed by unprivileged or sealed processes:
 - **The caller's tree:** read by `hull-vm-runner stage-worker`. It runs as the caller's uid and is
   sealed with libhull (phase-1 pledge, then Landlock/Seatbelt confined to that one tree, no
   exec/fork). It walks by directory fd with `O_NOFOLLOW` and refuses links, devices and FIFOs.
-- **`package.sig` and the package:** checked by Hull's `hull verify`, run as `nobody`.
-- **The build guest's output image:** moved out of the jail and opened `O_NOFOLLOW` (it must be
-  a regular file with one link), then extracted by `debugfs` running as the build's own jail uid,
-  a uid that owns nothing else while the build holds its slot, and staged by the stage worker as
-  the same uid. Intermediates are removed before the slot is released.
+- **`package.sig` and a build guest's `result.json`:** parsed by `hull-vm-runner
+  parse-worker`. It runs as the helper uid (packages) or the build's slot uid (guest output).
+  - The runner only opens the file (`O_NOFOLLOW`, a regular file, at most 4 MiB) and passes the
+    descriptor on stdin.
+  - The worker reads it, applies libhull's phase-1 sandbox, seals around an empty directory, and
+    only then parses.
+  - It writes a fixed-shape summary with bounded scalars. That summary, produced by our own
+    writer, is all the runner parses.
+  - Every trust decision on its fields stays in the runner: key and hash formats, the release
+    layer, and the binding of a build to its sources.
+- **The package's signature:** checked by Hull's `hull verify`, run as the helper uid.
+- **The build guest's output drive:** moved out of the jail and opened `O_NOFOLLOW` (it must be
+  a regular file with one link). Then `debugfs`, running as the build's own jail uid (a uid that
+  owns nothing else while the build holds its slot), dumps exactly three files:
+  - `result.json` (64 KiB);
+  - `app` (512 MiB);
+  - `package.sig` (4 MiB).
 
-The runner itself parses its own API's JSON (sh_json, with bounded bodies) and the TLS
-ClientHello prefix (`sni.c`, bounds-checked, with tests for every truncation and every inflated
-length).
+  Each cap is enforced with `RLIMIT_FSIZE`, because `debugfs` writes a sparse file's holes out
+  in full. The stage worker stages them as the same uid. The sources in the built package come
+  from the host's own stage, never from the guest: the build's signature must name exactly
+  those, by hash. Intermediates are removed before the slot is released.
 
-**Known exception (docs/architecture.md G19, open).** After `hull verify` has run, the runner
-also parses JSON from untrusted sources in the root process, with the same parser:
-- the staged `package.sig` (up to 4 MiB), to read the signer, the manifest and the platform
-  layers;
-- the build guest's `result.json` and `package.sig`, after the unprivileged extraction.
-
-The input is size-bounded and read from staged, sealed copies. The parser is exercised by
-`runner/fuzz/fuzz_manifest.c`. No bug is known, but this breaks the rule in AGENTS.md. The fix
-is to parse in the helper uid and hand the runner a small fixed-schema summary. It is on the
-roadmap; until then, this paragraph is the accurate description.
+The runner itself parses only:
+- its own API's JSON (sh_json, with bounded bodies);
+- its own state files;
+- the parse worker's summaries;
+- the TLS ClientHello prefix (`sni.c`, bounds-checked, with tests for every truncation and every
+  inflated length).
 
 ## Approval binding
 
