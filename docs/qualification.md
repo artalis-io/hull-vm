@@ -285,3 +285,13 @@ qualification host.
   itself, as before 0991910. The 219/CGROUP case above then applies to a setup that does not use
   `KillMode=mixed`.
 - **Milestones 2 to 4** (Linux ARM64, macOS ARM64, Windows 11 x86-64): not started.
+
+## Since 0991910 (not yet re-qualified)
+
+Changed on branch `architecture` after the qualified commit, so its results do not cover them:
+the fixes from the 2026-12-13 audits (docs/audits/). They change the runner only: bounded
+reaping of helpers, staged-input validation, the verifier directory hand-over, reentrant user
+lookups, the descriptor limit, the grant-history cap, broker cleanup on cancelled resolves,
+recovery by recorded backend, startup checks, and slot and run lifetime after a kill timeout. No
+guest image change. `make test` (also under ASan+UBSan) and `e2e_process.sh` pass on macOS and
+Linux; no KVM run yet.

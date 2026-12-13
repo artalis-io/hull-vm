@@ -1,8 +1,8 @@
 # Architecture: layers and axes
 
 Status: **design**. It describes the separation hull-vm must keep, the contracts between the
-parts, and where today's code (`hardening` at `0991910`) does not keep it yet. The migration at
-the end is incremental. No step has been made yet.
+parts, and where today's code does not keep it yet (§4, from the axis audit of 2026-12-13). The
+migration at the end is incremental. No step has been made yet.
 
 `docs/design.md` is the product specification. `docs/backends.md` lists the platform assumptions.
 This document says which part owns what. `.claude/skills/axis-audit` checks the code against it.
@@ -176,28 +176,42 @@ These hold for every backend combination.
    combination at startup, and the result is observable: the startup log line, `version`, and
    `/v1/health`. An incompatible or partial combination is refused, never silently downgraded.
 
-## 4. Where the code stands (at 0991910)
+## 4. Where the code stands
+
+Audited 2026-12-13 at `0991910` (`docs/audits/2026-12-13-axis-audit.md`), then updated for the
+fixes made right after it.
 
 | # | Coupling | Where | Contract |
 |---|---|---|---|
-| G1 | The core reads backend internals for the build output: `be->name == "process"`, `vm.root/out.ext4`, `vm.jailed`/`vm.uid`, and runs `debugfs` directly | `manager.c` `build_extract_work` | 2.5, 3.6 |
-| G2 | The guest listener is a filesystem path that the core binds (`host_listen_path` / `prepare_listener`) | `hv.h`, `manager.c:1263`, both backends | 2.4 |
-| G3 | The transport preamble is exposed to `ingress.c` | `connect_preamble` | 2.4 |
-| G4 | Confinement (the jailer argv, uid slots, chroot layout, cgroup arguments) lives inside the Firecracker driver, and the uid slot allocator lives in the core | `backend_fc.c`, `manager.c` slots, `cgroup.c` | 2.3 |
-| G5 | `HvVm` mixes core and backend state: `root`, `uid/gid`, `jailed`, `proc_port`, `drive_paths` | `hv.h` | 3.1 |
-| G6 | Firecracker, jailer and ext4 keys sit flat in the common config, and the KVM check is a Firecracker special case | `config.c` | 2.1, 2.2, 3.7 |
-| G7 | Process identity (`proc_starttime`) is inside the Firecracker driver | `backend_fc.c` | 2.6 |
-| G8 | `request_stop` makes a blocking Unix-socket HTTP call (up to 1 s send and 1 s receive) from the event loop | `fc_request_stop`, `manager.c:2576` | 3.2 |
-| G9 | The guest arch check uses `uname` inside the VMM driver | `fc_binary_supported` | 2.1 |
-| G10 | The stop trigger is VMM-specific (`SendCtrlAltDel`), so each new VMM must find a way to deliver SIGINT to PID 1 | guest contract | 2.8 |
+| G1 | The core extracts the build output itself: `be->name == "process"`, `vm.drive_paths[1]`, `vm.root/out.ext4`, `vm.jailed`/`vm.uid`, and runs `debugfs` | `manager.c` `build_extract_work` | 2.5, 3.6 |
+| G2 | Guest-initiated streams arrive on a filesystem path the core binds; the broker binds AF_UNIX by path | `hv.h` `host_listen_path`/`prepare_listener`, `manager.c` `launch_done`, `broker.c` `hv_broker_listen` | 2.4 |
+| G3 | The core sends the driver's preamble and parses Firecracker's `OK` reply | `ingress.c` `guest_dial`/`dial_ready` | 2.4 |
+| G4 | Confinement (jailer argv, uid = base + slot, chroot layout, chown, cgroup args and removal) is in the Firecracker driver; the slot allocator and `hv_cgroup_expose` are in the core | `backend_fc.c`, `manager.c` `alloc_slot`/`on_probe`, `cgroup.c` | 2.3 |
+| G5 | `HvVm` holds backend state: `root`, `uid/gid`, `jailed`, `starttime`, `proc_port`, `drive_paths` | `hv.h` | 3.1 |
+| G6 | Firecracker, jailer and ext4 keys are flat in the common config; the only hypervisor check is `/dev/kvm` for dev-mode Firecracker (system mode relies on the unit's `ConditionPathExists`); nothing is reported | `config.c` | 2.1, 2.2, 3.7 |
+| G7 | Process identity (`proc_starttime`) is inside the Firecracker driver; the process backend has none | `backend_fc.c` | 2.6, 3.4 |
+| G8 | `request_stop` makes a blocking Unix-socket HTTP call from the event loop: connect, send and receive, 1 s each (up to about 3 s) | `fc_request_stop`, `manager.c` `h_stop` | 3.2 |
+| G9 | The guest arch check uses `uname` inside the VMM driver; the process backend checks only that the file is executable | `fc_binary_supported` | 2.1 |
+| G10 | The stop trigger is Firecracker's `SendCtrlAltDel` (CAD → SIGINT to PID 1) | guest contract | 2.8 |
+| G11 | Guest exit is `reboot(RB_AUTOBOOT)`, which ends the VM only because the driver adds `reboot=k` | `hull-vm-init.c`, `backend_fc.c` `BOOT_ARGS` | 2.8 |
+| G12 | Builds persist no VM state: runner shutdown does not stop them and restart does not reap them, so build jails (and, without `KillMode=mixed`, build VMMs) are left behind | `manager.c` `build_prep_done`, `hv_manager_shutdown`, `hv_manager_recover` | 3.1, 3.4 |
+| G13 | `be->prepare` runs on the event loop and copies the kernel, rootfs and drives when the jail is on another filesystem | `manager.c` `launch_done`/`build_prep_done`, `fc_prepare`, `hv_move_file` | 3.2 |
+| G14 | The process backend reaps by pid alone, and the Firecracker reaper removes the jail under the current `jail_base`, not the recorded one. (Fixed: recovery now reaps with the backend that wrote the record, and never with the process reaper in system mode.) | `p_reap_stale`, `fc_reap_stale` | 3.4 |
+| G15 | Disk-format file names (`*.ext4`) are listed in the core for cleanup | `manager.c` `finalize`, `hv_manager_recover`, `build_remove_intermediates` | 2.5 |
+| G16 | Selection is partly validated: `process` + `jailer` is accepted and reported as `jailer`; dev `jailer` without root fails per launch; `version` reports no combination. (Fixed: `debugfs` and the build rootfs are checked at startup.) | `config.c`, `main.c` | 3.7 |
+| G17 | Failure reasons differ by backend and the §3.3 reasons do not exist | both backends, `images.c` | 3.3 |
+| G18 | Limits apply only through jailer cgroups; builds are outside `limits.max_runs` | `cgroup.c`, `manager.c` `quota_run` | 3.5 |
+| G19 | Root parses `package.sig` and the build guest's `result.json`/`package.sig` with `sh_json` (bounded, fuzzed), contrary to AGENTS.md; `docs/security.md` now says so | `verify.c` `hv_verify_decide`, `manager.c` `build_extract_work` | 3.6 |
 
 Already in line:
 - the CLI has no VMM knowledge;
-- the init knows no VMM beyond its arguments;
-- staging, verification, policy and the broker never touch the backend;
-- the process double runs the same core;
-- runs have one teardown path (`teardown`), and `reap_stale` identifies processes by pid plus
-  start time.
+- staging, verification and policy never touch the backend;
+- the init depends on its `hullvm.*` arguments, the drive order and the vsock ports, except for
+  the stop trigger (G10), the exit (G11) and the virtio-blk device names;
+- the process double runs the same core for runs (builds branch on it, G1);
+- runs have one teardown path (`teardown`/`finalize`); a VMM killed but not yet reaped now
+  keeps its uid slot and its run record until its exit arrives;
+- the Firecracker reaper identifies a VMM by pid plus start time.
 
 ## 5. Proposed interface (to be confirmed by the audit)
 
@@ -235,19 +249,26 @@ The process identity moves to host plumbing (`hv_proc_ident`). The hypervisor pr
 
 ## 6. Migration (each step stands alone and is tested by `e2e_process.sh`, then `e2e_kvm.sh`)
 
-1. **G1:** move build-output extraction behind the interface (`disk_extract`). The core stops
-   naming backends and jail paths.
-2. **G8:** make `request_stop` non-blocking: event-driven on the API socket, or on a worker.
-3. **G2, G3:** `stream_listen` returns a listening fd, and `stream_connect` completes the
+0. **G19 (security, first):** parse `package.sig` and the build guest's JSON in the helper uid,
+   and hand the runner a small fixed-schema summary.
+1. **G1, G15:** move build-output extraction and drive file names behind the interface
+   (`disk_extract`). The core stops naming backends, jail paths and `*.ext4`.
+2. **G8, G13:** make `request_stop` non-blocking (event-driven, or on a worker), and move
+   `prepare` off the event loop.
+3. **G12:** persist build VMs like runs, so shutdown stops them and restart reaps them.
+4. **G2, G3:** `stream_listen` returns a listening fd, and `stream_connect` completes the
    preamble inside the driver.
-4. **G7, G9:** process identity to host plumbing, and `hv_hypervisor_probe()` with its result in
-   `version` and `/v1/health`.
-5. **G4, G5:** split confinement out of `backend_fc.c` (`confine_jailer.c`, `confine_none.c`),
+5. **G7, G9, G14:** process identity to host plumbing (the process backend gets it too), the
+   reaper uses the recorded root, and `hv_hypervisor_probe()` reports in `version` and
+   `/v1/health`.
+6. **G4, G5:** split confinement out of `backend_fc.c` (`confine_jailer.c`, `confine_none.c`),
    move the slot allocator with it, and make `HvVmInst` opaque.
-6. **G6:** config nesting (`vm.firecracker{}`, `vm.confinement{}`), reading the flat keys for
-   one release with a deprecation note. This is a public config change: document it first.
-7. **G10 (guest contract):** stop over the transport, a VMM-neutral control port, with the
-   VMM's own stop as a fallback. It changes the init, so it needs a new image set and a KVM run.
+7. **G6, G16, G17, G18:** config nesting (`vm.firecracker{}`, `vm.confinement{}`), reading the
+   flat keys for one release with a deprecation note; combination checks; normalized reasons;
+   builds counted in the global cap. This is a public config change: document it first.
+8. **G10, G11 (guest contract):** stop over the transport (a VMM-neutral control port, with the
+   VMM's own stop as a fallback), and a power-off that ends the VM on every VMM. It changes the
+   init, so it needs a new image set and a KVM run.
 
-Steps 1 to 5 change no external behaviour and need no re-qualification beyond the normal runs.
-Steps 6 and 7 change the config file and the guest contract.
+Steps 0 to 6 change no external behaviour and need no re-qualification beyond the normal runs.
+Steps 7 and 8 change the config file and the guest contract.

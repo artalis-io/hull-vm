@@ -43,9 +43,20 @@ Untrusted input is parsed by unprivileged or sealed processes:
   a uid that owns nothing else while the build holds its slot, and staged by the stage worker as
   the same uid. Intermediates are removed before the slot is released.
 
-The runner itself parses only its own API's JSON (sh_json, with bounded bodies) and the TLS
+The runner itself parses its own API's JSON (sh_json, with bounded bodies) and the TLS
 ClientHello prefix (`sni.c`, bounds-checked, with tests for every truncation and every inflated
 length).
+
+**Known exception (docs/architecture.md G19, open).** After `hull verify` has run, the runner
+also parses JSON from untrusted sources in the root process, with the same parser:
+- the staged `package.sig` (up to 4 MiB), to read the signer, the manifest and the platform
+  layers;
+- the build guest's `result.json` and `package.sig`, after the unprivileged extraction.
+
+The input is size-bounded and read from staged, sealed copies. The parser is exercised by
+`runner/fuzz/fuzz_manifest.c`. No bug is known, but this breaks the rule in AGENTS.md. The fix
+is to parse in the helper uid and hand the runner a small fixed-schema summary. It is on the
+roadmap; until then, this paragraph is the accurate description.
 
 ## Approval binding
 
