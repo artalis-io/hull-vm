@@ -2,9 +2,9 @@
 
 ## Milestone 1: Linux x86-64, KVM, Firecracker
 
-**Status: QUALIFIED on 2026-12-13, at commit `553f810f2fea54a2a56e62963135388821804229`**
-(see "Re-qualification at 553f810" at the end). It was first qualified on 2026-12-12 at
-`63ced59`; the first run, below, was on the pre-commit tree. The runner was in system mode (root, Firecracker jailer)
+**Status: QUALIFIED on 2026-12-13, at commit `0991910c9f1b27c5f0953cd61458bfb0af8b6cf2`**
+(see "Re-qualification at 0991910" at the end). Earlier qualifications: 2026-12-12 at
+`63ced59` and 2026-12-13 at `553f810`; the first run, below, was on the pre-commit tree. The runner was in system mode (root, Firecracker jailer)
 on a real KVM host. Every check went through the normal CLI.
 
 ### What was tested
@@ -59,10 +59,11 @@ Command: `RESTART=1 runner/tests/e2e_kvm.sh WORK` (see `docs/runbook.md`). **Res
   (SIGKILL, not a stop) was not run: the qualification host's sudo rule allows `systemctl
   restart` (a graceful stop) but not killing a root process. The code path (`reap_stale`: pid
   plus `/proc` start time, then jail removal) is exercised only by the process backend.
-  Verified at 553f810, with the sudo rule extended.
+  Verified at 553f810 (systemd kills the VMM) and at 0991910 (the runner itself kills it).
 - **A guest that exits on its own after it is ready.** Hull v0.30.3 gives an app no way to end
   its own process (H8). The guest-exit path (app exit → init powers off → VMM exits → teardown) was
-  exercised through `stop` and through failed startup, which share it.
+  exercised through `stop` and through failed startup, which share it. Verified at 0991910
+  with a test hook (the init kills the app; see there).
 - **Resource limits.** The jailer runs with `--cgroup-version 2` and no `--cgroup` limits. A VM
   is bounded by its vCPU and memory configuration, not by cgroup quotas (`vm.jailer_args` takes
   them). Since added: per-VM cgroups with limits, capped logs and per-user quotas; verified
@@ -203,6 +204,84 @@ development-Hull case) and 37/37 on macOS. The log is kept on the qualification 
 ### Not verified at 553f810
 
 - **The runner's own reaping of a live Firecracker VMM** after a crash (see above): systemd does
-  it first under the shipped unit.
-- **A guest that exits on its own after it is ready** (H8), unchanged.
+  it first under the shipped unit. Verified at 0991910.
+- **A guest that exits on its own after it is ready** (H8). Verified at 0991910.
+- **Milestones 2 to 4** (Linux ARM64, macOS ARM64, Windows 11 x86-64): not started.
+
+## Re-qualification at 0991910
+
+Changed since 553f810:
+- **Builds:** the runner is built with `-ffile-prefix-map`, so its hash no longer depends on
+  the build directory.
+- **Unit:** it has `DelegateSubgroup=runner` (see "Issue found" below).
+- **Reaper report:** the reaper says whether it killed a live VMM; the runner logs
+  `vmms_killed`.
+- **Guest-exit test hook:** root-only (docs/design.md §7 "Qualification hook").
+- **Tests:** a second crash case with `KillMode=process`, and a guest-exit case.
+
+**Source:** a fresh `git clone` of `artalis-io/hull-vm` (branch `hardening`) at
+`0991910c9f1b27c5f0953cd61458bfb0af8b6cf2` on core-1, with the Keel submodule at `bedc7c63`.
+Nothing in the clone was edited.
+
+**Build** (everything from that clone; `make test` 11/11, 6/6, 2/2):
+
+| | |
+|---|---|
+| runner | `429bda9af2fa46f1db93e93cdce2ff4fa4cbd9556b61c25b44f35cfcd3e8e18f` |
+| CLI | `2b5dc92ca97b3fdd6e41b5e0531cc7dc7e83cda40fbd699c0ac3a9a8c9128e2c` (unchanged) |
+| `vmlinux` | `8c29c59b43ee4c4f741626f96f91dc9de7c8361ae828b045281f786e2cc142d6` (unchanged) |
+| `rootfs.ext4` | `3c088cb971a469bae3aed17e8667ca13c5883a43aa2f7e08dab5fca2dbc5a63d` |
+| `build-rootfs.ext4` | `4e6aedd226448d3e389b17ce792e9b8b9a51bacce3414fa68729e739e53b3054` |
+| Firecracker, jailer, hull | as at 553f810 |
+
+**Reproducible:**
+- The runner is byte-identical to a development build of the same code made in a different
+  directory.
+- The images are identical to that development build's images.
+
+**Install:**
+- The installer, the systemd unit and the qualification helper (`runner/tests/qual-dropin.sh`)
+  were root-owned copies identical to the clone's.
+- Every installed file was checked byte-for-byte against the build.
+- The live unit had `Delegate=yes`, `DelegateSubgroup=runner` and `KillMode=mixed`, with the
+  runner in `<unit>/runner` and no drop-ins.
+
+**Run:** `RESTART=1 CRASH=1 REAPER=1 GUEST_EXIT=1 HULL_DEV=<Hull v0.30.3 built from source>
+runner/tests/e2e_kvm.sh`, once. **67 passed, 0 failed.** Beyond the checks at 553f810:
+
+| Area | Observed |
+|---|---|
+| App exits on its own (test hook) | The run was ready and answering. The init SIGKILLed the app 20 s after starting it; the guest logged `app killed signal=9` and `powering off`. The runner recorded `exited` / `guest_exited`. The VMM, the loopback listener, the jail and the per-VM cgroup were gone, and the active grant ended with the run. The hook was removed again afterwards. |
+| Runner crash, the runner reaps | `KillMode=process` (a runtime drop-in). The runner was SIGKILLed with a run live and a grant active. The journal shows systemd leaving the VMM running ("remains running after unit stopped", "Found left-over process"). The restarted runner logged `vmms_killed 1`. The VMM, the loopback listener, the jail and the per-VM cgroup were gone. The run was aborted with `runner_restarted`, and no grant was revived. |
+| Runner crash, shipped unit | As at 553f810: systemd killed the VMM (`vmms_killed 0`), and the runner ended the run and cleaned up. |
+
+The PIDs the test recorded match the main PIDs systemd logged for both kills.
+
+On the same commit, `runner/tests/e2e_process.sh` passed:
+- 40/40 on core-1 (with the development-Hull case);
+- 38/38 on macOS.
+
+Both now include "the runner reports it killed the stale guest". The log is kept on the
+qualification host.
+
+### Issue found by this run's tests (fixed in 0991910)
+
+- **A surviving VMM stopped the runner from starting again.** Found while developing the reaper
+  test, before the qualification run.
+  - With `Delegate=yes` alone, systemd started the runner in the unit's top cgroup. The runner
+    had enabled controllers there for `vms/`.
+  - If a VMM outlived the runner, that cgroup stayed alive with controllers enabled. cgroup v2
+    then refused the new runner there (`status=219/CGROUP`, on every restart), so the reaper
+    could never run.
+  - The shipped `KillMode=mixed` avoids it (systemd kills the VMM first), but nothing else did.
+  - Fix: `DelegateSubgroup=runner` (systemd 254+). It starts the runner in `<unit>/runner`,
+    where it had moved itself anyway.
+
+### Not verified at 0991910
+
+- **An app that exits through its own decision.** Hull v0.30.3 has no API for that (H8). The test
+  hook covers the rest of the path: the process ends, then the init, VMM and runner react.
+- **systemd older than 254.** There the unit's `DelegateSubgroup` is ignored and the runner moves
+  itself, as before 0991910. The 219/CGROUP case above then applies to a setup that does not use
+  `KillMode=mixed`.
 - **Milestones 2 to 4** (Linux ARM64, macOS ARM64, Windows 11 x86-64): not started.
