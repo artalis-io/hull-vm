@@ -2,8 +2,9 @@
 
 ## Milestone 1: Linux x86-64, KVM, Firecracker
 
-**Status: QUALIFIED on 2026-12-12, at commit `63ced593db18a555316b6ffad6d6d7af8b4136bd`**
-(see "Re-qualification at 63ced59" at the end; the first run, below, was on the pre-commit tree). The runner was in system mode (root, Firecracker jailer)
+**Status: QUALIFIED on 2026-12-13, at commit `553f810f2fea54a2a56e62963135388821804229`**
+(see "Re-qualification at 553f810" at the end). It was first qualified on 2026-12-12 at
+`63ced59`; the first run, below, was on the pre-commit tree. The runner was in system mode (root, Firecracker jailer)
 on a real KVM host. Every check went through the normal CLI.
 
 ### What was tested
@@ -58,13 +59,14 @@ Command: `RESTART=1 runner/tests/e2e_kvm.sh WORK` (see `docs/runbook.md`). **Res
   (SIGKILL, not a stop) was not run: the qualification host's sudo rule allows `systemctl
   restart` (a graceful stop) but not killing a root process. The code path (`reap_stale`: pid
   plus `/proc` start time, then jail removal) is exercised only by the process backend.
+  Verified at 553f810, with the sudo rule extended.
 - **A guest that exits on its own after it is ready.** Hull v0.30.3 gives an app no way to end
   its own process (H8). The guest-exit path (app exit → init powers off → VMM exits → teardown) was
   exercised through `stop` and through failed startup, which share it.
 - **Resource limits.** The jailer runs with `--cgroup-version 2` and no `--cgroup` limits. A VM
   is bounded by its vCPU and memory configuration, not by cgroup quotas (`vm.jailer_args` takes
-  them). Since added: per-VM cgroups with limits, capped logs and per-user quotas (not
-  covered by this run; see "Re-qualification").
+  them). Since added: per-VM cgroups with limits, capped logs and per-user quotas; verified
+  at 553f810.
 - **Milestones 2 to 4** (Linux ARM64, macOS ARM64, Windows 11 x86-64): not started
   (docs/backends.md).
 
@@ -147,23 +149,60 @@ The log is kept on the qualification host, as above. On the same commit,
 
 "Not verified" above still applies, unchanged.
 
-## Since 63ced59 (not yet re-qualified)
+## Re-qualification at 553f810
 
-Changed since the qualified commit, so its results do not cover them:
+Changed since 63ced59, and covered by this run:
 - per-VM cgroups with limits, capped logs, per-user quotas, periodic GC;
 - the security-review fixes;
 - packages built by a development Hull reported as `dev_hull_build`;
-- guest images without a distribution (docs/design.md §7 "Images"), with the build steps in C.
+- guest images without a distribution (docs/design.md §7 "Images"), with the build steps in C,
+  built reproducibly;
+- runner crash recovery on KVM (the qualification host's sudo rule now allows the kill).
 
-Development runs of `e2e_kvm.sh` on core-1 (`RESTART=1 CRASH=1 HULL_DEV=…`, new images) pass
-51/51, including the cgroup limits on KVM and runner crash recovery. This is not a qualification:
-the tree was not a pushed commit cloned fresh.
+**Source:** a fresh `git clone` of `artalis-io/hull-vm` (branch `hardening`) at
+`553f810f2fea54a2a56e62963135388821804229` on core-1, with the Keel submodule at `bedc7c63`.
+Nothing in the clone was edited.
 
-Crash recovery on KVM: the runner was SIGKILLed (`systemctl kill --kill-whom=main`) with a run
-live and a grant active. systemd restarted it. The stale VMM was gone, and so were the loopback
-listener, the jail and the per-VM cgroup. The run was aborted with `runner_restarted` and no grant
-was revived. The VMM was killed by **systemd**, not by the runner: the unit has `KillMode=mixed`,
-so when the main process dies systemd kills the rest of the service cgroup before the restart.
-The restarted runner then ended the stale run and removed what the VMM left behind. Under the
-shipped unit, the runner's own kill of a live stale VMM (`reap_stale`) is therefore a fallback
-that KVM does not reach; it is covered by the process backend.
+**Build** (everything from that clone):
+
+| | |
+|---|---|
+| runner | `e7a15490cda739a2e1f56f798f5954fe4e808f626c318af4261220bb1c16bd39`; `make test` 11/11, 6/6, 2/2 |
+| CLI | `2b5dc92ca97b3fdd6e41b5e0531cc7dc7e83cda40fbd699c0ac3a9a8c9128e2c` (unchanged) |
+| `vmlinux` | `8c29c59b43ee4c4f741626f96f91dc9de7c8361ae828b045281f786e2cc142d6` (7.2.15, Landlock) |
+| `rootfs.ext4` | `b12dfb0fe12d33c63e195c7dcf94f10ee928f78e0ac49edeceafaa58e2828bfc` |
+| `build-rootfs.ext4` | `338ce641dd3fbbe9609afa0c78df766346dae86e215fcb0b865ae5b4989199b6` |
+| Firecracker, jailer, hull | v1.18.0 (`b33f46cd…`, `ddadbaa1…`), Hull v0.30.3 (`af87efae…`) |
+
+The three image hashes were also produced by two earlier, independent builds of the same
+tree: the images are reproducible. The runner binary embeds its build directory, so its hash
+holds for a build from the same path.
+
+**Install:** with the installer and systemd unit from the same clone. Every installed file
+(runner, Firecracker, jailer, hull, images, `trust.json`, the unit) was checked byte-for-byte
+against the build. The live unit had `Delegate=yes` and `KillMode=mixed`.
+
+**Run:** `RESTART=1 CRASH=1 HULL_DEV=<Hull v0.30.3 built from source> runner/tests/e2e_kvm.sh`,
+once. **51 passed, 0 failed.** Beyond the 40 checks of the previous qualification:
+
+| Area | Observed |
+|---|---|
+| Per-VM cgroup | Each VMM in its own cgroup under the runner's unit, with `memory.max` 640 MiB, `cpu.max` one CPU, `pids.max` 256. Removed at teardown. |
+| Development Hull | A package built by a source-built Hull (no gethull.dev layer) and signed by a trusted publisher: `check` reports `invalid` / `dev_hull_build` with the reason in words; rc 10, launch refused. |
+| Runner crash | SIGKILL to the runner (`systemctl kill --kill-whom=main`) with a run live and a grant active. systemd restarted it. The stale VMM, the loopback listener, the jail and the per-VM cgroup were gone; the run was aborted with `runner_restarted`, and no grant was revived. |
+
+Who removed what in the crash: the unit has `KillMode=mixed`, so when the main process dies,
+systemd SIGKILLs the rest of the service cgroup (the VMM) before the restart. The restarted runner
+ended the stale run and removed the jail and the cgroup. So under the shipped unit the runner's
+own kill of a live stale VMM (`reap_stale`: pid plus `/proc` start time) is a fallback that KVM
+does not reach; the process backend covers it.
+
+On the same commit, `runner/tests/e2e_process.sh` passed 39/39 on core-1 (with the
+development-Hull case) and 37/37 on macOS. The log is kept on the qualification host, as above.
+
+### Not verified at 553f810
+
+- **The runner's own reaping of a live Firecracker VMM** after a crash (see above): systemd does
+  it first under the shipped unit.
+- **A guest that exits on its own after it is ready** (H8), unchanged.
+- **Milestones 2 to 4** (Linux ARM64, macOS ARM64, Windows 11 x86-64): not started.
