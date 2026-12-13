@@ -261,6 +261,33 @@ static Run *find_run(HvManager *m, const char *id, uid_t uid)
     return NULL;
 }
 
+/* Removing a tree (drive images of several GiB) blocks: move it into the
+ * state dir's trash (a rename on the same filesystem, instant) and remove it
+ * on a worker. Recovery purges the trash at startup. */
+static int submit(HvManager *m, void (*work)(void *), void (*done)(void *), void *job);
+static void rmtree_work(void *ud) { hv_rmtree(ud); }
+static void rmtree_done(void *ud) { free(ud); }
+
+static void rmtree_async(const char *path)
+{
+    HvManager *m = g_m;
+    struct stat sb;
+    if (!path || !path[0] || lstat(path, &sb) != 0) return;
+    char trash[700], id[40], dst[800];
+    hv_state(m->c, trash, sizeof trash, "trash", NULL);
+    hv_random_id("t-", id, sizeof id);
+    snprintf(dst, sizeof dst, "%s/%s", trash, id);
+    if (hv_mkdirs(trash, 0700) != 0 || rename(path, dst) != 0) {
+        hv_rmtree(path);                 /* another filesystem: in place */
+        return;
+    }
+    char *d = hv_strdup(dst);
+    if (!d || submit(m, rmtree_work, rmtree_done, d) != 0) {
+        hv_rmtree(dst);
+        free(d);
+    }
+}
+
 static void stage_free(Stage *s)
 {
     if (!s) return;
@@ -270,7 +297,7 @@ static void stage_free(Stage *s)
     free(s->provenance);
     free(s->ignored);
     free(s->manifest_text);
-    if (s->dir[0]) hv_rmtree(s->dir);
+    if (s->dir[0]) rmtree_async(s->dir);
     free(s);
 }
 
@@ -297,7 +324,7 @@ static void gc_builds(HvManager *m)
         Build *b = *pp;
         if (now - b->created_ms > STAGE_TTL_MS && b->pins == 0) {
             *pp = b->next;
-            hv_rmtree(b->dir);
+            rmtree_async(b->dir);
             hv_files_free(&b->files);
             free(b);
         } else {
@@ -339,6 +366,29 @@ static int quota_stage(HvManager *m, uid_t uid, HvErr *e)
 static int active(const char *status)
 {
     return !strcmp(status, "starting") || !strcmp(status, "ready") || !strcmp(status, "stopping");
+}
+
+/* The VMM's stop request may block (an API call to the VMM): it runs on a
+ * worker, on a copy of the VM descriptor, so the run may end meanwhile. The
+ * stop grace timer kills the VMM if the request does not work. */
+static int submit(HvManager *m, void (*work)(void *), void (*done)(void *), void *job);
+typedef struct { HvManager *m; HvVm vm; } StopReq;
+
+static void stop_req_work(void *ud)
+{
+    StopReq *s = ud;
+    s->m->be->request_stop(&s->vm);
+}
+
+static void stop_req_done(void *ud) { free(ud); }
+
+static void request_stop_async(HvManager *m, const HvVm *vm)
+{
+    StopReq *s = hv_xcalloc(1, sizeof *s);
+    s->m = m;
+    s->vm = *vm;
+    s->vm.console_fd = -1;
+    if (submit(m, stop_req_work, stop_req_done, s) != 0) free(s);   /* the grace kill remains */
 }
 
 static int quota_run(HvManager *m, uid_t uid, HvErr *e);
@@ -944,7 +994,7 @@ static void finalize(HvManager *m, Run *r)
         snprintf(p, sizeof p, "%s/%s", r->dir, names[i]);
         struct stat sb;
         if (lstat(p, &sb) == 0) {
-            if (S_ISDIR(sb.st_mode)) hv_rmtree(p);
+            if (S_ISDIR(sb.st_mode)) rmtree_async(p);
             else unlink(p);
         }
     }
@@ -1108,6 +1158,7 @@ typedef struct {
     HvDrive drives[3];
     int ndrives;
     HvErr err;
+    int prepare_failed;        /* set by launch_prepare_work */
 } LaunchJob;
 
 static void launch_work(void *ud)
@@ -1231,6 +1282,18 @@ static void launch_work(void *ud)
     hv_rmtree(tree);
 }
 
+static void launch_job_free(LaunchJob *j)
+{
+    j->st->pins--;
+    hv_files_free(&j->files);
+    hv_sigreport_free(&j->sig);
+    hv_review_free(&j->review);
+    free(j);
+}
+
+static void launch_prepare_work(void *ud);
+static void launch_prepare_done(void *ud);
+
 static void launch_done(void *ud)
 {
     LaunchJob *j = ud;
@@ -1276,7 +1339,36 @@ static void launch_done(void *ud)
                  m->c->test_guest_exit_s);
     }
     snprintf(sp->log_path, sizeof sp->log_path, "%s", r->log);
-    if (m->be->prepare(m->c, &r->vm, e) != 0) {
+    /* prepare places images and drives (copies across filesystems): on a
+     * worker, never on the loop. The run stays "launching" until it is back. */
+    r->launching = 1;
+    if (submit(m, launch_prepare_work, launch_prepare_done, j) != 0) {
+        r->launching = 0;
+        hv_err_set(e, HV_BUSY, "busy", "the runner is busy; retry");
+        fail_launch(m, r, e);
+        goto out;
+    }
+    return;
+out:
+    launch_job_free(j);
+}
+
+static void launch_prepare_work(void *ud)
+{
+    LaunchJob *j = ud;
+    if (j->m->be->prepare(j->m->c, &j->r->vm, &j->err) != 0) j->prepare_failed = 1;
+}
+
+static void launch_prepare_done(void *ud)
+{
+    LaunchJob *j = ud;
+    HvManager *m = j->m;
+    Run *r = j->r;
+    HvErr *e = &j->err;
+    r->launching = 0;
+    if (!j->prepare_failed && r->stop_requested)
+        hv_err_set(e, HV_REFUSED, "stopped", "the run was stopped during startup");
+    if (j->prepare_failed || e->code) {
         r->vm_started = 1;      /* so cleanup removes what prepare made */
         r->vm_gone = 1;
         fail_launch(m, r, e);
@@ -1309,11 +1401,7 @@ static void launch_done(void *ud)
     r->boot_deadline = hv_now_ms() + (uint64_t)m->c->vm.boot_timeout_s * 1000u;
     r->probe_timer = kl_timer_add(m->ev, 300, probe_again, r);
 out:
-    j->st->pins--;
-    hv_files_free(&j->files);
-    hv_sigreport_free(&j->sig);
-    hv_review_free(&j->review);
-    free(j);
+    launch_job_free(j);
 }
 
 static int quota_run(HvManager *m, uid_t uid, HvErr *e)
@@ -1607,6 +1695,8 @@ static void build_timeout(void *ud)
 }
 
 static void build_extract_done(void *ud);
+static void build_prepare_vm_work(void *ud);
+static void build_start_vm(void *ud);
 
 static void build_prep_done(void *ud)
 {
@@ -1632,8 +1722,26 @@ static void build_prep_done(void *ud)
     sp->slot = b->slot;
     snprintf(sp->guest_args, sizeof sp->guest_args, "hullvm.mode=build");
     snprintf(sp->log_path, sizeof sp->log_path, "%s/build.log", b->dir);
-    if (m->be->prepare(m->c, &b->vm, &b->err) != 0 || m->be->start(m->c, &b->vm, &b->err) != 0) {
-        b->vm_started = 1;
+    /* prepare on a worker (it may copy images and drives), start back here. */
+    if (submit(m, build_prepare_vm_work, build_start_vm, b) != 0) {
+        hv_err_set(&b->err, HV_BUSY, "busy", "the runner is busy; retry");
+        build_fail(b, 0);
+    }
+}
+
+static void build_prepare_vm_work(void *ud)
+{
+    BuildJob *b = ud;
+    if (b->m->be->prepare(b->m->c, &b->vm, &b->err) != 0 && !b->err.code)
+        hv_err_set(&b->err, HV_FAILED, "prepare", "cannot prepare the build VM");
+}
+
+static void build_start_vm(void *ud)
+{
+    BuildJob *b = ud;
+    HvManager *m = b->m;
+    if (b->err.code || m->be->start(m->c, &b->vm, &b->err) != 0) {
+        b->vm_started = 1;      /* so cleanup removes what prepare made */
         build_fail(b, 0);
         return;
     }
@@ -1715,7 +1823,7 @@ static void build_remove_intermediates(const char *dir)
         struct stat sb;
         snprintf(p, sizeof p, "%s/%s", dir, names[i]);
         if (lstat(p, &sb) != 0) continue;
-        if (S_ISDIR(sb.st_mode)) hv_rmtree(p);
+        if (S_ISDIR(sb.st_mode)) rmtree_async(p);
         else unlink(p);
     }
 }
@@ -2272,7 +2380,7 @@ static void h_build(KlHttpRequest *req, KlHttpResponse *res, void *ud)
         building_add(m, c.uid, -1);
         st->pins--;
         hv_logsink_free(b->sink);
-        hv_rmtree(b->dir);
+        rmtree_async(b->dir);
         free(b);
     }
 }
@@ -2641,7 +2749,7 @@ static void h_stop(KlHttpRequest *req, KlHttpResponse *res, void *ud)
             hv_err_set(&e, HV_REFUSED, "stopped", "the run was stopped during startup");
             fail_launch(m, r, &e);
         } else if (r->vm_started && !r->vm_gone) {
-            m->be->request_stop(&r->vm);
+            request_stop_async(m, &r->vm);
             if (r->kill_timer >= 0) kl_timer_cancel(m->ev, r->kill_timer);
             r->kill_timer = kl_timer_add(m->ev, (uint64_t)m->c->vm.stop_grace_s * 1000u,
                                          on_stop_grace, r);
@@ -2665,7 +2773,7 @@ static void run_free(Run *r)
     free(r->provenance);
     free(r->effective);
     free(r->manifest_text);
-    hv_rmtree(r->dir);
+    rmtree_async(r->dir);
     free(r);
 }
 
@@ -2710,7 +2818,7 @@ static void gc_runs(HvManager *m)
         const char *st = v ? hv_json_str(v, "status") : NULL;
         if (st && !active(st) && ended > 0 && ended < cutoff) {
             snprintf(p, sizeof p, "%s/%s", dir, de->d_name);
-            hv_rmtree(p);
+            rmtree_async(p);
         }
         if (a) sh_arena_free(a);
         free(t);
@@ -2788,7 +2896,7 @@ int hv_manager_recover(HvManager *m, int *reaped)
         }
         if (bd) closedir(bd);
     }
-    const char *purge[] = {"stages", "builds", "work", "vms", NULL};
+    const char *purge[] = {"stages", "builds", "work", "vms", "trash", NULL};
     for (int i = 0; purge[i]; i++) {
         DIR *d = opendir(hv_state(m->c, dir, sizeof dir, purge[i], NULL));
         struct dirent *de;
