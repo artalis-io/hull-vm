@@ -190,6 +190,7 @@ typedef struct Run {
     int stop_requested;        /* stop arrived while launching */
     uint64_t boot_deadline;
     int64_t probe_timer, kill_timer;
+    int probing;              /* a readiness probe holds a pointer to this run */
     HvLogSink *sink;
     Reply *launch_reply;
     Reply *end_waiters;
@@ -225,6 +226,7 @@ struct HvManager {
     InFlight building[64];     /* builds in flight, per owner */
     InFlight staging[64];      /* stage jobs in flight, per owner */
     KlThreadPool *dns_pool;    /* the brokers' resolver, apart from staging and launches */
+    struct BuildJob *live_builds;   /* builds whose VMM was started and not cleaned up */
 };
 
 static HvManager *g_m;
@@ -451,7 +453,6 @@ static void review_digest_of(const Stage *s, char out[72])
     snprintf(out, 72, "sha256:%s", hex);
 }
 
-static const HvConfig *g_cfg_for_build_policy;
 
 static void write_build_policy(ShJsonWriter *w, const HvConfig *c)
 {
@@ -618,7 +619,8 @@ static void run_persist(HvManager *m, Run *r)
     char *t = hv_json_take(&j);
     char p[800];
     snprintf(p, sizeof p, "%s/state.json", r->dir);
-    hv_write_file(p, t, strlen(t), 0600);
+    if (hv_write_file(p, t, strlen(t), 0600) != 0)
+        hv_log("cannot write a run's state; recovery may not find it", "\"run\":\"%s\"", r->id);
     free(t);
 }
 
@@ -792,7 +794,7 @@ static void prune_to_signed(Stage *st)
         if (k) {
             if (keep.n == keep.cap) {
                 keep.cap = keep.cap ? keep.cap * 2 : 32;
-                keep.f = realloc(keep.f, (size_t)keep.cap * sizeof *keep.f);
+                keep.f = hv_xrealloc(keep.f, (size_t)keep.cap, sizeof *keep.f);
             }
             keep.f[keep.n++] = st->files.f[i];
         } else {
@@ -837,7 +839,7 @@ static void stage_work(void *ud)
 {
     StageJob *j = ud;
     HvManager *m = j->m;
-    Stage *st = calloc(1, sizeof *st);
+    Stage *st = hv_xcalloc(1, sizeof *st);
     j->st = st;
     hv_random_id("s-", st->id, sizeof st->id);
     st->owner = j->uid;
@@ -875,11 +877,13 @@ static void stage_work(void *ud)
         hv_files_free(&in);
         if (j->err.code) return;
     }
-    if (hv_seal_tree(st->pkg, &st->files, m->c->system ? m->c->helper_gid : (gid_t)-1, 0,
-                     &j->err) != 0)
+    /* Packages are verified by the helper uid, so its group may read them. A
+     * source tree is never handed to the helper: private. */
+    if (hv_seal_tree(st->pkg, &st->files,
+                     m->c->system && st->is_package ? m->c->helper_gid : (gid_t)-1,
+                     st->is_package ? 0 : 1, &j->err) != 0)
         return;
     hv_files_digest(&st->files, st->artifact);
-    char prov[4400];
     HvJson pj;
     hv_json_init(&pj);
     sh_json_write_object_start(&pj.w);
@@ -887,7 +891,6 @@ static void stage_work(void *ud)
     sh_json_write_kv_string(&pj.w, "path", j->path);
     sh_json_write_object_end(&pj.w);
     st->provenance = hv_json_take(&pj);
-    (void)prov;
     if (st->is_package) evaluate_package(m, st, &j->err);
     else source_review_digest(st, m->c);
 }
@@ -935,8 +938,7 @@ static void finalize(HvManager *m, Run *r)
     if (r->kill_timer >= 0) kl_timer_cancel(m->ev, r->kill_timer);
     r->kill_timer = -1;
     if (r->vm_started) m->be->cleanup(m->c, &r->vm);
-    const char *names[] = {"pkg", "data", "input", "pkg.ext4", "data.ext4", "input.ext4",
-                           "pkg-tree", "private", NULL};
+    const char *names[] = {"drives", "pkg-tree", "private", NULL};
     for (int i = 0; names[i]; i++) {
         char p[800];
         snprintf(p, sizeof p, "%s/%s", r->dir, names[i]);
@@ -1050,6 +1052,7 @@ static void on_probe(int ok, void *ud)
 {
     Run *r = ud;
     HvManager *m = g_m;
+    r->probing = 0;
     if (r->torn_down || strcmp(r->status, "starting")) return;
     if (!ok) {
         if (hv_now_ms() > r->boot_deadline) {
@@ -1087,7 +1090,8 @@ static void probe_again(void *ud)
     Run *r = ud;
     r->probe_timer = -1;
     if (r->torn_down) return;
-    hv_probe_start(g_m->ev, g_m->be, &r->vm, 2000, on_probe, r);
+    if (hv_probe_start(g_m->ev, g_m->be, &r->vm, 2000, on_probe, r) == 0) r->probing = 1;
+    else on_probe(0, r);     /* counts as a failed probe: retry, or the boot deadline */
 }
 
 /* ── runs: launch ───────────────────────────────────────────────────────── */
@@ -1184,13 +1188,20 @@ static void launch_work(void *ud)
     int64_t bytes = 0;
     for (int i = 0; i < j->files.n; i++) bytes += j->files.f[i].size;
     int pkg_mib = (int)(bytes * 5 / 4 / (1 << 20)) + 32;
-    char base[800];
-    snprintf(base, sizeof base, "%s/pkg", r->dir);
+    /* Every drive lives in <dir>/drives (private), in whatever format the
+     * backend makes: cleanup removes the directory, never named files. */
+    char base[800], ddir[800];
+    snprintf(ddir, sizeof ddir, "%s/drives", r->dir);
+    if (hv_mkdirs(ddir, 0700) != 0) {
+        hv_err_set(e, HV_FAILED, "drive", "cannot create %s", ddir);
+        return;
+    }
+    snprintf(base, sizeof base, "%s/pkg", ddir);
     j->drives[0] = (HvDrive){"pkg", "", 1};
     if (m->be->drive_from_tree(m->c, tree, base, "pkg", 1, pkg_mib, 0, j->drives[0].host_path,
                                sizeof j->drives[0].host_path, e) != 0)
         return;
-    snprintf(base, sizeof base, "%s/data", r->dir);
+    snprintf(base, sizeof base, "%s/data", ddir);
     j->drives[1] = (HvDrive){"data", "", 0};
     if (m->be->drive_from_tree(m->c, NULL, base, "data", 0, m->c->vm.data_mib, 1000,
                                j->drives[1].host_path, sizeof j->drives[1].host_path, e) != 0)
@@ -1208,7 +1219,7 @@ static void launch_work(void *ud)
         one.f = &f;
         one.n = 1;
         if (hv_copy_plain(src, itree, &one, e) != 0) return;
-        snprintf(base, sizeof base, "%s/input", priv);
+        snprintf(base, sizeof base, "%s/input", ddir);
         j->drives[2] = (HvDrive){"input", "", 1};
         int in_mib = (int)(st->input_size * 5 / 4 / (1 << 20)) + 16;
         if (m->be->drive_from_tree(m->c, itree, base, "input", 1, in_mib, 0,
@@ -1328,7 +1339,7 @@ static int quota_run(HvManager *m, uid_t uid, HvErr *e)
 
 static Run *run_new(HvManager *m, Stage *st, uid_t owner)
 {
-    Run *r = calloc(1, sizeof *r);
+    Run *r = hv_xcalloc(1, sizeof *r);
     if (!r) return NULL;
     hv_random_id("r-", r->id, sizeof r->id);
     r->owner = owner;
@@ -1356,8 +1367,9 @@ static Run *run_new(HvManager *m, Stage *st, uid_t owner)
 
 /* ── builds ─────────────────────────────────────────────────────────────── */
 
-typedef struct {
+typedef struct BuildJob {
     HvManager *m;
+    struct BuildJob *next_live;
     Reply *reply;
     Stage *st;
     uid_t uid;
@@ -1386,12 +1398,18 @@ static void build_prep_work(void *ud)
     int64_t bytes = 0;
     for (int i = 0; i < b->st->files.n; i++) bytes += b->st->files.f[i].size;
     HvDrive *d = b->vm.spec.drives;
-    snprintf(base, sizeof base, "%s/src", b->dir);
+    char ddir[800];
+    snprintf(ddir, sizeof ddir, "%s/drives", b->dir);
+    if (hv_mkdirs(ddir, 0700) != 0) {
+        hv_err_set(e, HV_FAILED, "drive", "cannot create %s", ddir);
+        return;
+    }
+    snprintf(base, sizeof base, "%s/src", ddir);
     d[0] = (HvDrive){"src", "", 1};
     if (m->be->drive_from_tree(m->c, tree, base, "src", 1, (int)(bytes * 5 / 4 / (1 << 20)) + 32, 0,
                                d[0].host_path, sizeof d[0].host_path, e) != 0)
         return;
-    snprintf(base, sizeof base, "%s/out", b->dir);
+    snprintf(base, sizeof base, "%s/out", ddir);
     d[1] = (HvDrive){"out", "", 0};
     if (m->be->drive_from_tree(m->c, NULL, base, "out", 0, 1024, 1000, d[1].host_path,
                                sizeof d[1].host_path, e) != 0)
@@ -1405,67 +1423,20 @@ static void build_extract_work(void *ud)
     HvManager *m = b->m;
     HvErr *e = &b->err;
     char out[800], pkg[900], built[800];
-    /* The output volume is guest-controlled. debugfs parses it, and writes
-     * what it holds, as the build's own jail uid: a uid that owns nothing
-     * else on the host while this build holds its slot (never the shared
-     * helper uid, which other users' verifications use). */
-    uid_t xuid = b->vm.jailed ? b->vm.uid : m->c->helper_uid;
-    gid_t xgid = b->vm.jailed ? b->vm.gid : m->c->helper_gid;
-    if (!strcmp(m->be->name, "process")) {
-        snprintf(out, sizeof out, "%s", b->vm.drive_paths[1]);
-    } else {
-        snprintf(out, sizeof out, "%s/out-tree", b->dir);
-        hv_mkdirs(out, 0700);
-        /* Out of the jail first: the helper cannot traverse the jail, and the
-         * image must be read by the helper, never by root. */
-        char jimg[700], img[700];
-        snprintf(jimg, sizeof jimg, "%s/out.ext4", b->vm.root);
-        snprintf(img, sizeof img, "%s/out.ext4", b->dir);
-        if (hv_move_file(jimg, img) != 0) {
-            hv_err_set(e, HV_FAILED, "build_extract", "cannot move the build output image");
-            return;
-        }
-        if (m->c->system) {
-            /* The jail was writable by the VMM: the image must be a regular
-             * file, and never a link root would follow. */
-            int ifd = open(img, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-            struct stat ist;
-            int okimg = ifd >= 0 && fstat(ifd, &ist) == 0 && S_ISREG(ist.st_mode) &&
-                        ist.st_nlink == 1 && fchown(ifd, xuid, xgid) == 0 && fchmod(ifd, 0400) == 0;
-            if (ifd >= 0) close(ifd);
-            if (!okimg || chown(out, xuid, xgid) != 0) {
-                hv_err_set(e, HV_FAILED, "build_extract", "cannot hand the output to the extractor");
-                return;
-            }
-        }
-        for (int i = 0; i < 2; i++) {
-            char cmd[1100];
-            if (i == 0) snprintf(cmd, sizeof cmd, "rdump /pkg %s", out);
-            else snprintf(cmd, sizeof cmd, "dump /result.json %s/result.json", out);
-            const char *argv[] = {m->c->vm.debugfs, "-R", cmd, img, NULL};
-            HvSpawn s = {.argv = argv, .cwd = out, .uid = xuid, .gid = xgid,
-                         .drop = m->c->system, .timeout_s = 300, .out_max = 4096, .stdout_fd = -1};
-            int st = 0;
-            char *o = NULL;
-            size_t n = 0;
-            if (hv_run(&s, &st, &o, &n) != 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0) {
-                hv_err_set(e, HV_FAILED, "build_extract", "debugfs: %s", o ? o : "did not run");
-                free(o);
-                return;
-            }
-            free(o);
-        }
-    }
-    if (strcmp(m->be->name, "process")) {
-        /* debugfs reports a failure to open an image on stderr with status 0. */
-        char pk[900];
-        struct stat sb;
-        snprintf(pk, sizeof pk, "%s/pkg", out);
-        if (lstat(pk, &sb) != 0 || !S_ISDIR(sb.st_mode)) {
-            hv_err_set(e, HV_FAILED, "build_extract", "the build output could not be read");
-            return;
-        }
-    }
+    /* Only what signing needs leaves the guest-written drive, each file under
+     * its own cap: a drive's sparse files would otherwise expand without
+     * bound on the host. The sources are not read back: the binding check
+     * below proves the build signed exactly the staged ones, and those are
+     * taken from the host's own stage. */
+    static const char *const gpaths[] = {"/result.json", "/pkg/app", "/pkg/package.sig"};
+    static const char *const gnames[] = {"result.json", "app", "package.sig"};
+    static const uint64_t gcaps[] = {64u << 10, 512u << 20, 4u << 20};
+    snprintf(out, sizeof out, "%s/out-files", b->dir);
+    uid_t xuid = 0;
+    gid_t xgid = 0;
+    if (m->be->disk_extract(m->c, &b->vm, "out", b->dir, gpaths, gnames, gcaps, 3, out, &xuid,
+                            &xgid, e) != 0)
+        return;
     char rp[900];
     snprintf(rp, sizeof rp, "%s/result.json", out);
     size_t n = 0;
@@ -1500,12 +1471,44 @@ static void build_extract_work(void *ud)
             return;
         }
     }
-    snprintf(pkg, sizeof pkg, "%s/pkg", out);
+    unlink(rp);
+    snprintf(pkg, sizeof pkg, "%s", out);
     snprintf(built, sizeof built, "%s/built", b->dir);
     /* The stage worker reads guest output as that uid too. */
     if (hv_copy_in(m->c, pkg, 0, built, xuid, xgid, m->c->system && xuid != geteuid(), NULL,
                    &b->built, e) != 0)
         return;
+    if (hv_files_find(&b->built, "app") < 0) {
+        hv_err_set(e, HV_FAILED, "build_unsigned", "the build produced no app");
+        return;
+    }
+    /* The staged sources, from the host's own copy (not from the guest). */
+    {
+        HvFileSet src = {0};
+        for (int i = 0; i < b->st->files.n; i++) {
+            const char *nm = b->st->files.f[i].name;
+            if (!strcmp(nm, "app") || !strcmp(nm, "package.sig")) continue;
+            if (src.n == src.cap) {
+                src.cap = src.cap ? src.cap * 2 : 32;
+                src.f = hv_xrealloc(src.f, (size_t)src.cap, sizeof *src.f);
+            }
+            src.f[src.n] = b->st->files.f[i];
+            src.f[src.n++].name = hv_strdup(nm);
+        }
+        int rc = src.n ? hv_copy_plain(b->st->pkg, built, &src, e) : 0;
+        for (int i = 0; rc == 0 && i < src.n; i++) {
+            if (b->built.n == b->built.cap) {
+                b->built.cap = b->built.cap ? b->built.cap * 2 : 32;
+                b->built.f = hv_xrealloc(b->built.f, (size_t)b->built.cap, sizeof *b->built.f);
+            }
+            b->built.f[b->built.n] = src.f[i];
+            b->built.f[b->built.n++].name = src.f[i].name;
+            src.f[i].name = NULL;
+        }
+        hv_files_free(&src);
+        if (rc != 0) return;
+        hv_files_sort(&b->built);
+    }
     char sp[900];
     snprintf(sp, sizeof sp, "%s/package.sig", built);
     if (hv_read_file(sp, 4u << 20, &b->sig_text, &n) != 0) {
@@ -1566,6 +1569,21 @@ done:
 
 static void build_vm_exit(pid_t pid, int status, void *ud);
 
+/* A build's VMM, for recovery after a runner crash: the same backend record a
+ * run persists (runs/<id>/state.json "backend"), in builds/<id>/vm.json. */
+static void build_persist_vm(BuildJob *b)
+{
+    HvJson j;
+    hv_json_init(&j);
+    b->m->be->meta_json(&b->vm, &j.w);
+    char *t = hv_json_take(&j);
+    char p[700];
+    snprintf(p, sizeof p, "%s/vm.json", b->dir);
+    if (!t || hv_write_file(p, t, strlen(t), 0600) != 0)
+        hv_log("cannot record a build's VMM; recovery may not find it", "\"build\":\"%s\"", b->id);
+    free(t);
+}
+
 static void build_timeout(void *ud)
 {
     BuildJob *b = ud;
@@ -1607,6 +1625,9 @@ static void build_prep_done(void *ud)
         return;
     }
     b->vm_started = 1;
+    b->next_live = m->live_builds;
+    m->live_builds = b;
+    build_persist_vm(b);
     hv_logsink_attach(b->sink, b->vm.console_fd);
     b->vm.console_fd = -1;
     hv_children_watch(b->vm.pid, build_vm_exit, b);
@@ -1634,8 +1655,16 @@ static void build_vm_exit(pid_t pid, int status, void *ud)
 
 static void build_cleanup_vm(BuildJob *b)
 {
+    for (BuildJob **pp = &b->m->live_builds; *pp; pp = &(*pp)->next_live)
+        if (*pp == b) {
+            *pp = b->next_live;
+            break;
+        }
     if (b->vm_started) b->m->be->cleanup(b->m->c, &b->vm);
     b->vm_started = 0;
+    char vj[700];
+    snprintf(vj, sizeof vj, "%s/vm.json", b->dir);
+    unlink(vj);                    /* the VMM record goes with the VMM */
     if (b->slot >= 0) free_slot(b->m, b->slot);
     b->slot = -1;
 }
@@ -1667,7 +1696,7 @@ static void build_fail(BuildJob *b, int keep_dir)
  * extracted output, once the built files are staged. */
 static void build_remove_intermediates(const char *dir)
 {
-    const char *names[] = {"src-tree", "src", "src.ext4", "out", "out.ext4", "out-tree", NULL};
+    const char *names[] = {"src-tree", "drives", "out-files", NULL};
     for (int i = 0; names[i]; i++) {
         char p[800];
         struct stat sb;
@@ -1689,7 +1718,7 @@ static void build_extract_done(void *ud)
         build_fail(b, 0);
         return;
     }
-    Build *rec = calloc(1, sizeof *rec);
+    Build *rec = hv_xcalloc(1, sizeof *rec);
     snprintf(rec->id, sizeof rec->id, "%s", b->id);
     rec->owner = b->uid;
     snprintf(rec->dir, sizeof rec->dir, "%s", b->dir);
@@ -1801,7 +1830,7 @@ static void sign_work(void *ud)
                    "the signed document changes more than the signatures and keys");
         goto out;
     }
-    Stage *st = calloc(1, sizeof *st);
+    Stage *st = hv_xcalloc(1, sizeof *st);
     j->st = st;
     hv_random_id("s-", st->id, sizeof st->id);
     st->owner = j->uid;
@@ -1822,8 +1851,6 @@ static void sign_work(void *ud)
         snprintf(dir, sizeof dir, "%s", d);
         char *sl = strrchr(dir, '/');
         if (sl) { *sl = 0; hv_mkdirs(dir, 0700); }
-        HvFileSet one = {.f = &j->b->files.f[i], .n = 1};
-        (void)one;
         char *data = NULL;
         size_t dn = 0;
         if (hv_read_file(s, 1u << 30, &data, &dn) != 0 ||
@@ -1844,7 +1871,7 @@ static void sign_work(void *ud)
         HvFile *nf;
         if (set.n == set.cap) {
             set.cap = set.cap ? set.cap * 2 : 32;
-            set.f = realloc(set.f, (size_t)set.cap * sizeof *set.f);
+            set.f = hv_xrealloc(set.f, (size_t)set.cap, sizeof *set.f);
         }
         nf = &set.f[set.n++];
         memset(nf, 0, sizeof *nf);
@@ -1853,7 +1880,11 @@ static void sign_work(void *ud)
         char fp[900];
         snprintf(fp, sizeof fp, "%s/%s", st->pkg, nf->name);
         uint64_t sz = 0;
-        hv_sha256_file(fp, nf->sha256, &sz);
+        if (hv_sha256_file(fp, nf->sha256, &sz) != 0) {
+            hv_err_set(e, HV_FAILED, "sign_assemble", "cannot hash the signed package");
+            hv_files_free(&set);
+            goto out;
+        }
         nf->size = (int64_t)sz;
     }
     hv_files_sort(&set);
@@ -2139,7 +2170,7 @@ static void h_stage(KlHttpRequest *req, KlHttpResponse *res, void *ud)
         if (a) sh_arena_free(a);
         return respond_err(res, &e);
     }
-    StageJob *j = calloc(1, sizeof *j);
+    StageJob *j = hv_xcalloc(1, sizeof *j);
     j->m = m;
     j->uid = c.uid;
     j->gid = c.gid;
@@ -2199,9 +2230,12 @@ static void h_build(KlHttpRequest *req, KlHttpResponse *res, void *ud)
     if (!e.code && building_count(m, c.uid) >= m->c->limits.max_builds_per_user)
         hv_err_set(&e, HV_BUSY, "quota_builds", "you have %d builds running (limit %d)",
                    building_count(m, c.uid), m->c->limits.max_builds_per_user);
+    /* The per-user count must be recorded, or the quota is not enforced. */
+    if (!e.code && building_add(m, c.uid, 1) != 0)
+        hv_err_set(&e, HV_BUSY, "busy", "too many users are building; retry");
     if (a) sh_arena_free(a);
     if (e.code) return respond_err(res, &e);
-    BuildJob *b = calloc(1, sizeof *b);
+    BuildJob *b = hv_xcalloc(1, sizeof *b);
     b->m = m;
     b->st = st;
     st->pins++;
@@ -2213,7 +2247,6 @@ static void h_build(KlHttpRequest *req, KlHttpResponse *res, void *ud)
     hv_mkdirs(b->dir, 0711);
     chmod(b->dir, 0711);
     b->vm.console_fd = -1;
-    building_add(m, c.uid, 1);
     {
         char lp[700];
         snprintf(lp, sizeof lp, "%s/build.log", b->dir);
@@ -2256,7 +2289,7 @@ static void h_build_sign(KlHttpRequest *req, KlHttpResponse *res, void *ud)
         if (a) sh_arena_free(a);
         return respond_err(res, &e);
     }
-    SignJob *j = calloc(1, sizeof *j);
+    SignJob *j = hv_xcalloc(1, sizeof *j);
     j->m = m;
     j->b = b;
     b->pins++;
@@ -2304,7 +2337,7 @@ static void h_run_create(KlHttpRequest *req, KlHttpResponse *res, void *ud)
     if (a) sh_arena_free(a);
     if (e.code) return respond_err(res, &e);
     Run *r = run_new(m, st, c.uid);
-    LaunchJob *j = calloc(1, sizeof *j);
+    LaunchJob *j = hv_xcalloc(1, sizeof *j);
     j->m = m;
     j->r = r;
     j->st = st;
@@ -2313,7 +2346,7 @@ static void h_run_create(KlHttpRequest *req, KlHttpResponse *res, void *ud)
     for (int i = 0; i < st->files.n; i++) {
         if (j->files.n == j->files.cap) {
             j->files.cap = j->files.cap ? j->files.cap * 2 : 32;
-            j->files.f = realloc(j->files.f, (size_t)j->files.cap * sizeof *j->files.f);
+            j->files.f = hv_xrealloc(j->files.f, (size_t)j->files.cap, sizeof *j->files.f);
         }
         j->files.f[j->files.n] = st->files.f[i];
         j->files.f[j->files.n++].name = hv_strdup(st->files.f[i].name);
@@ -2633,7 +2666,7 @@ static void gc_runs(HvManager *m)
         /* Never while the child watch still points at the run (a VMM killed
          * but not yet reaped). */
         if (r->finalized && !r->launching && !r->log_waiters && !r->end_waiters &&
-            !r->launch_reply && (!r->vm_started || r->vm_gone)) {
+            !r->launch_reply && !r->probing && (!r->vm_started || r->vm_gone)) {
             if (r->ended_at > 0 && r->ended_at < cutoff) drop = 1;
             int newer = 0;
             for (Run *o = m->runs; o; o = o->next)
@@ -2683,31 +2716,65 @@ static void gc_tick(void *ud)
 
 HvManager *hv_manager_new(HvConfig *c, const HvBackend *be, KlHttpServer *srv, KlThreadPool *pool)
 {
-    HvManager *m = calloc(1, sizeof *m);
+    HvManager *m = hv_xcalloc(1, sizeof *m);
     m->c = c;
     m->be = be;
     m->srv = srv;
     m->ev = kl_http_server_event_ctx(srv);
     m->pool = pool;
-    m->slots = calloc((size_t)c->vm.jail_uid_count, 1);
+    m->slots = hv_xcalloc((size_t)c->vm.jail_uid_count, 1);
     m->log_tick = -1;
     m->gc_timer = kl_timer_add(m->ev, 60000, gc_tick, m);
     KlThreadPoolConfig tpc;
     memset(&tpc, 0, sizeof tpc);
-    tpc.num_workers = 2;
+    tpc.num_workers = 8;           /* each run holds at most 2 (broker.c) */
     tpc.queue_capacity = 256;
     m->dns_pool = kl_thread_pool_create(m->ev, &tpc);
     if (!m->dns_pool) m->dns_pool = pool;
     g_m = m;
-    g_cfg_for_build_policy = c;
     ensure_dirs(m);
     return m;
+}
+
+/* Reap one recorded VM with the backend that started it, not the one
+ * configured now; never with the process backend's reaper in system mode.
+ * Returns 1 if a live VMM was killed. */
+static int reap_record(HvManager *m, const ShJsonValue *meta, const char *what)
+{
+    const char *bn = meta && sh_json_type(meta) == SH_JSON_OBJECT ? hv_json_str(meta, "backend") : NULL;
+    const HvBackend *rb = !bn ? NULL
+                          : !strcmp(bn, "firecracker") ? hv_backend_firecracker()
+                          : (!strcmp(bn, "process") && !m->c->system) ? hv_backend_process()
+                          : NULL;
+    if (rb) return rb->reap_stale(m->c, meta) > 0;
+    if (meta)
+        hv_log("cannot reap a VM left by another backend; ending it only", "\"id\":\"%s\"", what);
+    return 0;
 }
 
 int hv_manager_recover(HvManager *m, int *reaped)
 {
     *reaped = 0;
     char dir[700], p[900];
+    /* Builds first: their VMM records live in builds/<id>/vm.json, which the
+     * purge below removes. */
+    {
+        DIR *bd = opendir(hv_state(m->c, dir, sizeof dir, "builds", NULL));
+        struct dirent *de;
+        while (bd && (de = readdir(bd))) {
+            if (de->d_name[0] == '.') continue;
+            snprintf(p, sizeof p, "%s/%s/vm.json", dir, de->d_name);
+            char *t = NULL;
+            size_t n = 0;
+            if (hv_read_file(p, 1u << 16, &t, &n) != 0) continue;
+            SHArena *a = NULL;
+            ShJsonValue *v = hv_json_parse(t, n, &a);
+            if (v && reap_record(m, v, de->d_name)) (*reaped)++;
+            if (a) sh_arena_free(a);
+            free(t);
+        }
+        if (bd) closedir(bd);
+    }
     const char *purge[] = {"stages", "builds", "work", "vms", NULL};
     for (int i = 0; purge[i]; i++) {
         DIR *d = opendir(hv_state(m->c, dir, sizeof dir, purge[i], NULL));
@@ -2727,26 +2794,20 @@ int hv_manager_recover(HvManager *m, int *reaped)
         snprintf(p, sizeof p, "%s/%s/state.json", dir, de->d_name);
         char *t = NULL;
         size_t n = 0;
-        if (hv_read_file(p, 1u << 20, &t, &n) != 0) continue;
+        if (hv_read_file(p, 1u << 20, &t, &n) != 0) {
+            /* No record: the run never got as far as starting its VMM (the
+             * sweep below removes anything its backend made). */
+            snprintf(p, sizeof p, "%s/%s", dir, de->d_name);
+            hv_rmtree(p);
+            continue;
+        }
         SHArena *a = NULL;
         ShJsonValue *v = hv_json_parse(t, n, &a);
         const char *status = v ? hv_json_str(v, "status") : NULL;
         if (status && (!strcmp(status, "starting") || !strcmp(status, "ready") ||
                        !strcmp(status, "stopping"))) {
-            /* Reap with the backend that started the VM, not the one configured
-             * now; never the process backend's reaper in system mode. */
-            const ShJsonValue *meta = sh_json_get(v, "backend");
-            const char *bn = meta && sh_json_type(meta) == SH_JSON_OBJECT ? hv_json_str(meta, "backend") : NULL;
-            const HvBackend *rb = !bn ? NULL
-                                  : !strcmp(bn, "firecracker") ? hv_backend_firecracker()
-                                  : (!strcmp(bn, "process") && !m->c->system) ? hv_backend_process()
-                                  : NULL;
-            if (rb && rb->reap_stale(m->c, meta) > 0) (*reaped)++;
-            else if (meta && !rb)
-                hv_log("cannot reap a VM left by another backend; ending its run only",
-                       "\"run\":\"%s\"", de->d_name);
-            const char *names[] = {"pkg", "data", "input", "pkg.ext4", "data.ext4", "input.ext4",
-                                   "pkg-tree", "private", NULL};
+            if (reap_record(m, sh_json_get(v, "backend"), de->d_name)) (*reaped)++;
+            const char *names[] = {"drives", "pkg-tree", "private", NULL};
             for (int i = 0; names[i]; i++) {
                 char q[1000];
                 snprintf(q, sizeof q, "%s/%s/%s", dir, de->d_name, names[i]);
@@ -2776,7 +2837,8 @@ int hv_manager_recover(HvManager *m, int *reaped)
             hv_json_kv_fixed(&j.w, "ended_at", hv_wall(), 3);
             sh_json_write_object_end(&j.w);
             char *s = hv_json_take(&j);
-            hv_write_file(p, s, strlen(s), 0600);
+            if (hv_write_file(p, s, strlen(s), 0600) != 0)
+                hv_log("cannot rewrite a recovered run's state", "\"run\":\"%s\"", de->d_name);
             free(s);
             char lp[900];
             snprintf(lp, sizeof lp, "%s/%s/run.log", dir, de->d_name);
@@ -2792,6 +2854,9 @@ int hv_manager_recover(HvManager *m, int *reaped)
         free(t);
     }
     if (d) closedir(d);
+    /* Nothing is live yet: whatever the backend could have left (jails,
+     * per-VM cgroups and any process still in them) goes, recorded or not. */
+    if (m->be->sweep) *reaped += m->be->sweep(m->c);
     return aborted;
 }
 
@@ -2813,6 +2878,18 @@ void hv_manager_shutdown(HvManager *m)
             }
             finalize(m, r);
         }
+    }
+    /* Builds: their VMMs end with the runner too (and their slots). */
+    while (m->live_builds) {
+        BuildJob *b = m->live_builds;
+        m->live_builds = b->next_live;
+        if (b->vm_started && !b->vm.exited) {
+            m->be->kill(&b->vm);
+            int st;
+            hv_reap_bounded(b->vm.pid, 0, &st, hv_now_ms() + 5000);
+        }
+        if (b->vm_started) m->be->cleanup(m->c, &b->vm);
+        b->vm_started = 0;
     }
 }
 

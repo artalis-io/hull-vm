@@ -44,8 +44,6 @@ struct HvRelay {
     HvRelayDone done;
     void *ud;
     int finished;
-    int in_cb;
-    int free_pending;
 };
 
 static void finish(HvRelay *r, int abortive);
@@ -112,7 +110,6 @@ static void on_ready(KlSocketHandle fd, KlEventMask ready, void *ud)
     HvRelay *r = ud;
     if (r->finished) return;
     int side = (fd == r->fd[0]) ? 0 : 1;
-    r->in_cb++;
     int err = 0;
     if (side == 1 && r->connecting) {
         if (ready & (KL_EVENT_WRITE | KL_EVENT_ERROR)) {
@@ -130,7 +127,6 @@ static void on_ready(KlSocketHandle fd, KlEventMask ready, void *ud)
         if (!err && (ready & (KL_EVENT_READ | KL_EVENT_ERROR))) err |= read_from(r, side) != 0;
         if (!err && (ready & KL_EVENT_ERROR) && !(ready & KL_EVENT_READ)) err = 1;
     }
-    r->in_cb--;
     if (err) {
         finish(r, 1);
         return;

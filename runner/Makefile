@@ -40,12 +40,18 @@ SANFLAGS   ?=
 # No build directory in the binaries (debug info, __FILE__): the same tree gives
 # the same runner wherever it is checked out.
 PREFIX_MAP := -ffile-prefix-map=$(abspath ..)/=
+# -U first: the compiler may predefine _FORTIFY_SOURCE (as 0 under ASan).
 CFLAGS     := $(OPT) $(SANFLAGS) $(PREFIX_MAP) -std=c11 $(WARN) -D_GNU_SOURCE -D_DARWIN_C_SOURCE -fstack-protector-strong \
-              -D_FORTIFY_SOURCE=2 -fPIE \
+              -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -fPIE \
               -Isrc -Ithird_party/hull/include -I$(KEEL)/include \
               -Ithird_party/hull/mbedtls/include -Ithird_party/hull/mbedtls \
               -DMBEDTLS_CONFIG_FILE='"hull_config.h"'
 LDLIBS     := -lm -lpthread
+# A position-independent executable with full RELRO and immediate binding,
+# explicitly rather than by the distribution's compiler defaults.
+ifneq ($(UNAME_S),Darwin)
+  LDFLAGS  += -pie -Wl,-z,relro,-z,now
+endif
 
 SRCS       := $(wildcard src/*.c)
 OBJS       := $(SRCS:src/%.c=$(BUILD)/%.o)

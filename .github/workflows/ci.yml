@@ -59,7 +59,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: static build, warnings are errors
-        run: gcc -static -O2 -Wall -Wextra -Werror -o /tmp/hull-vm-init guest/init/hull-vm-init.c
+        run: gcc -std=c11 -static -O2 -Wall -Wextra -Wshadow -Wformat=2 -Werror -o /tmp/hull-vm-init guest/init/hull-vm-init.c
 
   cli:
     runs-on: ubuntu-24.04

@@ -242,7 +242,11 @@ int hv_verify_decide(const HvConfig *c, const HvTrust *t, const char *pkg, HvSig
     if (signer) {
         char line[70];
         snprintf(line, sizeof line, "%s\n", signer->public_key);
-        hv_write_file(keyf, line, strlen(line), 0400);
+        if (hv_write_file(keyf, line, strlen(line), 0400) != 0) {
+            hv_rmtree(tmp);
+            hv_err_set(e, HV_FAILED, "verify_tmp", "cannot write the signer key for the verifier");
+            return -1;
+        }
     }
     if (c->system) {
         /* Entries first, the directory last, never following links: until

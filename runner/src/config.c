@@ -249,7 +249,25 @@ int hv_config_load(HvConfig *c, const char *path, HvErr *e)
                     hv_err_set(e, HV_USAGE, "bad_value", "vm.jailer_args must be strings");
                     goto out;
                 }
-                c->vm.jailer_args[c->vm.jailer_argc++] = hv_strdup(sh_json_as_string(s, ""));
+                /* Only flags that leave the runner's own jailer contract intact:
+                 * it sets --id/--exec-file/--uid/--gid/--chroot-base-dir and
+                 * --parent-cgroup, and watches the pid it forked, so
+                 * --daemonize and --new-pid-ns would make it watch the wrong
+                 * process. */
+                const char *ja_s = sh_json_as_string(s, "");
+                if (!strncmp(ja_s, "--", 2)) {
+                    static const char *const ok[] = {"--cgroup-version", "--cgroup",
+                                                     "--resource-limit", "--netns", NULL};
+                    int found = 0;
+                    for (int k = 0; ok[k]; k++) found |= !strcmp(ja_s, ok[k]);
+                    if (!found) {
+                        hv_err_set(e, HV_USAGE, "bad_value",
+                                   "vm.jailer_args: %s is not allowed (allowed: --cgroup-version, "
+                                   "--cgroup, --resource-limit, --netns)", ja_s);
+                        goto out;
+                    }
+                }
+                c->vm.jailer_args[c->vm.jailer_argc++] = hv_strdup(ja_s);
             }
         }
     }

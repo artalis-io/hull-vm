@@ -44,6 +44,7 @@
 #define HELLO_MAX (5 + 16384)
 #define MAX_ADDRS 8
 
+#define MAX_RESOLVES_PER_RUN 2
 #define MAX_ENDED_GRANTS 64
 
 typedef struct Grant Grant;
@@ -464,11 +465,20 @@ static void resolve_work(void *ud)
     if (res) freeaddrinfo(res);
 }
 
+static void on_resolve_timeout(void *ud)
+{
+    Conn *c = ud;
+    c->timer = -1;
+    deny(c, "resolve_timeout");       /* marks it dead; resolve_done frees it */
+}
+
 static void resolve_done(void *ud)
 {
     Conn *c = ud;
     HvBroker *b = c->b;
     b->pending--;
+    if (c->timer >= 0) kl_timer_cancel(b->ev, c->timer);
+    c->timer = -1;
     c->state = C_CONNECTING;
     if (c->dead || b->closed) {
         conn_free(c);
@@ -553,7 +563,17 @@ static void after_hello(Conn *c)
             return;
         }
     }
+    /* The resolver pool is shared by every run: one run holds at most
+     * MAX_RESOLVES_PER_RUN workers (a conn whose guest already left still
+     * holds its worker until getaddrinfo returns, bounded by RES_OPTIONS), and
+     * its guest waits at most connect_timeout_s. */
+    if (b->pending >= MAX_RESOLVES_PER_RUN) {
+        deny(c, "busy");
+        return;
+    }
     c->state = C_RESOLVING;
+    c->timer = kl_timer_add(b->ev, (uint64_t)b->c->broker.connect_timeout_s * 1000u,
+                            on_resolve_timeout, c);
     KlWorkItem item = {resolve_work, resolve_done, resolve_cancel, c};
     if (kl_thread_pool_submit(b->pool, &item) != 0) {
         c->state = C_HELLO;

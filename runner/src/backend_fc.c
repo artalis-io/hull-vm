@@ -19,6 +19,7 @@
  */
 #include "hv.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <signal.h>
@@ -34,27 +35,6 @@
 
 #define BOOT_ARGS "console=ttyS0 reboot=k panic=1 pci=off quiet loglevel=3 root=/dev/vda ro " \
                   "rootfstype=ext4 init=/sbin/hull-vm-init random.trust_cpu=on"
-
-static uint64_t proc_starttime(pid_t pid)
-{
-    char p[64], buf[1024];
-    snprintf(p, sizeof p, "/proc/%d/stat", (int)pid);
-    int fd = open(p, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return 0;
-    ssize_t n = read(fd, buf, sizeof buf - 1);
-    close(fd);
-    if (n <= 0) return 0;
-    buf[n] = 0;
-    char *rp = strrchr(buf, ')');
-    if (!rp) return 0;
-    /* fields after comm: state(3) ... starttime(22) -> the 20th after ")" */
-    char *s = rp + 2;
-    for (int i = 0; i < 19 && s; i++) {
-        s = strchr(s, ' ');
-        if (s) s++;
-    }
-    return s ? strtoull(s, NULL, 10) : 0;
-}
 
 static int fc_binary_supported(const char *path, char *why, size_t n)
 {
@@ -83,6 +63,78 @@ static int fc_drive_from_tree(const HvConfig *c, const char *tree, const char *o
     (void)ro;
     snprintf(path_out, n, "%s.ext4", out_base);
     return hv_mkfs_ext4(c, tree, path_out, label, size_mib, owner, e);
+}
+
+/* The drive is moved out of the jail (the extractor cannot traverse it, and
+ * root never reads the image), checked to be a plain file with one link, and
+ * handed to the extracting uid: the VM's own slot uid when jailed (it owns
+ * nothing else while the slot is held), never the shared helper uid. debugfs
+ * then dumps each listed file as that uid, under RLIMIT_FSIZE. */
+static int fc_disk_extract(const HvConfig *c, HvVm *vm, const char *drive, const char *scratch,
+                           const char *const *gpaths, const char *const *names,
+                           const uint64_t *caps, int n, const char *dest, uid_t *uid_out,
+                           gid_t *gid_out, HvErr *e)
+{
+    uid_t xuid = vm->jailed ? vm->uid : c->helper_uid;
+    gid_t xgid = vm->jailed ? vm->gid : c->helper_gid;
+    int drop = c->system;
+    char jimg[700], img[700];
+    if (snprintf(jimg, sizeof jimg, "%s/%s.ext4", vm->root, drive) >= (int)sizeof jimg ||
+        snprintf(img, sizeof img, "%s/%s.ext4", scratch, drive) >= (int)sizeof img) {
+        hv_err_set(e, HV_FAILED, "disk_extract", "path too long");
+        return -1;
+    }
+    if (hv_move_file(jimg, img) != 0) {
+        hv_err_set(e, HV_FAILED, "disk_extract", "cannot move the %s drive out of the jail", drive);
+        return -1;
+    }
+    int rc = -1;
+    if (drop) {
+        /* The jail was writable by the VMM: a regular file, and never a link
+         * root would follow. */
+        int ifd = open(img, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        struct stat ist;
+        int ok = ifd >= 0 && fstat(ifd, &ist) == 0 && S_ISREG(ist.st_mode) && ist.st_nlink == 1 &&
+                 fchown(ifd, xuid, xgid) == 0 && fchmod(ifd, 0400) == 0;
+        if (ifd >= 0) close(ifd);
+        if (!ok) {
+            hv_err_set(e, HV_FAILED, "disk_extract", "cannot hand the %s drive to the extractor", drive);
+            goto out;
+        }
+    }
+    if (hv_mkdirs(dest, 0700) != 0 || (drop && chown(dest, xuid, xgid) != 0)) {
+        hv_err_set(e, HV_FAILED, "disk_extract", "cannot create %s", dest);
+        goto out;
+    }
+    for (int i = 0; i < n; i++) {
+        char cmd[1400];
+        if (snprintf(cmd, sizeof cmd, "dump %s %s/%s", gpaths[i], dest, names[i]) >= (int)sizeof cmd) {
+            hv_err_set(e, HV_FAILED, "disk_extract", "path too long");
+            goto out;
+        }
+        const char *argv[] = {c->vm.debugfs, "-R", cmd, img, NULL};
+        HvSpawn s = {.argv = argv, .cwd = dest, .uid = xuid, .gid = xgid, .drop = drop,
+                     .timeout_s = 300, .out_max = 4096, .stdout_fd = -1, .fsize_max = caps[i]};
+        int st = 0;
+        char *o = NULL;
+        size_t on = 0;
+        if (hv_run(&s, &st, &o, &on) != 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+            if (WIFSIGNALED(st) && WTERMSIG(st) == SIGXFSZ)
+                hv_err_set(e, HV_FAILED, "disk_extract", "%s in the %s drive is over %llu bytes",
+                           gpaths[i], drive, (unsigned long long)caps[i]);
+            else
+                hv_err_set(e, HV_FAILED, "disk_extract", "debugfs: %s", o ? o : "did not run");
+            free(o);
+            goto out;
+        }
+        free(o);
+    }
+    *uid_out = xuid;
+    *gid_out = xgid;
+    rc = 0;
+out:
+    unlink(img);
+    return rc;
 }
 
 static int link_or_copy(const char *src, const char *dst)
@@ -291,7 +343,7 @@ static int fc_start(const HvConfig *c, HvVm *vm, HvErr *e)
     close(log);
     vm->console_fd = cp[0];
     vm->pid = pid;
-    vm->starttime = proc_starttime(pid);
+    vm->starttime = hv_proc_starttime(pid);
     return 0;
 }
 
@@ -360,8 +412,16 @@ static int fc_kill(HvVm *vm)
 static void cleanup_paths(const HvConfig *c, int jailed, const char *root, const char *run_id)
 {
     if (jailed) {
-        char top[700];
-        snprintf(top, sizeof top, "%s/firecracker/%s", c->vm.jail_base, run_id);
+        /* The jail is <jail_base>/firecracker/<run>/root: remove its top from
+         * the recorded root (jail_base may have changed since), or else from
+         * the configured jail_base. */
+        char top[700], tail[64];
+        snprintf(tail, sizeof tail, "/firecracker/%s/root", run_id);
+        size_t rl = root ? strlen(root) : 0, tl = strlen(tail);
+        if (rl > tl && rl - 5 < sizeof top && !strcmp(root + rl - tl, tail))
+            snprintf(top, sizeof top, "%.*s", (int)(rl - 5), root);
+        else
+            snprintf(top, sizeof top, "%s/firecracker/%s", c->vm.jail_base, run_id);
         hv_rmtree(top);
         hv_cgroup_remove(c, run_id);
     } else if (root && root[0]) {
@@ -380,13 +440,33 @@ static int fc_reap_stale(const HvConfig *c, const ShJsonValue *meta)
     int pid = sh_json_as_int(sh_json_get(meta, "pid"), 0);
     double st = sh_json_as_double(sh_json_get(meta, "starttime"), 0);
     int killed = 0;
-    if (pid > 0 && st > 0 && (double)proc_starttime(pid) == st) {
+    if (pid > 0 && st > 0 && (double)hv_proc_starttime(pid) == st) {
         killed = kill(pid, SIGKILL) == 0;
-        for (int i = 0; i < 50 && (double)proc_starttime(pid) == st; i++) usleep(100000);
+        for (int i = 0; i < 50 && (double)hv_proc_starttime(pid) == st; i++) usleep(100000);
     }
     const char *root = hv_json_str(meta, "root"), *id = hv_json_str(meta, "run_id");
     int jailed = sh_json_as_bool(sh_json_get(meta, "jailed"), false);
     if (id) cleanup_paths(c, jailed, root, id);
+    return killed;
+}
+
+/* Startup sweep: every per-VM cgroup (and any VMM still in it), and every
+ * jail under <jail_base>/firecracker: nothing is live yet. */
+static int fc_sweep(const HvConfig *c)
+{
+    int killed = hv_cgroup_sweep(c);
+    if (strcmp(c->vm.isolation, "jailer")) return killed;
+    char top[700];
+    snprintf(top, sizeof top, "%s/firecracker", c->vm.jail_base);
+    DIR *d = opendir(top);
+    struct dirent *de;
+    while (d && (de = readdir(d))) {
+        if (de->d_name[0] == '.') continue;
+        char p[1000];
+        snprintf(p, sizeof p, "%s/%s", top, de->d_name);
+        hv_rmtree(p);
+    }
+    if (d) closedir(d);
     return killed;
 }
 
@@ -408,6 +488,7 @@ static const HvBackend FC = {
     .binary_supported = fc_binary_supported,
     .drive_from_tree = fc_drive_from_tree,
     .prepare = fc_prepare,
+    .disk_extract = fc_disk_extract,
     .host_listen_path = fc_host_listen_path,
     .prepare_listener = fc_prepare_listener,
     .start = fc_start,
@@ -417,6 +498,7 @@ static const HvBackend FC = {
     .kill = fc_kill,
     .cleanup = fc_cleanup,
     .reap_stale = fc_reap_stale,
+    .sweep = fc_sweep,
     .meta_json = fc_meta_json,
 };
 

@@ -63,6 +63,11 @@ char *hv_buf_take(HvBuf *b);           /* NUL-terminated, caller frees */
 void hv_log(const char *msg, const char *fmt_kv, ...)    /* JSON line on stderr */
     __attribute__((format(printf, 2, 3)));
 char *hv_strdup(const char *s);
+/* Allocation for the runner's own bookkeeping. Out of memory there leaves no
+ * safe way to continue a root daemon's state machine: log and abort, so
+ * systemd restarts the runner and recovery ends what was running. */
+void *hv_xcalloc(size_t n, size_t size);
+void *hv_xrealloc(void *p, size_t n, size_t size);
 int  hv_hex(const uint8_t *in, size_t n, char *out);       /* out >= 2n+1 */
 void hv_random_id(const char *prefix, char *out, size_t n);/* prefix + 12 hex */
 int  hv_sha256_file(const char *path, char out_hex[65], uint64_t *size_out);
@@ -110,6 +115,7 @@ typedef struct {
     int timeout_s;
     size_t out_max;                     /* combined stdout+stderr capture */
     int stdout_fd;                      /* >= 0: stdout goes here, not captured */
+    uint64_t fsize_max;                 /* > 0: RLIMIT_FSIZE for the child (SIGXFSZ ends it) */
 } HvSpawn;
 int hv_run(const HvSpawn *s, int *status_out, char **out, size_t *out_len);  /* 0 = ran */
 /* Reap pid, waiting until deadline_ms (hv_now_ms clock) at most; past it, SIGKILL
@@ -117,6 +123,10 @@ int hv_run(const HvSpawn *s, int *status_out, char **out, size_t *out_len);  /* 
  * uid can stop itself, so a plain waitpid could block forever. Returns 1 if it
  * had to kill, 0 if the child exited by itself, -1 on error. */
 int hv_reap_bounded(pid_t pid, int group, int *status, uint64_t deadline_ms);
+/* Process identity (host plumbing): a value that differs between two
+ * processes that had the same pid. 0 if the process does not exist. Linux:
+ * /proc/<pid>/stat start time; macOS: sysctl KERN_PROC start time. */
+uint64_t hv_proc_starttime(pid_t pid);
 
 /* ── config / trust / policy ────────────────────────────────────────────── */
 
@@ -261,7 +271,7 @@ typedef struct HvVm {
     HvVmSpec spec;
     char root[512];                         /* jail root / workdir */
     uid_t uid; gid_t gid; int jailed;
-    pid_t pid; uint64_t starttime; int exited, exit_status;
+    pid_t pid; uint64_t starttime; int exited;
     int console_fd;                         /* read end of the VMM's stdout/stderr, or -1 */
     int proc_port;                          /* process backend: app port */
     char drive_paths[4][512];               /* process backend: drive dirs */
@@ -276,6 +286,16 @@ typedef struct HvBackend {
                             const char *label, int ro, int size_mib, uid_t owner,
                             char *path_out, size_t n, HvErr *e);
     int  (*prepare)(const HvConfig *c, HvVm *vm, HvErr *e);
+    /* Read files back from a guest-written drive (e.g. "out") into dest
+     * (created; flat: names[i]), each at most caps[i] bytes. A guest file that
+     * is missing is absent from dest; one over its cap fails the call. The
+     * drive is guest-controlled: it is parsed unprivileged, and the uid used is
+     * returned so the core can re-stage dest as that uid. scratch is a private
+     * core-owned directory the backend may use. */
+    int  (*disk_extract)(const HvConfig *c, HvVm *vm, const char *drive, const char *scratch,
+                         const char *const *guest_paths, const char *const *names,
+                         const uint64_t *caps, int n, const char *dest, uid_t *uid_out,
+                         gid_t *gid_out, HvErr *e);
     int  (*host_listen_path)(HvVm *vm, uint32_t port, char *out, size_t n);
     int  (*prepare_listener)(HvVm *vm, const char *path);
     int  (*start)(const HvConfig *c, HvVm *vm, HvErr *e);     /* fork/exec; pid set */
@@ -291,6 +311,9 @@ typedef struct HvBackend {
      * process (pid plus start time) still lives, remove its files. Returns 1
      * if it killed a live VMM, 0 if there was none. */
     int  (*reap_stale)(const HvConfig *c, const ShJsonValue *meta);
+    /* At startup, after reap_stale, with nothing live: remove everything this
+     * backend could have left (records or not). Returns the VMMs it killed. */
+    int  (*sweep)(const HvConfig *c);
     int  (*meta_json)(HvVm *vm, ShJsonWriter *w);
 } HvBackend;
 
@@ -345,6 +368,9 @@ int  hv_cgroup_setup(HvConfig *c, HvErr *e);
 int  hv_cgroup_jailer_args(const HvConfig *c, int mem_mib, int vcpus, char store[4][96],
                            const char **argv, int max);
 void hv_cgroup_remove(const HvConfig *c, const char *run_id);
+/* Startup: kill whatever is still in each per-VM cgroup (cgroup.kill) and
+ * remove the cgroups. Returns the cgroups that still held processes. */
+int  hv_cgroup_sweep(const HvConfig *c);
 void hv_cgroup_expose(const HvConfig *c, const char *run_id);
 
 /* ── capped logs ────────────────────────────────────────────────────────── */

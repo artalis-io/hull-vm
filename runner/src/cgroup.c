@@ -15,6 +15,7 @@
  */
 #include "hv.h"
 
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
@@ -118,6 +119,36 @@ int hv_cgroup_jailer_args(const HvConfig *c, int mem_mib, int vcpus, char store[
         argv[k++] = store[i];
     }
     return k;
+}
+
+int hv_cgroup_sweep(const HvConfig *c)
+{
+    if (!c->cgroup_vms[0]) return 0;
+    char vms[700];
+    snprintf(vms, sizeof vms, CG_ROOT "/%s", c->cgroup_vms);
+    DIR *d = opendir(vms);
+    if (!d) return 0;
+    int killed = 0;
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        if (de->d_name[0] == '.' || de->d_type != DT_DIR) continue;
+        char p[1000], procs[1100], kill_[1100];
+        snprintf(p, sizeof p, "%s/%s", vms, de->d_name);
+        snprintf(procs, sizeof procs, "%s/cgroup.procs", p);
+        snprintf(kill_, sizeof kill_, "%s/cgroup.kill", p);
+        char buf[64];
+        int fd = open(procs, O_RDONLY | O_CLOEXEC);
+        ssize_t n = fd >= 0 ? read(fd, buf, sizeof buf) : 0;
+        if (fd >= 0) close(fd);
+        if (n > 0) {
+            killed++;
+            write_str(kill_, "1");                  /* Linux 5.14+: SIGKILL to all */
+            for (int i = 0; i < 50 && rmdir(p) != 0 && errno == EBUSY; i++) usleep(100000);
+        }
+        rmdir(p);
+    }
+    closedir(d);
+    return killed;
 }
 
 void hv_cgroup_remove(const HvConfig *c, const char *run_id)

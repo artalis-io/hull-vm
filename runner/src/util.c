@@ -16,6 +16,10 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/resource.h>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -122,6 +126,31 @@ char *hv_buf_take(HvBuf *b)
     char *p = b->p ? b->p : hv_strdup("");
     memset(b, 0, sizeof *b);
     return p;
+}
+
+static void oom_abort(void)
+{
+    /* No allocation here: hv_log would need memory. */
+    static const char msg[] = "{\"msg\":\"out of memory; aborting (systemd restarts the runner)\"}\n";
+    ssize_t w = write(2, msg, sizeof msg - 1);
+    (void)w;
+    abort();
+}
+
+void *hv_xcalloc(size_t n, size_t size)
+{
+    void *p = calloc(n ? n : 1, size ? size : 1);
+    if (!p) oom_abort();
+    return p;
+}
+
+void *hv_xrealloc(void *p, size_t n, size_t size)
+{
+    if (size && n > SIZE_MAX / size) oom_abort();
+    size_t bytes = n * size;
+    void *q = realloc(p, bytes > 0 ? bytes : 1);
+    if (!q) oom_abort();
+    return q;
 }
 
 char *hv_strdup(const char *s)
@@ -295,9 +324,14 @@ int hv_mkdirs(const char *path, mode_t mode)
     return 0;
 }
 
-static int rmtree_at(int dfd, const char *name)
+/* Depth is bounded: one directory fd is held per level. The trees removed
+ * here are the runner's own or staged ones (the stage worker refuses deeper
+ * than 32); anything deeper is left and reported. */
+#define RMTREE_MAX_DEPTH 256
+static int rmtree_at(int dfd, const char *name, int depth)
 {
     struct stat st;
+    if (depth > RMTREE_MAX_DEPTH) return -1;
     if (fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) return errno == ENOENT ? 0 : -1;
     if (!S_ISDIR(st.st_mode)) return unlinkat(dfd, name, 0);
     /* Open, then chmod the fd: a name swapped for a link meanwhile is never
@@ -317,7 +351,7 @@ static int rmtree_at(int dfd, const char *name)
     int rc = 0;
     while ((de = readdir(d))) {
         if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
-        if (rmtree_at(fd, de->d_name) != 0) rc = -1;
+        if (rmtree_at(fd, de->d_name, depth + 1) != 0) rc = -1;
     }
     closedir(d);
     if (unlinkat(dfd, name, AT_REMOVEDIR) != 0) rc = -1;
@@ -339,13 +373,20 @@ void hv_close_from3(void)
 int hv_rmtree(const char *path)
 {
     if (!path || !hv_is_abs_clean(path) || strlen(path) < 5) return -1;  /* never "/" */
-    return rmtree_at(AT_FDCWD, path);
+    return rmtree_at(AT_FDCWD, path, 0);
 }
 
 int hv_read_file(const char *path, size_t max, char **out, size_t *len)
 {
-    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    /* Nonblocking open and a type check: a FIFO or device planted in a tree a
+     * lower uid wrote must not block or redirect the read. */
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
     if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return -1;
+    }
     HvBuf b = {0};
     char tmp[8192];
     for (;;) {
@@ -561,6 +602,37 @@ int hv_json_write_value(ShJsonWriter *w, const ShJsonValue *v)
 
 /* ── subprocess ─────────────────────────────────────────────────────────── */
 
+uint64_t hv_proc_starttime(pid_t pid)
+{
+#ifdef __APPLE__
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, (int)pid};
+    struct kinfo_proc kp;
+    size_t len = sizeof kp;
+    if (pid <= 0 || sysctl(mib, 4, &kp, &len, NULL, 0) != 0 || len == 0) return 0;
+    return (uint64_t)kp.kp_proc.p_starttime.tv_sec * 1000000u +
+           (uint64_t)kp.kp_proc.p_starttime.tv_usec;
+#else
+    char p[64], buf[1024];
+    snprintf(p, sizeof p, "/proc/%d/stat", (int)pid);
+    int fd = open(p, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return 0;
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0) return 0;
+    buf[n] = 0;
+    char *rp = strrchr(buf, ')');
+    if (!rp) return 0;
+    /* fields after comm: state(3) ... starttime(22) -> the 20th after ")" */
+    char *s = rp + 2;
+    for (int i = 0; i < 19 && s; i++) {
+        s = strchr(s, ' ');
+        if (s) s++;
+    }
+    return s ? strtoull(s, NULL, 10) : 0;
+#endif
+}
+
+
 int hv_reap_bounded(pid_t pid, int group, int *status, uint64_t deadline_ms)
 {
     for (;;) {
@@ -604,6 +676,11 @@ int hv_run(const HvSpawn *s, int *status_out, char **out, size_t *out_len)
         sigset_t none;
         sigemptyset(&none);
         sigprocmask(SIG_SETMASK, &none, NULL);
+        if (s->fsize_max) {
+            struct rlimit fl = {(rlim_t)s->fsize_max, (rlim_t)s->fsize_max};
+            if (setrlimit(RLIMIT_FSIZE, &fl) != 0) _exit(126);
+            signal(SIGXFSZ, SIG_DFL);
+        }
         static const char *const empty_env[] = {"PATH=/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL=C", NULL};
         execve(s->argv[0], (char *const *)s->argv, (char *const *)(s->envp ? s->envp : empty_env));
         _exit(127);

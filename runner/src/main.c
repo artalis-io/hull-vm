@@ -122,6 +122,9 @@ int main(int argc, char **argv)
     }
 
     signal(SIGPIPE, SIG_IGN);
+    /* Resolver lookups run on a shared pool and cannot be cancelled: bound
+     * each one (glibc reads this at resolver init; before any lookup). */
+    setenv("RES_OPTIONS", "timeout:2 attempts:2", 1);
     /* Every run holds loopback, vsock and broker descriptors: the soft limit
      * (often 1024) must not be what bounds the host. Use the hard limit. */
     struct rlimit nof;

@@ -108,6 +108,56 @@ static const char *drive(HvVm *vm, const char *name)
     return NULL;
 }
 
+/* The "drive" is a directory the guest process wrote: plain files only, each
+ * under its cap (test backend: no privilege change). */
+static int p_disk_extract(const HvConfig *c, HvVm *vm, const char *drv, const char *scratch,
+                          const char *const *gpaths, const char *const *names,
+                          const uint64_t *caps, int n, const char *dest, uid_t *uid_out,
+                          gid_t *gid_out, HvErr *e)
+{
+    (void)c;
+    (void)scratch;
+    const char *root = drive(vm, drv);
+    if (!root || hv_mkdirs(dest, 0700) != 0) {
+        hv_err_set(e, HV_FAILED, "disk_extract", "no %s drive", drv);
+        return -1;
+    }
+    for (int i = 0; i < n; i++) {
+        char s[1200], d[1200];
+        if (snprintf(s, sizeof s, "%s%s", root, gpaths[i]) >= (int)sizeof s ||
+            snprintf(d, sizeof d, "%s/%s", dest, names[i]) >= (int)sizeof d)
+            goto fail;
+        int in = open(s, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        if (in < 0) {
+            if (errno == ENOENT) continue;          /* absent in the guest */
+            goto fail;
+        }
+        struct stat st;
+        if (fstat(in, &st) != 0 || !S_ISREG(st.st_mode) || (uint64_t)st.st_size > caps[i]) {
+            close(in);
+            hv_err_set(e, HV_FAILED, "disk_extract", "%s in the %s drive is not a file under %llu bytes",
+                       gpaths[i], drv, (unsigned long long)caps[i]);
+            return -1;
+        }
+        int out = open(d, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, st.st_mode & 0700);
+        char buf[65536];
+        ssize_t r = 0;
+        uint64_t total = 0;
+        while (out >= 0 && (r = read(in, buf, sizeof buf)) > 0) {
+            total += (uint64_t)r;
+            if (total > caps[i] || write(out, buf, (size_t)r) != r) { r = -1; break; }
+        }
+        close(in);
+        if (out < 0 || r < 0 || close(out) != 0) goto fail;
+    }
+    *uid_out = getuid();
+    *gid_out = getgid();
+    return 0;
+fail:
+    hv_err_set(e, HV_FAILED, "disk_extract", "cannot read the %s drive", drv);
+    return -1;
+}
+
 static int p_host_listen_path(HvVm *vm, uint32_t port, char *out, size_t n)
 {
     snprintf(out, n, "%s/v.sock_%u", vm->root, port);
@@ -235,6 +285,7 @@ static int p_start(const HvConfig *c, HvVm *vm, HvErr *e)
     close(log);
     vm->console_fd = cp[0];
     vm->pid = pid;
+    vm->starttime = hv_proc_starttime(pid);
     return 0;
 }
 
@@ -282,8 +333,12 @@ static int p_cleanup(const HvConfig *c, HvVm *vm)
 static int p_reap_stale(const HvConfig *c, const ShJsonValue *meta)
 {
     (void)c;
+    /* Only the same process (pid plus start time) that this backend started:
+     * after a reboot the pid may be anyone's. */
     int pid = sh_json_as_int(sh_json_get(meta, "pid"), 0);
-    int killed = pid > 0 && kill(-pid, SIGKILL) == 0;
+    double st = sh_json_as_double(sh_json_get(meta, "starttime"), 0);
+    int killed = pid > 0 && st > 0 && (double)hv_proc_starttime(pid) == st &&
+                 kill(-pid, SIGKILL) == 0;
     const char *root = hv_json_str(meta, "root");
     if (root) hv_rmtree(root);
     return killed;
@@ -296,6 +351,7 @@ static int p_meta_json(HvVm *vm, ShJsonWriter *w)
     sh_json_write_kv_string(w, "run_id", vm->spec.run_id);
     sh_json_write_kv_string(w, "root", vm->root);
     sh_json_write_kv_int(w, "pid", vm->pid);
+    sh_json_write_kv_int(w, "starttime", (int64_t)vm->starttime);
     return sh_json_write_object_end(w);
 }
 
@@ -304,6 +360,7 @@ static const HvBackend PROC = {
     .binary_supported = p_binary_supported,
     .drive_from_tree = p_drive_from_tree,
     .prepare = p_prepare,
+    .disk_extract = p_disk_extract,
     .host_listen_path = p_host_listen_path,
     .prepare_listener = p_prepare_listener,
     .start = p_start,
