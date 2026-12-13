@@ -163,6 +163,7 @@ typedef struct {
      * exit; docs/qualification.md H8). 0 = off. */
     int test_guest_exit_s;
     char hypervisor[64];              /* probed at startup, for reporting ("kvm (x86_64)") */
+    char deprecated[512];             /* deprecated config keys seen, for a startup warning */
 } HvConfig;
 
 int hv_config_load(HvConfig *c, const char *path, HvErr *e);

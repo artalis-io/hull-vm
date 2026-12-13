@@ -47,21 +47,51 @@ Trust (`/etc/hull-vm/trust.json`, root-owned):
 Policy (`/etc/hull-vm/policy.json`): `default_grant_ttl_s`, `max_grant_ttl_s`, `deny_hosts`,
 `allow_input`, `max_input_bytes`. Both files are re-read for every decision.
 
-Runner config (`/etc/hull-vm/runner.json`, read at start). Resource keys and their defaults:
+Runner config (`/etc/hull-vm/runner.json`, read at start). Unknown keys are refused. Each
+backend, confinement and disk format has its own object
+(docs/architecture.md):
+
+```json
+"vm": {
+  "backend": "firecracker", "isolation": "jailer",
+  "kernel": "...", "rootfs": "...", "build_rootfs": "...",
+  "vcpus": 1, "mem_mib": 512, "build_vcpus": 2, "build_mem_mib": 2048, "data_mib": 256,
+  "boot_timeout_s": 60, "build_timeout_s": 300, "stop_grace_s": 5, "max_log_mib": 16,
+  "firecracker": { "binary": "/usr/local/lib/hull-vm/firecracker" },
+  "jailer": { "binary": "/usr/local/lib/hull-vm/jailer", "base": "/srv/hull-vm/jail",
+              "uid_base": 64000, "uid_count": 1000, "args": ["--cgroup-version", "2"],
+              "cgroups": "auto", "mem_overhead_mib": 128, "pids_max": 256 },
+  "ext4": { "mkfs": "/usr/sbin/mkfs.ext4", "debugfs": "/usr/sbin/debugfs" }
+}
+```
+
+Earlier versions used flat keys: `vm.firecracker` and `vm.jailer` as paths, `jail_base`,
+`jail_uid_base`, `jail_uid_count`, `jailer_args`, `cgroups`, `mem_overhead_mib`, `pids_max`,
+`mkfs` and `debugfs`. They are still read for now, and the runner names each one it finds in a
+startup warning ("deprecated configuration keys").
+
+`vm.jailer.args` takes only `--cgroup-version`, `--cgroup`, `--resource-limit` and `--netns`.
+The runner sets the jailer's other flags itself and watches the pid it forked.
+
+Resource keys and their defaults:
 
 | key | default | what it bounds |
 | --- | --- | --- |
-| `vm.cgroups` | `"auto"` | `auto`: each VM gets `hull-vm-runner.service/vms/<run>` (the unit is `Delegate=yes`, `DelegateSubgroup=runner`, systemd 254+ recommended); the runner refuses to start if that fails. `off`: no per-VM cgroup |
-| `vm.mem_overhead_mib` | 128 | `memory.max` = guest memory + this (the VMM's own) |
-| `vm.pids_max` | 256 | `pids.max` per VM; `cpu.max` is the vCPU count |
+| `vm.jailer.cgroups` | `"auto"` | `auto`: each VM gets `hull-vm-runner.service/vms/<run>` (the unit is `Delegate=yes`, `DelegateSubgroup=runner`, systemd 254+ recommended); the runner refuses to start if that fails. `off`: no per-VM cgroup |
+| `vm.jailer.mem_overhead_mib` | 128 | `memory.max` = guest memory + this (the VMM's own) |
+| `vm.jailer.pids_max` | 256 | `pids.max` per VM; `cpu.max` is the vCPU count |
+| `vm.jailer.uid_count` | 1000 | VMs at once (one uid each) |
 | `vm.max_log_mib` | 16 | a run's (or build's) log; rotated once, so at most twice this |
-| `limits.max_runs` | 64 | active runs on the host |
+| `limits.max_runs` | 64 | VMs on the host: active runs and builds in flight |
 | `limits.max_runs_per_user` | 4 | active runs per user |
 | `limits.max_builds_per_user` | 1 | source builds in flight per user |
 | `limits.max_stages_per_user` | 64 | staged reviews per user (they expire after an hour; their bytes are capped by the next row) |
 | `limits.max_stage_mib_per_user` | 2048 | bytes in those staged reviews |
 | `limits.run_retention_hours` | 168 | ended runs (state, log) are deleted after this |
 | `limits.max_ended_runs_per_user` | 50 | ended runs kept in memory per user |
+
+Per-VM memory, CPU and pids limits are enforced only with `"isolation": "jailer"` and cgroups.
+Otherwise the runner says so at startup.
 
 Refusals carry `code` 8 (`busy`) and a `reason` starting with `quota_`. Expired stages, builds
 and runs are collected every minute.

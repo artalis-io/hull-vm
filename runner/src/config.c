@@ -6,11 +6,15 @@
  *
  *   { "mode": "system" | "dev", "state_dir", "socket", "socket_group",
  *     "trust_file", "policy_file", "hull", "hull_sha256", "helper_user",
- *     "vm": { "backend": "firecracker" | "process", "firecracker", "jailer",
- *             "kernel", "rootfs", "build_rootfs", "isolation": "jailer" | "none",
- *             "jail_base", "jail_uid_base", "jail_uid_count", "jailer_args": [..],
- *             "vcpus", "mem_mib", "build_vcpus", "build_mem_mib", "data_mib",
- *             "mkfs", "debugfs", "boot_timeout_s", "build_timeout_s", "stop_grace_s" },
+ *     "vm": { "backend": "firecracker" | "process", "isolation": "jailer" | "none",
+ *             "kernel", "rootfs", "build_rootfs", "vcpus", "mem_mib", "build_vcpus",
+ *             "build_mem_mib", "data_mib", "boot_timeout_s", "build_timeout_s",
+ *             "stop_grace_s", "max_log_mib",
+ *             "firecracker": { "binary" },
+ *             "jailer": { "binary", "base", "uid_base", "uid_count", "args": [..],
+ *                         "cgroups", "mem_overhead_mib", "pids_max" },
+ *             "ext4": { "mkfs", "debugfs" } },
+ *     (the flat keys of earlier releases are still read: see docs/runbook.md)
  *     "broker": { "resolve_overrides": { "name": "addr:port" },
  *                 "allow_private_destinations": false, "max_connections_per_run": 64,
  *                 "client_hello_timeout_s": 10, "connect_timeout_s": 10 } }
@@ -168,6 +172,49 @@ static void defaults(HvConfig *c)
     c->broker.connect_timeout_s = 10;
 }
 
+static void deprecated(HvConfig *c, const char *what)
+{
+    size_t l = strlen(c->deprecated);
+    if (l + strlen(what) + 3 >= sizeof c->deprecated) return;
+    snprintf(c->deprecated + l, sizeof c->deprecated - l, "%s%s", l ? "; " : "", what);
+}
+
+/* Only flags that leave the runner's own jailer contract intact: it sets
+ * --id/--exec-file/--uid/--gid/--chroot-base-dir and --parent-cgroup, and
+ * watches the pid it forked, so --daemonize and --new-pid-ns would make it
+ * watch the wrong process. */
+static int parse_jailer_args(HvConfig *c, const ShJsonValue *ja, HvErr *e)
+{
+    if (sh_json_type(ja) != SH_JSON_ARRAY || sh_json_array_len(ja) > 16) {
+        hv_err_set(e, HV_USAGE, "bad_value", "vm.jailer.args must be a list of <= 16 strings");
+        return -1;
+    }
+    for (int i = 0; i < c->vm.jailer_argc; i++) free(c->vm.jailer_args[i]);
+    c->vm.jailer_argc = 0;
+    for (size_t i = 0; i < sh_json_array_len(ja); i++) {
+        const ShJsonValue *s = sh_json_array_get(ja, i);
+        if (sh_json_type(s) != SH_JSON_STRING) {
+            hv_err_set(e, HV_USAGE, "bad_value", "vm.jailer.args must be strings");
+            return -1;
+        }
+        const char *ja_s = sh_json_as_string(s, "");
+        if (!strncmp(ja_s, "--", 2)) {
+            static const char *const ok[] = {"--cgroup-version", "--cgroup", "--resource-limit",
+                                             "--netns", NULL};
+            int found = 0;
+            for (int k = 0; ok[k]; k++) found |= !strcmp(ja_s, ok[k]);
+            if (!found) {
+                hv_err_set(e, HV_USAGE, "bad_value",
+                           "vm.jailer.args: %s is not allowed (allowed: --cgroup-version, "
+                           "--cgroup, --resource-limit, --netns)", ja_s);
+                return -1;
+            }
+        }
+        c->vm.jailer_args[c->vm.jailer_argc++] = hv_strdup(ja_s);
+    }
+    return 0;
+}
+
 int hv_config_load(HvConfig *c, const char *path, HvErr *e)
 {
     defaults(c);
@@ -181,10 +228,12 @@ int hv_config_load(HvConfig *c, const char *path, HvErr *e)
     int rc = -1;
     static const char *const top[] = {"mode", "state_dir", "socket", "socket_group", "trust_file",
         "policy_file", "hull", "hull_sha256", "helper_user", "vm", "broker", "limits", NULL};
-    static const char *const vmk[] = {"backend", "firecracker", "jailer", "kernel", "rootfs",
-        "build_rootfs", "isolation", "jail_base", "jail_uid_base", "jail_uid_count", "max_log_mib", "cgroups", "mem_overhead_mib", "pids_max",
-        "jailer_args", "vcpus", "mem_mib", "build_vcpus", "build_mem_mib", "data_mib", "mkfs",
-        "debugfs", "boot_timeout_s", "build_timeout_s", "stop_grace_s", NULL};
+    static const char *const vmk[] = {"backend", "firecracker", "jailer", "ext4", "kernel",
+        "rootfs", "build_rootfs", "isolation", "max_log_mib", "vcpus", "mem_mib", "build_vcpus",
+        "build_mem_mib", "data_mib", "boot_timeout_s", "build_timeout_s", "stop_grace_s",
+        /* deprecated flat keys, still read */
+        "jail_base", "jail_uid_base", "jail_uid_count", "cgroups", "mem_overhead_mib", "pids_max",
+        "jailer_args", "mkfs", "debugfs", NULL};
     static const char *const brk[] = {"resolve_overrides", "allow_private_destinations",
         "max_connections_per_run", "client_hello_timeout_s", "connect_timeout_s", NULL};
     if (known(root, top, "runner.json", e) != 0) goto out;
@@ -211,17 +260,10 @@ int hv_config_load(HvConfig *c, const char *path, HvErr *e)
         }
         if (known(vm, vmk, "vm", e) ||
             get_str(vm, "backend", c->vm.backend, sizeof c->vm.backend, e) ||
-            get_str(vm, "firecracker", c->vm.firecracker, sizeof c->vm.firecracker, e) ||
-            get_str(vm, "jailer", c->vm.jailer, sizeof c->vm.jailer, e) ||
             get_str(vm, "kernel", c->vm.kernel, sizeof c->vm.kernel, e) ||
             get_str(vm, "rootfs", c->vm.rootfs, sizeof c->vm.rootfs, e) ||
             get_str(vm, "build_rootfs", c->vm.build_rootfs, sizeof c->vm.build_rootfs, e) ||
             get_str(vm, "isolation", c->vm.isolation, sizeof c->vm.isolation, e) ||
-            get_str(vm, "jail_base", c->vm.jail_base, sizeof c->vm.jail_base, e) ||
-            get_str(vm, "mkfs", c->vm.mkfs, sizeof c->vm.mkfs, e) ||
-            get_str(vm, "debugfs", c->vm.debugfs, sizeof c->vm.debugfs, e) ||
-            get_int(vm, "jail_uid_base", &c->vm.jail_uid_base, 1000, 2000000000, e) ||
-            get_int(vm, "jail_uid_count", &c->vm.jail_uid_count, 1, 100000, e) ||
             get_int(vm, "vcpus", &c->vm.vcpus, 1, 32, e) ||
             get_int(vm, "mem_mib", &c->vm.mem_mib, 128, 65536, e) ||
             get_int(vm, "build_vcpus", &c->vm.build_vcpus, 1, 32, e) ||
@@ -230,46 +272,73 @@ int hv_config_load(HvConfig *c, const char *path, HvErr *e)
             get_int(vm, "boot_timeout_s", &c->vm.boot_timeout_s, 5, 600, e) ||
             get_int(vm, "build_timeout_s", &c->vm.build_timeout_s, 30, 570, e) ||
             get_int(vm, "stop_grace_s", &c->vm.stop_grace_s, 1, 120, e) ||
-            get_int(vm, "max_log_mib", &c->vm.max_log_mib, 1, 1024, e) ||
+            get_int(vm, "max_log_mib", &c->vm.max_log_mib, 1, 1024, e))
+            goto out;
+        /* Each backend, confinement and disk format has its own object
+         * (docs/runbook.md "Configuration"). The flat keys of earlier releases
+         * are still read, and named in a startup warning. */
+        const ShJsonValue *fc = sh_json_get(vm, "firecracker"), *jl = sh_json_get(vm, "jailer"),
+                          *x4 = sh_json_get(vm, "ext4");
+        static const char *const fck[] = {"binary", NULL};
+        static const char *const jlk[] = {"binary", "base", "uid_base", "uid_count", "args",
+                                          "cgroups", "mem_overhead_mib", "pids_max", NULL};
+        static const char *const x4k[] = {"mkfs", "debugfs", NULL};
+        if (fc && sh_json_type(fc) == SH_JSON_OBJECT) {
+            if (known(fc, fck, "vm.firecracker", e) ||
+                get_str(fc, "binary", c->vm.firecracker, sizeof c->vm.firecracker, e))
+                goto out;
+        } else if (fc) {
+            if (get_str(vm, "firecracker", c->vm.firecracker, sizeof c->vm.firecracker, e)) goto out;
+            deprecated(c, "vm.firecracker (a path): use vm.firecracker.binary");
+        }
+        const ShJsonValue *jargs = NULL;
+        if (jl && sh_json_type(jl) == SH_JSON_OBJECT) {
+            if (known(jl, jlk, "vm.jailer", e) ||
+                get_str(jl, "binary", c->vm.jailer, sizeof c->vm.jailer, e) ||
+                get_str(jl, "base", c->vm.jail_base, sizeof c->vm.jail_base, e) ||
+                get_int(jl, "uid_base", &c->vm.jail_uid_base, 1000, 2000000000, e) ||
+                get_int(jl, "uid_count", &c->vm.jail_uid_count, 1, 100000, e) ||
+                get_str(jl, "cgroups", c->vm.cgroups, sizeof c->vm.cgroups, e) ||
+                get_int(jl, "mem_overhead_mib", &c->vm.mem_overhead_mib, 32, 4096, e) ||
+                get_int(jl, "pids_max", &c->vm.pids_max, 16, 65536, e))
+                goto out;
+            jargs = sh_json_get(jl, "args");
+        } else if (jl) {
+            if (get_str(vm, "jailer", c->vm.jailer, sizeof c->vm.jailer, e)) goto out;
+            deprecated(c, "vm.jailer (a path): use vm.jailer.binary");
+        }
+        if (x4) {
+            if (sh_json_type(x4) != SH_JSON_OBJECT || known(x4, x4k, "vm.ext4", e) ||
+                get_str(x4, "mkfs", c->vm.mkfs, sizeof c->vm.mkfs, e) ||
+                get_str(x4, "debugfs", c->vm.debugfs, sizeof c->vm.debugfs, e)) {
+                if (!e->code) hv_err_set(e, HV_USAGE, "bad_value", "vm.ext4 must be an object");
+                goto out;
+            }
+        }
+        /* Earlier flat keys. */
+        static const struct { const char *key, *instead; } old[] = {
+            {"jail_base", "vm.jailer.base"}, {"jail_uid_base", "vm.jailer.uid_base"},
+            {"jail_uid_count", "vm.jailer.uid_count"}, {"jailer_args", "vm.jailer.args"},
+            {"cgroups", "vm.jailer.cgroups"}, {"mem_overhead_mib", "vm.jailer.mem_overhead_mib"},
+            {"pids_max", "vm.jailer.pids_max"}, {"mkfs", "vm.ext4.mkfs"},
+            {"debugfs", "vm.ext4.debugfs"}, {NULL, NULL}};
+        for (int i = 0; old[i].key; i++) {
+            if (!sh_json_get(vm, old[i].key)) continue;
+            char msg[96];
+            snprintf(msg, sizeof msg, "vm.%s: use %s", old[i].key, old[i].instead);
+            deprecated(c, msg);
+        }
+        if (get_str(vm, "jail_base", c->vm.jail_base, sizeof c->vm.jail_base, e) ||
+            get_str(vm, "mkfs", c->vm.mkfs, sizeof c->vm.mkfs, e) ||
+            get_str(vm, "debugfs", c->vm.debugfs, sizeof c->vm.debugfs, e) ||
+            get_int(vm, "jail_uid_base", &c->vm.jail_uid_base, 1000, 2000000000, e) ||
+            get_int(vm, "jail_uid_count", &c->vm.jail_uid_count, 1, 100000, e) ||
             get_int(vm, "mem_overhead_mib", &c->vm.mem_overhead_mib, 32, 4096, e) ||
             get_int(vm, "pids_max", &c->vm.pids_max, 16, 65536, e) ||
             get_str(vm, "cgroups", c->vm.cgroups, sizeof c->vm.cgroups, e))
             goto out;
-        const ShJsonValue *ja = sh_json_get(vm, "jailer_args");
-        if (ja) {
-            if (sh_json_type(ja) != SH_JSON_ARRAY || sh_json_array_len(ja) > 16) {
-                hv_err_set(e, HV_USAGE, "bad_value", "vm.jailer_args must be a list of <= 16 strings");
-                goto out;
-            }
-            for (int i = 0; i < c->vm.jailer_argc; i++) free(c->vm.jailer_args[i]);
-            c->vm.jailer_argc = 0;
-            for (size_t i = 0; i < sh_json_array_len(ja); i++) {
-                const ShJsonValue *s = sh_json_array_get(ja, i);
-                if (sh_json_type(s) != SH_JSON_STRING) {
-                    hv_err_set(e, HV_USAGE, "bad_value", "vm.jailer_args must be strings");
-                    goto out;
-                }
-                /* Only flags that leave the runner's own jailer contract intact:
-                 * it sets --id/--exec-file/--uid/--gid/--chroot-base-dir and
-                 * --parent-cgroup, and watches the pid it forked, so
-                 * --daemonize and --new-pid-ns would make it watch the wrong
-                 * process. */
-                const char *ja_s = sh_json_as_string(s, "");
-                if (!strncmp(ja_s, "--", 2)) {
-                    static const char *const ok[] = {"--cgroup-version", "--cgroup",
-                                                     "--resource-limit", "--netns", NULL};
-                    int found = 0;
-                    for (int k = 0; ok[k]; k++) found |= !strcmp(ja_s, ok[k]);
-                    if (!found) {
-                        hv_err_set(e, HV_USAGE, "bad_value",
-                                   "vm.jailer_args: %s is not allowed (allowed: --cgroup-version, "
-                                   "--cgroup, --resource-limit, --netns)", ja_s);
-                        goto out;
-                    }
-                }
-                c->vm.jailer_args[c->vm.jailer_argc++] = hv_strdup(ja_s);
-            }
-        }
+        if (!jargs) jargs = sh_json_get(vm, "jailer_args");
+        if (jargs && parse_jailer_args(c, jargs, e) != 0) goto out;
     }
     const ShJsonValue *lim = sh_json_get(root, "limits");
     if (lim) {

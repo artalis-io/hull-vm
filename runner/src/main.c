@@ -193,6 +193,9 @@ int main(int argc, char **argv)
     if (!hv_confiner_select(&cfg)->limits_enforced(&cfg))
         hv_log("per-VM memory, CPU and pids limits are NOT enforced by this confinement",
                "\"isolation\":\"%s\",\"cgroups\":\"%s\"", cfg.vm.isolation, cfg.vm.cgroups);
+    if (cfg.deprecated[0])
+        hv_log("deprecated configuration keys (read for now; see docs/runbook.md \"Configuration\")",
+               "\"keys\":\"%s\"", cfg.deprecated);
     if (cfg.test_guest_exit_s)
         hv_log("TEST HOOK: run guests kill their app after a fixed time (qualification only)",
                "\"seconds\":%d", cfg.test_guest_exit_s);

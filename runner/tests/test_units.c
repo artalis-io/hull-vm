@@ -328,4 +328,65 @@ UTEST(files, digest_independent_of_order)
     ASSERT_STRNE(d1, d2);
 }
 
+/* ── runner.json layout ─────────────────────────────────────────────────── */
+
+static int load_cfg(const char *json, HvConfig *c, HvErr *e)
+{
+    char path[] = "/tmp/hv-cfg-XXXXXX";
+    int fd = mkstemp(path);
+    if (fd < 0) return -2;
+    ssize_t w = write(fd, json, strlen(json));
+    close(fd);
+    if (w != (ssize_t)strlen(json)) return -2;
+    memset(c, 0, sizeof *c);
+    int rc = hv_config_load(c, path, e);
+    unlink(path);
+    return rc;
+}
+
+UTEST(config, nested_backend_confinement_and_disk_keys)
+{
+    static HvConfig c;
+    HvErr e = {0};
+    ASSERT_EQ(0, load_cfg("{\"mode\":\"dev\",\"vm\":{\"backend\":\"firecracker\",\"isolation\":\"none\","
+                          "\"firecracker\":{\"binary\":\"/opt/fc\"},"
+                          "\"jailer\":{\"binary\":\"/opt/j\",\"base\":\"/srv/j\",\"uid_base\":70000,"
+                          "\"uid_count\":8,\"args\":[\"--cgroup-version\",\"2\"],\"pids_max\":128},"
+                          "\"ext4\":{\"mkfs\":\"/opt/mkfs\",\"debugfs\":\"/opt/debugfs\"}}}", &c, &e));
+    ASSERT_STREQ("/opt/fc", c.vm.firecracker);
+    ASSERT_STREQ("/opt/j", c.vm.jailer);
+    ASSERT_STREQ("/srv/j", c.vm.jail_base);
+    ASSERT_EQ(70000, c.vm.jail_uid_base);
+    ASSERT_EQ(8, c.vm.jail_uid_count);
+    ASSERT_EQ(128, c.vm.pids_max);
+    ASSERT_EQ(2, c.vm.jailer_argc);
+    ASSERT_STREQ("/opt/debugfs", c.vm.debugfs);
+    ASSERT_STREQ("", c.deprecated);
+}
+
+UTEST(config, flat_keys_still_read_and_named)
+{
+    static HvConfig c;
+    HvErr e = {0};
+    ASSERT_EQ(0, load_cfg("{\"mode\":\"dev\",\"vm\":{\"isolation\":\"none\",\"firecracker\":\"/opt/fc\","
+                          "\"jail_base\":\"/srv/old\",\"debugfs\":\"/opt/d\"}}", &c, &e));
+    ASSERT_STREQ("/opt/fc", c.vm.firecracker);
+    ASSERT_STREQ("/srv/old", c.vm.jail_base);
+    ASSERT_STREQ("/opt/d", c.vm.debugfs);
+    ASSERT_TRUE(strstr(c.deprecated, "vm.firecracker.binary") != NULL);
+    ASSERT_TRUE(strstr(c.deprecated, "vm.jailer.base") != NULL);
+    ASSERT_TRUE(strstr(c.deprecated, "vm.ext4.debugfs") != NULL);
+}
+
+UTEST(config, unknown_nested_key_and_bad_jailer_flag_refused)
+{
+    static HvConfig c;
+    HvErr e = {0};
+    ASSERT_NE(0, load_cfg("{\"mode\":\"dev\",\"vm\":{\"jailer\":{\"bse\":\"/x\"}}}", &c, &e));
+    hv_err_clear(&e);
+    ASSERT_NE(0, load_cfg("{\"mode\":\"dev\",\"vm\":{\"jailer\":{\"args\":[\"--daemonize\"]}}}", &c, &e));
+    ASSERT_TRUE(strstr(e.detail, "--daemonize") != NULL);
+    hv_err_clear(&e);
+}
+
 UTEST_MAIN();
