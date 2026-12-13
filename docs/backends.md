@@ -1,5 +1,8 @@
 # VMM backends
 
+The layering and the contracts every backend must keep are in `docs/architecture.md`. This
+document lists the interface as it is today and the platform assumptions.
+
 The backend vtable (`runner/src/hv.h`, `HvBackend`) holds only what the Firecracker integration
 needs:
 

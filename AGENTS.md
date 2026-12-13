@@ -1,7 +1,8 @@
 # Hull-VM: agent guide
 
 Read `docs/design.md` first. It is the specification. Security boundaries are in
-`docs/security.md`.
+`docs/security.md`. The separation between the runner core and the machine axes (hypervisor,
+VMM, confinement, transport, disk format) is in `docs/architecture.md`.
 
 ## Build and test
 
@@ -24,7 +25,10 @@ runner/tests/e2e_process.sh               # runner end to end without a VM (test
 - **Untrusted input is parsed unprivileged or sealed:** `package.sig` and guest output go to the
   helper uid or the stage worker, never to root code.
 - **New backends implement `HvBackend` only.** Do not move staging, verification, policy, the
-  broker or ingress below it. Record new platform assumptions in `docs/backends.md`.
+  broker or ingress below it. Keep the core free of backend knowledge (`docs/architecture.md`
+  §3: no backend names, paths, preambles or disk tools above the interface). Record new platform
+  assumptions in `docs/backends.md`.
+- **Audits:** `/c-audit` and `/axis-audit` (`.claude/skills/`); reports go to `docs/audits/`.
 - **C:** C11, `-Wall -Wextra -Wshadow -Wformat=2`, clean on clang and gcc. Check every return
   value and bound every buffer. When splicing pre-encoded JSON into an `sh_json` writer use
   `hv_json_splice`, never `sh_json_write_raw` (it adds separators).
