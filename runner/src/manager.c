@@ -1059,6 +1059,7 @@ static void on_probe(int ok, void *ud)
     snprintf(r->url, sizeof r->url, "http://127.0.0.1:%d/", port);
     snprintf(r->status, sizeof r->status, "ready");
     r->ready_at = hv_wall();
+    hv_cgroup_expose(m->c, r->id);
     run_eventf(r, "ready", "\"url\":\"%s\"", r->url);
     run_persist(m, r);
     if (r->launch_reply) {

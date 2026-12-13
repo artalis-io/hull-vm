@@ -180,9 +180,10 @@ left=0; for n in src-tree src.ext4 out.ext4 out-tree; do [ -e "/var/lib/hull-vm/
 [ -n "$BID" ] && [ $left = 0 ] && [ -e "/var/lib/hull-vm/builds/$BID/built" ] && ok "build $BID: intermediates removed, built/ kept" || bad "build intermediates" "$BID"
 
 sec "teardown"
+# Stop first: four live runs are the per-user limit (limits.max_runs_per_user).
+for r in $R1 $R2 $R3 $R4; do hv stop "$r" >> "$LOG"; done
 hvy run "$W/crash" > /dev/null 2>"$W/crash.err"; rc=$?
 [ $rc = 12 ] && grep -q 'boom at startup' "$W/crash.err" && ok "failed startup: rc 12 with the app's own error in the log tail" || bad "failed startup" "rc=$rc"
-for r in $R1 $R2 $R3 $R4; do hv stop "$r" >> "$LOG"; done
 hv logs "$R1" --tail 40 | grep -q 'hull-vm-init: powering off' && ok "stop: guest app got SIGTERM, guest powered off (guest exit path)" || bad "graceful stop"
 [ "$(pgrep -c -x firecracker)" = 0 ] && ok "no VMM left" || bad "VMMs left" "$(pgrep -c -x firecracker)"
 for u in "$U1" "$U2" "$U3" "$U4"; do curl -s --max-time 2 "$u" >/dev/null && bad "listener still up: $u"; done; ok "all loopback listeners closed"

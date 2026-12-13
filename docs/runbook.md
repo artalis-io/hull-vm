@@ -7,8 +7,9 @@
 - Members of group `hull-vm` may use the CLI. `install-system.sh` creates the group.
 - **Build tools:** e2fsprogs ≥ 1.43 (`mkfs.ext4`, `debugfs`), a C compiler, make, curl, git
   (the Keel submodule), jq (the tests).
-- **Images:** docker, used only by `build-images.sh` to assemble root filesystems from the pinned
-  base image as an unprivileged member of `docker`.
+- **Images:** `build-images.sh` assembles the root filesystems from pinned packages with `ar`,
+  `zstd`, `tar`, `readelf` and e2fsprogs, unprivileged. It uses docker (as a member of `docker`)
+  only to compile the kernel and the static init.
 - **CLI build:** Node.js 20+ for the TypeScript type gate (optional).
 - **Network:** the HTTPS origins you grant. Guests have no other route.
 
@@ -57,7 +58,7 @@ Runner config (`/etc/hull-vm/runner.json`, read at start). Resource keys and the
 | `limits.max_runs` | 64 | active runs on the host |
 | `limits.max_runs_per_user` | 4 | active runs per user |
 | `limits.max_builds_per_user` | 1 | source builds in flight per user |
-| `limits.max_stages_per_user` | 16 | staged reviews per user (they expire after an hour) |
+| `limits.max_stages_per_user` | 64 | staged reviews per user (they expire after an hour; their bytes are capped by the next row) |
 | `limits.max_stage_mib_per_user` | 2048 | bytes in those staged reviews |
 | `limits.run_retention_hours` | 168 | ended runs (state, log) are deleted after this |
 | `limits.max_ended_runs_per_user` | 50 | ended runs kept in memory per user |

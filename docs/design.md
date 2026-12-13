@@ -231,7 +231,7 @@ workflow needs network, it becomes a separate build permission granted through
 the same broker.
 
 After approval:
-1. The source is booted in a **build guest**: a separate rootfs with hull, gcc and binutils, and an ephemeral key. It runs Hull's normal workflow there: `hull keygen` → `hull sign-platform` → `hull build --sign`, because `hull build` executes app code.
+1. The source is booted in a **build guest**: a separate rootfs with hull and the link toolchain (the gcc driver, collect2, binutils, glibc's link files; no compiler and no shell), and an ephemeral key. Its init runs Hull's normal workflow there: `hull keygen` → `hull sign-platform` → `hull build --sign`, because `hull build` executes app code.
 2. The runner extracts the output (debugfs as the build's jail uid, while the build still holds that slot).
 3. It checks the ephemeral `package.sig` against the host's copy: `binary_hash` is the built binary's, it names at least one staged source, and every source it names (in `files`, or as a `generated` entry's `source`) has the staged file's hash. Staged files Hull does not embed (tests, package.json) are not required to appear.
 4. The CLI re-signs the package with the developer identity in `@state/dev.key`, so the key stays host-side in the user's process. It first proves its encoding is byte-identical by verifying the guest's ephemeral signatures, using Hull's crypto.
@@ -258,7 +258,7 @@ There is no NIC.
 
 | Device | Contents | Access |
 |---|---|---|
-| `vda` | rootfs: Ubuntu 24.04 base `@sha256:168a88cc…` plus init | ro |
+| `vda` | rootfs: init and glibc, nothing else (see "Images") | ro |
 | `vdb` | package: app, `package.sig`, `signer.pub` | ro |
 | `vdc` | data volume, owned by uid 1000 | rw |
 | `vdd` | input file, bind-mounted at `/data/app/input` | ro, optional |
@@ -274,6 +274,24 @@ Hull's own HTTP client therefore calls the usual URL. This was verified: Hull do
 not refuse loopback resolution.
 
 When the app exits, the guest powers off.
+
+**Images.** The guests carry no distribution. A Hull app is one ELF that needs the
+dynamic loader, `libc.so.6` and `libm.so.6`; Hull itself generates `FROM scratch`
+container images for apps (`hull deploy dockerfile`). So:
+- the **run** rootfs is `/sbin/hull-vm-init` (static), glibc 2.39 and libgcc_s (for
+  thread unwinding), `/etc/{resolv.conf,hosts,hostname,passwd,group,nsswitch.conf}`,
+  and empty mount points: no shell, no coreutils, no package manager;
+- the **build** rootfs adds `hull` and what `hull build` runs, found by tracing a real
+  build: it is compiler-free (it emits its own object file) and execs only `cc`,
+  `collect2`, `ld` and `nm`. The compilers proper (`cc1`, `lto1`) are removed.
+
+The files come from Ubuntu 24.04 packages pinned by version and SHA-256 in
+`guest/images/debs.lock`, fetched from an immutable `snapshot.ubuntu.com` point in
+time and unpacked without dpkg (no maintainer scripts run). `build-images.sh` checks
+that every program the guest runs finds its loader and libraries in the image, makes
+the ext4 with `mkfs.ext4 -d` and root ownership with `debugfs`, with fixed times and
+identifiers. It needs no container for this; one is used only to compile the kernel
+and the static init.
 
 **Host.**
 - The runner runs as root (a systemd unit).
@@ -305,7 +323,7 @@ The runner touches no network configuration at all, since there is no TAP device
 - Firecracker and jailer v1.18.0, SHA-256 checked.
 - CI kernel 6.1.155, SHA-256 `e20e46d0…`.
 - A pinned hull v0.30.3.
-- Rootfs images built with Docker from the pinned digest, by an operator script.
+- Root filesystems built from pinned packages by an operator script (above).
 
 ## 8. HTTPS broker
 
@@ -360,8 +378,8 @@ runner/              hull-vm-runner (C11, Keel + libhull): src/*.c, tests/ (utes
   vendor/keel/       Keel v3.6.0 (submodule, the commit Hull v0.30.3 builds with)
   third_party/hull/  embed.h, sh_json.h, sh_arena.h, mbedTLS headers (Hull v0.30.3)
 guest/init/          hull-vm-init.c (guest PID 1, static)
-guest/build/         hull-vm-build.sh (runs inside the build guest)
-guest/images/        build-images.sh, build-kernel.sh, deps.lock (pins)
+guest/build/         hull-vm-build.c (the build steps; compiled into the init)
+guest/images/        build-images.sh, build-kernel.sh, deps.lock and debs.lock (pins)
 sample/              the TypeScript sample HTTP app
 packaging/           install/uninstall scripts, systemd unit
 docs/                design, runbook, security, backends, permissions, references, qualification
@@ -369,7 +387,7 @@ docs/                design, runbook, security, backends, permissions, reference
 
 ## 11. Hull findings
 
-H1–H8 are listed with evidence in docs/qualification.md. The one that shaped the design, H1, has no
+H1–H9 are listed with evidence in docs/qualification.md. The one that shaped the design, H1, has no
 detached signing. Hull signs only inside `hull build --sign`. hull-vm builds in the guest with an
 ephemeral key; the runner binds that result to the staged sources and binary; the CLI then
 re-signs both layers in the developer's process. Before doing so, it proves its canonical encoder

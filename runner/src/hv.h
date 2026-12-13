@@ -331,6 +331,7 @@ int  hv_cgroup_setup(HvConfig *c, HvErr *e);
 int  hv_cgroup_jailer_args(const HvConfig *c, int mem_mib, int vcpus, char store[4][96],
                            const char **argv, int max);
 void hv_cgroup_remove(const HvConfig *c, const char *run_id);
+void hv_cgroup_expose(const HvConfig *c, const char *run_id);
 
 /* ── capped logs ────────────────────────────────────────────────────────── */
 

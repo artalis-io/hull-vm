@@ -28,18 +28,22 @@
  *
  * build:
  *   /dev/vdb  source (read-only) -> /src,  /dev/vdc  output (rw) -> /out
- *   Runs /usr/local/lib/hull-vm/hull-vm-build.sh as uid 1000, then powers off.
+ *   Runs the build steps (guest/build/hull-vm-build.c, compiled in) as uid
+ *   1000, then powers off.
  *   No vsock, no network: the build guest cannot reach anything.
  *
  * Every line this init writes starts with "hull-vm-init: " on the console,
  * which the runner collects as the run log.
  *
- * Build: cc -static -O2 -o hull-vm-init hull-vm-init.c   (Linux, glibc or musl)
+ * Build: cc -static -O2 -o hull-vm-init hull-vm-init.c   (Linux, glibc or musl;
+ *        it includes ../build/hull-vm-build.c)
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 
 #define _GNU_SOURCE
+#include "../build/hull-vm-build.c"
+
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -335,12 +339,14 @@ static pid_t spawn_build(void)
     signal(SIGALRM, SIG_DFL);
     drop_to(APP_UID, APP_GID);
     if (chdir("/tmp") != 0) _exit(71);
-    char *const argv[] = {"/bin/sh", "/usr/local/lib/hull-vm/hull-vm-build.sh", NULL};
-    char *const envp[] = {"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/tmp/home", "LANG=C.UTF-8",
-                          "SRC=/src", "OUT=/out", "HULL=/usr/local/bin/hull", NULL};
-    execve(argv[0], argv, envp);
-    logf_("exec build script: %s", strerror(errno));
-    _exit(127);
+    /* The build steps are compiled in (guest/build/hull-vm-build.c): the
+     * build image has no shell. */
+    if (clearenv() != 0 || setenv("PATH", "/usr/local/bin:/usr/bin:/bin", 1) != 0 ||
+        setenv("HOME", "/tmp/home", 1) != 0 || setenv("LANG", "C.UTF-8", 1) != 0 ||
+        setenv("SRC", "/src", 1) != 0 || setenv("OUT", "/out", 1) != 0 ||
+        setenv("HULL", "/usr/local/bin/hull", 1) != 0)
+        _exit(71);
+    _exit(hv_build_steps());
 }
 
 static void on_stop(int sig)

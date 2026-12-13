@@ -4,17 +4,22 @@
 # usage: guest/images/build-images.sh OUT_DIR
 #
 # Produces in OUT_DIR:
-#   firecracker, jailer               from the pinned release (SHA-256 checked)
-#   vmlinux                           guest kernel built by build-kernel.sh (Landlock on)
-#   rootfs.ext4                       run guest: base + /sbin/hull-vm-init
-#   build-rootfs.ext4                 build guest: + gcc/binutils/libc6-dev + hull + build script
-#   hull                              the pinned hull (also the runner's verifier)
-#   *.packages, SHA256SUMS            what went in, and the digests of what came out
+#   firecracker, jailer      from the pinned release (SHA-256 checked)
+#   vmlinux                  guest kernel built by build-kernel.sh (Landlock on)
+#   rootfs.ext4              run guest: /sbin/hull-vm-init + glibc, nothing else
+#   build-rootfs.ext4        build guest: the run guest + hull + the link toolchain
+#   hull                     the pinned hull (also the runner's verifier)
+#   *.packages, SHA256SUMS   what went in, and the digests of what came out
 #
-# Needs: curl, sha256sum, docker (only to assemble root filesystems from the
-# pinned base image; ext4 images are made with mkfs.ext4 -d INSIDE a throwaway
-# container so file ownership is root's, as in the base image). Runs as an
-# unprivileged user in the docker group; nothing here needs root on the host.
+# The guests have no distribution (guest/images/debs.lock says why that is
+# enough): the root filesystems are assembled here from pinned, checksummed
+# packages unpacked without dpkg, made into ext4 with mkfs.ext4 -d, and given
+# root ownership with debugfs. No container is involved in that.
+#
+# Needs: curl, sha256sum, ar, zstd, tar, readelf, mkfs.ext4 + debugfs
+# (e2fsprogs >= 1.43), and docker only to compile the kernel and the static
+# init in the pinned base image. Runs as an unprivileged user; nothing here
+# needs root on the host.
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
 set -euo pipefail
@@ -25,7 +30,14 @@ mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd -P)
 # shellcheck source=deps.lock
 . "$here/deps.lock"
 HULL_VERSION=$(cat "$repo/HULL_VERSION")
-tmp=$(mktemp -d); trap 'rm -rf "$tmp"; docker rm -f hvm-img-base hvm-img-build >/dev/null 2>&1 || true' EXIT
+for t in curl sha256sum ar zstd tar readelf mkfs.ext4 debugfs docker; do
+    command -v "$t" >/dev/null || PATH=$PATH:/sbin:/usr/sbin command -v "$t" >/dev/null \
+        || { echo "build-images: needs $t" >&2; exit 1; }
+done
+export PATH=$PATH:/sbin:/usr/sbin
+tmp=$(mktemp -d); trap 'chmod -R u+w "$tmp" 2>/dev/null; rm -rf "$tmp"' EXIT
+# Fixed times and identifiers, so the same inputs give the same image bytes.
+EPOCH=${SOURCE_DATE_EPOCH:-1767225600}   # 2026-01-01T00:00:00Z
 
 fetch() { # url sha256 dest
     curl -fsSL --retry 5 -o "$3.part" "$1"
@@ -41,7 +53,7 @@ rel="$tmp/release-$FIRECRACKER_VERSION-x86_64"
 install -m 0755 "$rel/firecracker-$FIRECRACKER_VERSION-x86_64" "$OUT/firecracker"
 install -m 0755 "$rel/jailer-$FIRECRACKER_VERSION-x86_64" "$OUT/jailer"
 
-echo "== kernel (kernel.org 6.1.155 + Firecracker CI config + Landlock)"
+echo "== kernel"
 "$here/build-kernel.sh" "$OUT"
 
 echo "== hull $HULL_VERSION"
@@ -50,57 +62,120 @@ curl -fsSL https://gethull.dev/install.sh | HULL_VERSION="$HULL_VERSION" HULL_PR
 install -m 0755 "$tmp/hull/hull" "$OUT/hull"
 "$OUT/hull" version
 
-echo "== guest init (static, compiled in the pinned base)"
+echo "== guest init (static, compiled in the pinned base image)"
 mkdir -p "$tmp/init"
-cp "$repo/guest/init/hull-vm-init.c" "$tmp/init/"
-docker run --rm --network=bridge -v "$tmp/init:/w" "$BASE_IMAGE" bash -euc '
+docker run --rm --network=bridge -v "$repo/guest:/g:ro" -v "$tmp/init:/w" "$BASE_IMAGE" bash -euc '
   export DEBIAN_FRONTEND=noninteractive
   apt-get update -qq && apt-get install -y -qq --no-install-recommends gcc libc6-dev >/dev/null
-  gcc -static -O2 -Wall -Wextra -o /w/hull-vm-init /w/hull-vm-init.c
+  gcc -static -O2 -Wall -Wextra -Werror -o /w/hull-vm-init /g/init/hull-vm-init.c
   chown '"$(id -u):$(id -g)"' /w/hull-vm-init'
 
-echo "== run rootfs"
-docker rm -f hvm-img-base >/dev/null 2>&1 || true
-docker create --name hvm-img-base "$BASE_IMAGE" /bin/true >/dev/null
-docker export hvm-img-base > "$tmp/base.tar"
-echo "== build rootfs (gcc/binutils from the signed Ubuntu archive)"
-docker rm -f hvm-img-build >/dev/null 2>&1 || true
-docker run --name hvm-img-build "$BASE_IMAGE" bash -euc "
-  export DEBIAN_FRONTEND=noninteractive
-  apt-get update -qq && apt-get install -y -qq --no-install-recommends $BUILD_PACKAGES >/dev/null
-  apt-get clean && rm -rf /var/lib/apt/lists/*
-  dpkg-query -W -f='\${Package} \${Version}\n' > /build-rootfs.packages"
-docker export hvm-img-build > "$tmp/build.tar"
-cp "$repo/guest/build/hull-vm-build.sh" "$tmp/hull-vm-build.sh"
-cp "$tmp/hull/hull" "$tmp/hull-bin"
+echo "== packages ($UBUNTU_SNAPSHOT)"
+mkdir -p "$tmp/debs"
+: > "$tmp/run.packages"; : > "$tmp/build.packages"
+while read -r img pkg ver sha path; do
+    case "$img" in run|build) ;; *) continue ;; esac
+    fetch "$UBUNTU_SNAPSHOT/$path" "$sha" "$tmp/debs/$pkg.deb"
+    echo "$pkg $ver $sha" >> "$tmp/build.packages"
+    [ "$img" = run ] && echo "$pkg $ver $sha" >> "$tmp/run.packages"
+done < "$here/debs.lock"
 
-# Assemble both images as root inside a throwaway container, so ownership and
-# modes are the base image's. The run image gets the guest's resolver (every
-# name -> the guest-local egress forwarder) and a marked /etc/hosts.
-docker run --rm -v "$tmp:/w" -v "$OUT:/out" "$BASE_IMAGE" bash -euc '
-  export DEBIAN_FRONTEND=noninteractive
-  apt-get update -qq && apt-get install -y -qq --no-install-recommends e2fsprogs >/dev/null
-  mk() { # tar image size_mib extra...
-    d=$(mktemp -d); tar -xpf "$1" -C "$d"
-    rm -f "$d/.dockerenv"; mkdir -p "$d/proc" "$d/sys" "$d/dev" "$d/tmp" "$d/run" "$d/pkg" "$d/data" "$d/src" "$d/out"
-    install -m 0755 -o 0 -g 0 /w/init/hull-vm-init "$d/sbin/hull-vm-init"
+unpack() { # deb dir: the data member only (no maintainer scripts run), minus usr/share
+    local m; m=$(ar t "$1" | grep '^data\.tar') || { echo "no data member in $1" >&2; exit 1; }
+    case "$m" in
+        data.tar.zst) ar p "$1" "$m" | zstd -dcq ;;
+        data.tar.xz)  ar p "$1" "$m" | xz -dc ;;
+        *) echo "unsupported $m in $1" >&2; exit 1 ;;
+    esac | tar -x -p --keep-directory-symlink -C "$2" --exclude='./usr/share' --exclude='./usr/share/*'
+}
+
+skeleton() { # dir
+    local d=$1
+    mkdir -p "$d"/usr/{bin,sbin,lib,lib64} "$d"/etc
+    ln -s usr/bin "$d/bin"; ln -s usr/sbin "$d/sbin"; ln -s usr/lib "$d/lib"; ln -s usr/lib64 "$d/lib64"
+    mkdir -p "$d"/{proc,sys,dev,tmp,run,pkg,data,src,out}
+    install -m 0755 "$tmp/init/hull-vm-init" "$d/usr/sbin/hull-vm-init"
+    # The guest's resolver: every name -> the guest-local egress forwarder.
     printf "nameserver 127.0.0.1\noptions ndots:0 attempts:2 timeout:2\n" > "$d/etc/resolv.conf"
     printf "127.0.0.1 localhost\n# hull-vm guest: this is the guest image, not the host\n" > "$d/etc/hosts"
     echo hull-vm-guest > "$d/etc/hostname"
-    if [ "$4" = build ]; then
-      install -m 0755 -o 0 -g 0 /w/hull-bin "$d/usr/local/bin/hull"
-      mkdir -p "$d/usr/local/lib/hull-vm"
-      install -m 0755 -o 0 -g 0 /w/hull-vm-build.sh "$d/usr/local/lib/hull-vm/hull-vm-build.sh"
-      cp "$d/build-rootfs.packages" /out/build-rootfs.packages
-    fi
-    truncate -s "$3M" "$2"
-    mkfs.ext4 -q -F -L rootfs -d "$d" "$2"
-    chown '"$(id -u):$(id -g)"' "$2"; rm -rf "$d"
-  }
-  mk /w/base.tar /out/rootfs.ext4 512 run
-  mk /w/build.tar /out/build-rootfs.ext4 2048 build
-  chown '"$(id -u):$(id -g)"' /out/build-rootfs.packages'
-docker run --rm "$BASE_IMAGE" dpkg-query -W -f='${Package} ${Version}\n' > "$OUT/rootfs.packages"
+    printf "root:x:0:0::/:/nonexistent\napp:x:1000:1000::/data/home:/nonexistent\nnobody:x:65534:65534::/nonexistent:/nonexistent\n" > "$d/etc/passwd"
+    printf "root:x:0:\napp:x:1000:\nnogroup:x:65534:\n" > "$d/etc/group"
+    printf "passwd: files\ngroup: files\nhosts: files dns\n" > "$d/etc/nsswitch.conf"
+}
+
+# Every program the guest runs must find its loader and libraries in the image.
+closure() { # root file...
+    local root=$1; shift
+    local queue=("$@") seen=" " f n lib found missing=0
+    while [ ${#queue[@]} -gt 0 ]; do
+        f=${queue[0]}; queue=("${queue[@]:1}")
+        case "$seen" in *" $f "*) continue ;; esac; seen="$seen$f "
+        [ -e "$root$f" ] || { echo "  missing in image: $f" >&2; missing=1; continue; }
+        n=$(readelf -l "$root$f" 2>/dev/null | sed -n 's/.*Requesting program interpreter: \(.*\)]/\1/p')
+        [ -n "$n" ] && queue+=("$n")
+        for lib in $(readelf -d "$root$f" 2>/dev/null | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'); do
+            found=""
+            for dir in /usr/lib/x86_64-linux-gnu /usr/lib64 /usr/lib; do
+                [ -e "$root$dir/$lib" ] && { found=$dir/$lib; break; }
+            done
+            if [ -n "$found" ]; then queue+=("$found"); else echo "  $f needs $lib: not in the image" >&2; missing=1; fi
+        done
+    done
+    return $missing
+}
+
+mkimage() { # dir out.ext4 size_mib
+    find "$1" -exec touch -h -d "@$EPOCH" {} +
+    rm -f "$2"; truncate -s "$3M" "$2"
+    E2FSPROGS_FAKE_TIME=$EPOCH mkfs.ext4 -q -F -L rootfs -U 6c0e4f0e-4f6b-4b52-9a63-68756c6c766d \
+        -E root_owner=0:0,hash_seed=6c0e4f0e-4f6b-4b52-9a63-68756c6c766d -d "$1" "$2"
+    # mkfs.ext4 -d copies the builder's uid/gid; everything in a guest image is root's.
+    ( cd "$1" && find . -mindepth 1 | sed 's|^\.||' | LC_ALL=C sort ) \
+        | awk '{print "sif \"" $0 "\" uid 0"; print "sif \"" $0 "\" gid 0"}' > "$tmp/own.cmds"
+    E2FSPROGS_FAKE_TIME=$EPOCH debugfs -w -f "$tmp/own.cmds" "$2" >/dev/null 2>"$tmp/own.err"
+    if grep -v '^debugfs' "$tmp/own.err" | grep -q .; then cat "$tmp/own.err" >&2; exit 1; fi
+    e2fsck -fn "$2" >/dev/null || { echo "e2fsck failed on $2" >&2; exit 1; }
+    local p
+    for p in / /usr/sbin/hull-vm-init /usr/lib/x86_64-linux-gnu/libc.so.6 /etc/passwd; do
+        debugfs -R "stat \"$p\"" "$2" 2>/dev/null | grep -Eq 'User: +0 +Group: +0' \
+            || { echo "$p in $2 is not root-owned" >&2; exit 1; }
+    done
+}
+
+echo "== run rootfs: init + glibc"
+R=$tmp/run; mkdir -p "$R"; skeleton "$R"
+while read -r pkg _; do unpack "$tmp/debs/$pkg.deb" "$R"; done < "$tmp/run.packages"
+# A Hull app needs what the pinned hull needs (both are built the same way).
+cp "$OUT/hull" "$tmp/probe-hull"
+mkdir -p "$R/.probe"; cp "$tmp/probe-hull" "$R/.probe/hull"
+closure "$R" /.probe/hull /usr/sbin/hull-vm-init || { echo "run rootfs is missing libraries" >&2; exit 1; }
+rm -rf "$R/.probe"
+mkimage "$R" "$OUT/rootfs.ext4" 64
+
+echo "== build rootfs: + hull + the link toolchain (no compiler)"
+B=$tmp/build; mkdir -p "$B"; skeleton "$B"
+while read -r pkg _; do unpack "$tmp/debs/$pkg.deb" "$B"; done < "$tmp/build.packages"
+mkdir -p "$B/usr/local/bin"; install -m 0755 "$OUT/hull" "$B/usr/local/bin/hull"
+# What the Debian alternatives and meta packages would have linked.
+ln -sf x86_64-linux-gnu-gcc-13 "$B/usr/bin/cc"; ln -sf x86_64-linux-gnu-gcc-13 "$B/usr/bin/gcc"
+for t in ld ld.bfd nm strip ar ranlib objcopy objdump readelf; do
+    [ -e "$B/usr/bin/x86_64-linux-gnu-$t" ] && ln -sf "x86_64-linux-gnu-$t" "$B/usr/bin/$t"
+done
+# hull build emits its own object file: the compilers proper are not needed,
+# and are left out rather than shipped unrunnable.
+rm -f "$B"/usr/libexec/gcc/x86_64-linux-gnu/13/{cc1,lto1,cc1plus,cc1obj}
+closure "$B" /usr/local/bin/hull /usr/sbin/hull-vm-init /usr/bin/x86_64-linux-gnu-gcc-13 \
+    /usr/libexec/gcc/x86_64-linux-gnu/13/collect2 /usr/libexec/gcc/x86_64-linux-gnu/13/lto-wrapper \
+    /usr/libexec/gcc/x86_64-linux-gnu/13/liblto_plugin.so \
+    /usr/bin/x86_64-linux-gnu-ld.bfd /usr/bin/x86_64-linux-gnu-nm /usr/bin/x86_64-linux-gnu-strip \
+    || { echo "build rootfs is missing libraries" >&2; exit 1; }
+for f in Scrt1.o crti.o crtn.o libc.so libm.so libc_nonshared.a libpthread.a; do
+    [ -e "$B/usr/lib/x86_64-linux-gnu/$f" ] || { echo "build rootfs lacks $f" >&2; exit 1; }
+done
+mkimage "$B" "$OUT/build-rootfs.ext4" 384
+
+cp "$tmp/run.packages" "$OUT/rootfs.packages"; cp "$tmp/build.packages" "$OUT/build-rootfs.packages"
 chmod 0444 "$OUT/rootfs.ext4" "$OUT/build-rootfs.ext4"
 ( cd "$OUT" && sha256sum firecracker jailer vmlinux hull rootfs.ext4 build-rootfs.ext4 > SHA256SUMS && cat SHA256SUMS )
 echo "== done: $OUT"

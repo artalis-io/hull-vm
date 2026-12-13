@@ -50,7 +50,12 @@ GLUE       := $(BUILD)/keel_tls_mbedtls.o
 MAIN_OBJS  := $(OBJS)
 LIB_OBJS   := $(filter-out $(BUILD)/main.o,$(OBJS))
 
-all: $(BUILD)/hull-vm-runner
+all: $(BUILD)/hull-vm-runner $(BUILD)/hull-vm-build
+
+# The build guest's steps (compiled into the guest init), standalone for the
+# test-only process backend: the same code the build guest runs.
+$(BUILD)/hull-vm-build: ../guest/build/hull-vm-build.c | $(BUILD)
+	$(CC) $(OPT) $(SANFLAGS) -std=c11 $(WARN) -D_GNU_SOURCE -D_DARWIN_C_SOURCE -DHV_BUILD_MAIN -o $@ $<
 
 $(BUILD)/hull-vm-runner: $(MAIN_OBJS) $(GLUE) $(LIBHULL) $(LIBKEEL)
 	$(CC) $(LDFLAGS) $(SANFLAGS) -o $@ $(MAIN_OBJS) $(LIBHULL) $(LIBKEEL) $(GLUE) $(LIBHULL) $(LDLIBS)

@@ -159,7 +159,7 @@ static void defaults(HvConfig *c)
     c->limits.max_runs = 64;
     c->limits.max_runs_per_user = 4;
     c->limits.max_builds_per_user = 1;
-    c->limits.max_stages_per_user = 16;
+    c->limits.max_stages_per_user = 64;
     c->limits.max_stage_mib_per_user = 2048;
     c->limits.run_retention_hours = 168;
     c->limits.max_ended_runs_per_user = 50;

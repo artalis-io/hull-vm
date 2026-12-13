@@ -7,7 +7,7 @@
  *   run    <pkg>/app --hull-p <free port> --hull-b 127.0.0.1 --hull-verify-sig
  *          <pkg>/signer.pub in <data>/app, with package.sig and input/ copied in;
  *          connect(80) dials that port (no preamble).
- *   build  guest/build/hull-vm-build.sh (the script the build guest runs) with
+ *   build  hull-vm-build (guest/build/hull-vm-build.c, the steps the build guest runs) with
  *          SRC / OUT / HULL from the drives and the runner config.
  *
  * Guest-initiated streams (the broker) are not produced: broker tests dial the
@@ -157,14 +157,14 @@ static int p_start(const HvConfig *c, HvVm *vm, HvErr *e)
     if (build) {
         char exe[512];
         snprintf(exe, sizeof exe, "%s", c->exe);
-        /* runner/build/<platform>/hull-vm-runner -> guest/build/hull-vm-build.sh */
-        snprintf(script, sizeof script, "%s/../../../guest/build/hull-vm-build.sh", dirname(exe));
+        /* The build steps the guest init runs, built beside the runner
+         * (guest/build/hull-vm-build.c, -DHV_BUILD_MAIN). */
+        snprintf(script, sizeof script, "%s/hull-vm-build", dirname(exe));
         snprintf(srcv, sizeof srcv, "SRC=%s", drive(vm, "src"));
         snprintf(outv, sizeof outv, "OUT=%s", drive(vm, "out"));
         snprintf(hullv, sizeof hullv, "HULL=%s", c->hull);
-        argv[0] = "/bin/sh";
-        argv[1] = script;
-        argv[2] = NULL;
+        argv[0] = script;
+        argv[1] = NULL;
         envp[0] = "PATH=/usr/bin:/bin:/usr/sbin:/sbin";
         envp[1] = home;
         envp[2] = srcv;

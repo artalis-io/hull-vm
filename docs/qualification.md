@@ -107,6 +107,14 @@ Hull (v0.30.3). To report upstream; none blocks hull-vm:
   tested on KVM only through a test hook, and the process backend covers the runner's side (the
   guest process is killed after `ready`; `e2e_process.sh` "guest exit").
 
+- **H9.** `hull deploy dockerfile` writes `FROM scratch` by default (`--distroless` gives
+  `distroless/static-debian12`), with the app from a default `hull build`. That app is
+  dynamically linked against glibc (`/lib64/ld-linux-x86-64.so.2`, `libc.so.6`, `libm.so.6`), and
+  neither base has them: checked on v0.30.3, the sample in a `FROM scratch` image fails with `exec
+  /app: no such file or directory`. Such images work only for a static build
+  (`--linker=lld-static`). It confirms what hull-vm's run guest carries: the loader and glibc,
+  nothing else.
+
 Firecracker:
 
 - **F1.** A host-initiated vsock connection closed early (the readiness probe) logs `vsock: error
@@ -138,3 +146,16 @@ The log is kept on the qualification host, as above. On the same commit,
 `runner/tests/e2e_process.sh` passed 31/31 on macOS.
 
 "Not verified" above still applies, unchanged.
+
+## Since 63ced59 (not yet re-qualified)
+
+Changed since the qualified commit, so its results do not cover them:
+- per-VM cgroups with limits, capped logs, per-user quotas, periodic GC;
+- the security-review fixes;
+- packages built by a development Hull reported as `dev_hull_build`;
+- guest images without a distribution (docs/design.md §7 "Images"), with the build steps in C.
+
+Development runs of `e2e_kvm.sh` on core-1 (`RESTART=1 HULL_DEV=…`, new images) pass 44/44,
+including the cgroup limits on KVM. This is not a qualification: the tree was not a pushed commit
+cloned fresh. The crash test (`CRASH=1`) still needs the runner to be SIGKILLed, which the
+qualification host's sudo rule does not allow; the script waits for an operator to do it.

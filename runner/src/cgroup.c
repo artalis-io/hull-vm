@@ -90,6 +90,12 @@ int hv_cgroup_setup(HvConfig *c, HvErr *e)
                    strerror(errno));
         return -1;
     }
+    /* The unit's UMask (0077) would make these 0700; limits are not secret,
+     * and systemd's own cgroups are 0755. */
+    if (chmod(leaf, 0755) != 0 || chmod(vms, 0755) != 0) {
+        hv_err_set(e, HV_DEPENDENCY, "cgroup", "cannot set the mode of %s: %s", vms, strerror(errno));
+        return -1;
+    }
     if (enable_controllers(base, e) != 0 || enable_controllers(vms, e) != 0) return -1;
     snprintf(c->cgroup_vms, sizeof c->cgroup_vms, "%s/vms", own + 1);   /* relative to CG_ROOT */
     return 0;
@@ -120,4 +126,14 @@ void hv_cgroup_remove(const HvConfig *c, const char *run_id)
     char p[700];
     snprintf(p, sizeof p, CG_ROOT "/%s/%s", c->cgroup_vms, run_id);
     rmdir(p);
+}
+
+/* A VM's cgroup, made by the jailer under the runner's umask: readable by all,
+ * as above (the limits it holds can be inspected without root). */
+void hv_cgroup_expose(const HvConfig *c, const char *run_id)
+{
+    if (!c->cgroup_vms[0] || !run_id || !*run_id) return;
+    char p[700];
+    snprintf(p, sizeof p, CG_ROOT "/%s/%s", c->cgroup_vms, run_id);
+    (void)chmod(p, 0755);
 }
