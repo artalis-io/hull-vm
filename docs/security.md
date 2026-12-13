@@ -38,8 +38,10 @@ Untrusted input is parsed by unprivileged or sealed processes:
   sealed with libhull (phase-1 pledge, then Landlock/Seatbelt confined to that one tree, no
   exec/fork). It walks by directory fd with `O_NOFOLLOW` and refuses links, devices and FIFOs.
 - **`package.sig` and the package:** checked by Hull's `hull verify`, run as `nobody`.
-- **The build guest's output image:** extracted by `debugfs` running as `nobody`, then staged by
-  the sealed worker.
+- **The build guest's output image:** moved out of the jail and opened `O_NOFOLLOW` (it must be
+  a regular file with one link), then extracted by `debugfs` running as the build's own jail uid,
+  a uid that owns nothing else while the build holds its slot, and staged by the stage worker as
+  the same uid. Intermediates are removed before the slot is released.
 
 The runner itself parses only its own API's JSON (sh_json, with bounded bodies) and the TLS
 ClientHello prefix (`sni.c`, bounds-checked, with tests for every truncation and every inflated
@@ -81,7 +83,21 @@ stream opened under the grant (RST). Run end ends every grant. Grants are never 
 ## Loopback publication
 
 The guest's HTTP service is bound on `127.0.0.1:<ephemeral>` only, and only after readiness. Any
-local user can connect to a loopback port, so the URL is not a credential.
+local user can connect to a loopback port, so the URL is not a credential. The runner relays at most 256
+connections per run, so connections to it cannot exhaust the runner's descriptors.
+
+## Resources
+
+- **Per VM:** a cgroup with `memory.max`, `cpu.max` and `pids.max`, inside the runner's unit, so
+  stopping the unit still stops every VM.
+- **Console:** the VMM writes to a pipe the runner drains into a capped log, never to a file of
+  its own, so a guest printing without end costs at most `2 x vm.max_log_mib` of disk.
+- **Broker:** handshakes and spliced streams together are capped at `broker.max_conns` per run.
+- **Per user:** active runs, builds in flight, staged reviews and their bytes, and stage jobs in
+  flight (2); a stage worker that makes no progress for 30 s is killed, so a stopped worker cannot
+  hold the runner's pool. Brokers resolve names on a pool of their own.
+- **Retention:** stages and builds expire after an hour unless a job is using them; ended runs
+  after `limits.run_retention_hours`.
 
 ## Input file
 

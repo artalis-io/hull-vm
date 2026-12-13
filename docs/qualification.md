@@ -59,11 +59,12 @@ Command: `RESTART=1 runner/tests/e2e_kvm.sh WORK` (see `docs/runbook.md`). **Res
   restart` (a graceful stop) but not killing a root process. The code path (`reap_stale`: pid
   plus `/proc` start time, then jail removal) is exercised only by the process backend.
 - **A guest that exits on its own after it is ready.** Hull v0.30.3 gives an app no way to end
-  its own process. The guest-exit path (app exit → init powers off → VMM exits → teardown) was
+  its own process (H8). The guest-exit path (app exit → init powers off → VMM exits → teardown) was
   exercised through `stop` and through failed startup, which share it.
 - **Resource limits.** The jailer runs with `--cgroup-version 2` and no `--cgroup` limits. A VM
   is bounded by its vCPU and memory configuration, not by cgroup quotas (`vm.jailer_args` takes
-  them).
+  them). Since added: per-VM cgroups with limits, capped logs and per-user quotas (not
+  covered by this run; see "Re-qualification").
 - **Milestones 2 to 4** (Linux ARM64, macOS ARM64, Windows 11 x86-64): not started
   (docs/backends.md).
 
@@ -99,6 +100,12 @@ Hull (v0.30.3). To report upstream; none blocks hull-vm:
   guest kernel from 7.2.15. Needs a root cause in Hull, which should surface the child's error.
 - **H7.** Hull refuses to start an app without Landlock (correct). Firecracker's CI guest kernels
   have none, so the guest kernel is built here (`build-kernel.sh`).
+- **H8.** A Hull app cannot end its own process once it serves. Checked on v0.30.3: a handler
+  that grows a string fails with `InternalError: string too long`, and one that grows the heap
+  fails with `InternalError: out of memory` (QuickJS is capped near 64 MiB RSS). Both become a
+  500 response and the process keeps serving. So a guest exiting on its own after readiness can be
+  tested on KVM only through a test hook, and the process backend covers the runner's side (the
+  guest process is killed after `ready`; `e2e_process.sh` "guest exit").
 
 Firecracker:
 

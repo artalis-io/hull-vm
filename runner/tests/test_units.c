@@ -134,6 +134,19 @@ UTEST(hosts, matching)
     ASSERT_FALSE(hv_valid_hostname("-a.com"));
     ASSERT_FALSE(hv_valid_hostname("a..com"));
     ASSERT_FALSE(hv_valid_hostname("Upper.com"));
+    {   /* fuzz_manifest crash: a pattern longer than the match buffer */
+        char longp[600];
+        memset(longp, 'c', sizeof longp - 1);
+        longp[0] = '*'; longp[1] = '.';
+        longp[sizeof longp - 1] = 0;
+        ASSERT_FALSE(hv_host_matches(longp, "a.example.com"));
+        ASSERT_FALSE(hv_host_matches("example.com", longp + 2));
+    }
+    ASSERT_FALSE(hv_valid_hostname("16843009"));
+    ASSERT_FALSE(hv_valid_hostname("1.2.3.4"));
+    ASSERT_FALSE(hv_valid_hostname("0x7f000001"));
+    ASSERT_FALSE(hv_valid_hostname("example.123"));
+    ASSERT_TRUE(hv_valid_hostname("123.example.com"));
 }
 
 static ShJsonValue *parse(const char *s, SHArena **a) { return hv_json_parse(s, strlen(s), a); }

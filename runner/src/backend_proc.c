@@ -223,7 +223,7 @@ static int p_start(const HvConfig *c, HvVm *vm, HvErr *e)
         if (null >= 0) dup2(null, 0);
         dup2(log, 1);
         dup2(log, 2);
-        for (int fd = 3; fd < 1024; fd++) close(fd);
+        hv_close_from3();
         if (chdir(cwd) != 0) _exit(126);
         sigset_t none;
         sigemptyset(&none);

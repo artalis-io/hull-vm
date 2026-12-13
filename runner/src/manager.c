@@ -164,6 +164,7 @@ typedef struct Stage {
     char *ignored;             /* JSON array */
     char *manifest_text;       /* JSON object (copy of the signed manifest) */
     uint64_t created_ms;
+    int pins;                  /* jobs holding a pointer; GC skips while > 0 */
     struct Stage *next;
 } Stage;
 
@@ -185,6 +186,8 @@ typedef struct Run {
     HvIngress *ingress;
     int slot;
     int torn_down, finalized;
+    int launching;             /* a LaunchJob owns the run until launch_done */
+    int stop_requested;        /* stop arrived while launching */
     uint64_t boot_deadline;
     int64_t probe_timer, kill_timer;
     HvLogSink *sink;
@@ -201,8 +204,11 @@ typedef struct Build {
     char source_stage[32], source_artifact[72];
     HvFileSet files;           /* built package files (incl. package.sig) */
     uint64_t created_ms;
+    int pins;
     struct Build *next;
 } Build;
+
+typedef struct { uid_t uid; int n; } InFlight;
 
 struct HvManager {
     HvConfig *c;
@@ -216,7 +222,9 @@ struct HvManager {
     unsigned char *slots;
     int64_t log_tick;
     int64_t gc_timer;
-    struct { uid_t uid; int n; } building[64];   /* builds in flight, per owner */
+    InFlight building[64];     /* builds in flight, per owner */
+    InFlight staging[64];      /* stage jobs in flight, per owner */
+    KlThreadPool *dns_pool;    /* the brokers' resolver, apart from staging and launches */
 };
 
 static HvManager *g_m;
@@ -269,7 +277,7 @@ static void gc_stages(HvManager *m)
     uint64_t now = hv_now_ms();
     for (Stage **pp = &m->stages; *pp;) {
         Stage *s = *pp;
-        if (now - s->created_ms > STAGE_TTL_MS) {
+        if (now - s->created_ms > STAGE_TTL_MS && s->pins == 0) {
             *pp = s->next;
             stage_free(s);
         } else {
@@ -285,7 +293,7 @@ static void gc_builds(HvManager *m)
     uint64_t now = hv_now_ms();
     for (Build **pp = &m->builds; *pp;) {
         Build *b = *pp;
-        if (now - b->created_ms > STAGE_TTL_MS) {
+        if (now - b->created_ms > STAGE_TTL_MS && b->pins == 0) {
             *pp = b->next;
             hv_rmtree(b->dir);
             hv_files_free(&b->files);
@@ -333,29 +341,33 @@ static int active(const char *status)
 
 static int quota_run(HvManager *m, uid_t uid, HvErr *e);
 
-static int building_count(HvManager *m, uid_t uid)
+static int inflight_count(const InFlight *a, uid_t uid)
 {
     for (int i = 0; i < 64; i++)
-        if (m->building[i].n && m->building[i].uid == uid) return m->building[i].n;
+        if (a[i].n && a[i].uid == uid) return a[i].n;
     return 0;
 }
 
-static int building_add(HvManager *m, uid_t uid, int d)
+static int inflight_add(InFlight *a, uid_t uid, int d)
 {
     for (int i = 0; i < 64; i++)
-        if (m->building[i].n && m->building[i].uid == uid) {
-            m->building[i].n += d;
+        if (a[i].n && a[i].uid == uid) {
+            a[i].n += d;
             return 0;
         }
     if (d <= 0) return 0;
     for (int i = 0; i < 64; i++)
-        if (!m->building[i].n) {
-            m->building[i].uid = uid;
-            m->building[i].n = d;
+        if (!a[i].n) {
+            a[i].uid = uid;
+            a[i].n = d;
             return 0;
         }
     return -1;
 }
+
+#define building_count(m, uid) inflight_count((m)->building, uid)
+#define building_add(m, uid, d) inflight_add((m)->building, uid, d)
+#define MAX_STAGING_PER_USER 2
 
 /* ── JSON views ─────────────────────────────────────────────────────────── */
 
@@ -879,6 +891,7 @@ static void stage_done(void *ud)
 {
     StageJob *j = ud;
     HvManager *m = j->m;
+    inflight_add(m->staging, j->uid, -1);
     if (!j->err.code) {
         int mib = stage_bytes(j->st);
         for (Stage *s = m->stages; s; s = s->next)
@@ -965,6 +978,7 @@ static void teardown(HvManager *m, Run *r, const char *why)
     r->url[0] = 0;
     if (r->vm_started && !r->vm_gone) {
         m->be->kill(&r->vm);
+        if (r->kill_timer >= 0) kl_timer_cancel(m->ev, r->kill_timer);
         r->kill_timer = kl_timer_add(m->ev, 10000, on_kill_timeout, r);
         return;          /* finalize when the child exit is seen */
     }
@@ -1197,6 +1211,9 @@ static void launch_done(void *ud)
     HvManager *m = j->m;
     Run *r = j->r;
     HvErr *e = &j->err;
+    r->launching = 0;
+    if (!e->code && r->stop_requested)
+        hv_err_set(e, HV_REFUSED, "stopped", "the run was stopped during startup");
     if (e->code) {
         fail_launch(m, r, e);
         goto out;
@@ -1235,7 +1252,7 @@ static void launch_done(void *ud)
         goto out;
     }
     /* The broker endpoint exists before the guest boots. */
-    r->broker = hv_broker_new(m->ev, m->pool, m->c, r->id, run_event, r);
+    r->broker = hv_broker_new(m->ev, m->dns_pool, m->c, r->id, run_event, r);
     char bpath[700];
     m->be->host_listen_path(&r->vm, EGRESS_PORT, bpath, sizeof bpath);
     if (!r->broker || hv_broker_listen(r->broker, bpath, e) != 0 ||
@@ -1261,6 +1278,7 @@ static void launch_done(void *ud)
     r->boot_deadline = hv_now_ms() + (uint64_t)m->c->vm.boot_timeout_s * 1000u;
     r->probe_timer = kl_timer_add(m->ev, 300, probe_again, r);
 out:
+    j->st->pins--;
     hv_files_free(&j->files);
     hv_sigreport_free(&j->sig);
     hv_review_free(&j->review);
@@ -1367,7 +1385,12 @@ static void build_extract_work(void *ud)
     HvManager *m = b->m;
     HvErr *e = &b->err;
     char out[800], pkg[900], built[800];
-    /* The output volume is guest-controlled: read it as the helper uid. */
+    /* The output volume is guest-controlled. debugfs parses it, and writes
+     * what it holds, as the build's own jail uid: a uid that owns nothing
+     * else on the host while this build holds its slot (never the shared
+     * helper uid, which other users' verifications use). */
+    uid_t xuid = b->vm.jailed ? b->vm.uid : m->c->helper_uid;
+    gid_t xgid = b->vm.jailed ? b->vm.gid : m->c->helper_gid;
     if (!strcmp(m->be->name, "process")) {
         snprintf(out, sizeof out, "%s", b->vm.drive_paths[1]);
     } else {
@@ -1383,9 +1406,15 @@ static void build_extract_work(void *ud)
             return;
         }
         if (m->c->system) {
-            if (chown(out, m->c->helper_uid, m->c->helper_gid) != 0 ||
-                chown(img, m->c->helper_uid, m->c->helper_gid) != 0) {
-                hv_err_set(e, HV_FAILED, "build_extract", "cannot hand the output to the helper");
+            /* The jail was writable by the VMM: the image must be a regular
+             * file, and never a link root would follow. */
+            int ifd = open(img, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+            struct stat ist;
+            int okimg = ifd >= 0 && fstat(ifd, &ist) == 0 && S_ISREG(ist.st_mode) &&
+                        ist.st_nlink == 1 && fchown(ifd, xuid, xgid) == 0 && fchmod(ifd, 0400) == 0;
+            if (ifd >= 0) close(ifd);
+            if (!okimg || chown(out, xuid, xgid) != 0) {
+                hv_err_set(e, HV_FAILED, "build_extract", "cannot hand the output to the extractor");
                 return;
             }
         }
@@ -1394,7 +1423,7 @@ static void build_extract_work(void *ud)
             if (i == 0) snprintf(cmd, sizeof cmd, "rdump /pkg %s", out);
             else snprintf(cmd, sizeof cmd, "dump /result.json %s/result.json", out);
             const char *argv[] = {m->c->vm.debugfs, "-R", cmd, img, NULL};
-            HvSpawn s = {.argv = argv, .cwd = out, .uid = m->c->helper_uid, .gid = m->c->helper_gid,
+            HvSpawn s = {.argv = argv, .cwd = out, .uid = xuid, .gid = xgid,
                          .drop = m->c->system, .timeout_s = 300, .out_max = 4096, .stdout_fd = -1};
             int st = 0;
             char *o = NULL;
@@ -1424,16 +1453,38 @@ static void build_extract_work(void *ud)
         hv_err_set(e, HV_FAILED, "build_failed", "the build guest reported no result");
         return;
     }
-    if (!strstr(b->result_text, "\"status\":\"ok\"")) {
-        hv_err_set(e, HV_FAILED, "build_failed", "hull build failed in the build guest: %s",
-                   b->result_text);
-        return;
+    /* Guest text: parsed, and only re-encoded JSON reaches the reply. */
+    {
+        SHArena *ra = NULL;
+        ShJsonValue *rv = hv_json_parse(b->result_text, n, &ra);
+        const char *rs = rv && sh_json_type(rv) == SH_JSON_OBJECT ? hv_json_str(rv, "status") : NULL;
+        int ok = rs && !strcmp(rs, "ok");
+        free(b->result_text);
+        b->result_text = NULL;
+        if (rv && sh_json_type(rv) == SH_JSON_OBJECT) {
+            HvJson j;
+            hv_json_init(&j);
+            hv_json_write_value(&j.w, rv);
+            b->result_text = hv_json_take(&j);
+        }
+        if (ra) sh_arena_free(ra);
+        if (!ok) {
+            hv_err_set(e, HV_FAILED, "build_failed", "hull build failed in the build guest");
+            if (b->result_text) {
+                HvBuf x = {0};
+                hv_buf_str(&x, "\"result\":");
+                hv_buf_str(&x, b->result_text);
+                hv_err_extra(e, x.p);
+                hv_buf_free(&x);
+            }
+            return;
+        }
     }
     snprintf(pkg, sizeof pkg, "%s/pkg", out);
     snprintf(built, sizeof built, "%s/built", b->dir);
-    /* The stage worker reads guest output as the helper uid too. */
-    if (hv_copy_in(m->c, pkg, 0, built, m->c->helper_uid, m->c->helper_gid,
-                   m->c->system && m->c->helper_uid != geteuid(), NULL, &b->built, e) != 0)
+    /* The stage worker reads guest output as that uid too. */
+    if (hv_copy_in(m->c, pkg, 0, built, xuid, xgid, m->c->system && xuid != geteuid(), NULL,
+                   &b->built, e) != 0)
         return;
     char sp[900];
     snprintf(sp, sizeof sp, "%s/package.sig", built);
@@ -1445,7 +1496,18 @@ static void build_extract_work(void *ud)
      * exactly the staged sources before a developer key will sign it. */
     SHArena *a = NULL;
     ShJsonValue *sig = hv_json_parse(b->sig_text, n, &a);
-    const char *bh = sig ? hv_json_str(sig, "binary_hash") : NULL;
+    if (!sig || sh_json_type(sig) != SH_JSON_OBJECT) {
+        hv_err_set(e, HV_VERIFY, "build_binding", "package.sig is not a JSON object");
+        goto done;
+    }
+    {
+        HvJson j;           /* the reply carries the re-encoded document */
+        hv_json_init(&j);
+        hv_json_write_value(&j.w, sig);
+        free(b->sig_text);
+        b->sig_text = hv_json_take(&j);
+    }
+    const char *bh = hv_json_str(sig, "binary_hash");
     char app[900], h[65];
     snprintf(app, sizeof app, "%s/app", built);
     if (!bh || hv_sha256_file(app, h, NULL) != 0 || strcasecmp(h, bh)) {
@@ -1453,6 +1515,11 @@ static void build_extract_work(void *ud)
         goto done;
     }
     const ShJsonValue *files = sh_json_get(sig, "files"), *gen = sh_json_get(sig, "generated");
+    if (!files || sh_json_type(files) != SH_JSON_OBJECT || files->u.object_val.count == 0) {
+        hv_err_set(e, HV_VERIFY, "build_binding", "the build signed no source files");
+        goto done;
+    }
+    int named = 0;
     for (size_t i = 0; files && sh_json_type(files) == SH_JSON_OBJECT && i < files->u.object_val.count; i++) {
         const char *name = files->u.object_val.members[i].key;
         const char *want = sh_json_as_string(files->u.object_val.members[i].value, "");
@@ -1461,12 +1528,17 @@ static void build_extract_work(void *ud)
             want = hv_json_str(g, "source");
             if (!want) continue;      /* exists only in the binary */
         }
+        named++;
         int k = hv_files_find(&b->st->files, name);
         if (k < 0 || strcasecmp(b->st->files.f[k].sha256, want)) {
             hv_err_set(e, HV_VERIFY, "build_binding",
                        "the build signed %s with a hash that is not the staged source's", name);
             goto done;
         }
+    }
+    if (named == 0) {
+        hv_err_set(e, HV_VERIFY, "build_binding", "the build signed none of the staged sources");
+        goto done;
     }
 done:
     if (a) sh_arena_free(a);
@@ -1561,6 +1633,7 @@ static void build_fail(BuildJob *b, int keep_dir)
     hv_buf_free(&x);
     build_cleanup_vm(b);
     building_add(b->m, b->uid, -1);
+    b->st->pins--;
     reply_err(b->reply, &b->err);
     hv_logsink_free(b->sink);
     if (!keep_dir) hv_rmtree(b->dir);
@@ -1589,8 +1662,9 @@ static void build_extract_done(void *ud)
 {
     BuildJob *b = ud;
     HvManager *m = b->m;
-    build_cleanup_vm(b);
+    /* Intermediates go while the slot (and so its uid) is still this build's. */
     build_remove_intermediates(b->dir);
+    build_cleanup_vm(b);
     if (b->err.code) {
         build_fail(b, 0);
         return;
@@ -1620,6 +1694,7 @@ static void build_extract_done(void *ud)
     hv_buf_str(&o, "}");
     free(tail);
     building_add(m, b->uid, -1);
+    b->st->pins--;
     reply_finish(b->reply, 200, hv_buf_take(&o));
     hv_logsink_free(b->sink);
     free(b->sig_text);
@@ -1788,6 +1863,7 @@ static void sign_done(void *ud)
 {
     SignJob *j = ud;
     HvManager *m = j->m;
+    j->b->pins--;
     if (j->err.code) {
         stage_free(j->st);
         reply_err(j->reply, &j->err);
@@ -2031,7 +2107,11 @@ static void h_stage(KlHttpRequest *req, KlHttpResponse *res, void *ud)
     }
     gc_stages(m);
     gc_builds(m);
-    if (quota_stage(m, c.uid, &e) != 0) {
+    if (!e.code && inflight_count(m->staging, c.uid) >= MAX_STAGING_PER_USER)
+        hv_err_set(&e, HV_BUSY, "quota_staging", "you have %d reviews being staged; wait for them",
+                   MAX_STAGING_PER_USER);
+    if (e.code || quota_stage(m, c.uid, &e) != 0 || inflight_add(m->staging, c.uid, 1) != 0) {
+        if (!e.code) hv_err_set(&e, HV_BUSY, "busy", "the runner is busy; retry");
         if (a) sh_arena_free(a);
         return respond_err(res, &e);
     }
@@ -2046,12 +2126,14 @@ static void h_stage(KlHttpRequest *req, KlHttpResponse *res, void *ud)
     j->reply = reply_suspend(m->srv, req);
     if (!j->reply) {
         free(j);
+        inflight_add(m->staging, c.uid, -1);
         hv_err_set(&e, HV_FAILED, "suspend", "cannot suspend the request");
         return respond_err(res, &e);
     }
     if (submit(m, stage_work, stage_done, j) != 0) {
         hv_err_set(&j->err, HV_BUSY, "busy", "the runner is busy; retry");
         reply_err(j->reply, &j->err);
+        inflight_add(m->staging, c.uid, -1);
         free(j);
     }
 }
@@ -2098,6 +2180,7 @@ static void h_build(KlHttpRequest *req, KlHttpResponse *res, void *ud)
     BuildJob *b = calloc(1, sizeof *b);
     b->m = m;
     b->st = st;
+    st->pins++;
     b->uid = c.uid;
     b->slot = -1;
     b->timer = -1;
@@ -2117,6 +2200,7 @@ static void h_build(KlHttpRequest *req, KlHttpResponse *res, void *ud)
         hv_err_set(&e, HV_BUSY, "busy", "the runner is busy; retry");
         if (b->reply) reply_err(b->reply, &e); else respond_err(res, &e);
         building_add(m, c.uid, -1);
+        st->pins--;
         hv_logsink_free(b->sink);
         hv_rmtree(b->dir);
         free(b);
@@ -2151,6 +2235,7 @@ static void h_build_sign(KlHttpRequest *req, KlHttpResponse *res, void *ud)
     SignJob *j = calloc(1, sizeof *j);
     j->m = m;
     j->b = b;
+    b->pins++;
     j->uid = c.uid;
     j->sig_text = strndup(ps->u.string_val.str, ps->u.string_val.len);
     sh_arena_free(a);
@@ -2158,6 +2243,7 @@ static void h_build_sign(KlHttpRequest *req, KlHttpResponse *res, void *ud)
     if (!j->reply || submit(m, sign_work, sign_done, j) != 0) {
         hv_err_set(&e, HV_BUSY, "busy", "the runner is busy; retry");
         if (j->reply) reply_err(j->reply, &e); else respond_err(res, &e);
+        b->pins--;
         free(j->sig_text);
         free(j);
     }
@@ -2194,6 +2280,7 @@ static void h_run_create(KlHttpRequest *req, KlHttpResponse *res, void *ud)
     j->m = m;
     j->r = r;
     j->st = st;
+    st->pins++;
     snprintf(j->approved, sizeof j->approved, "%s", approved);
     for (int i = 0; i < st->files.n; i++) {
         if (j->files.n == j->files.cap) {
@@ -2205,8 +2292,11 @@ static void h_run_create(KlHttpRequest *req, KlHttpResponse *res, void *ud)
     }
     run_eventf(r, "launch", "\"artifact\":\"%s\",\"review\":\"%s\"", st->artifact, approved);
     r->launch_reply = reply_suspend(m->srv, req);
+    r->launching = 1;
     if (!r->launch_reply || submit(m, launch_work, launch_done, j) != 0) {
+        r->launching = 0;
         hv_err_set(&e, HV_BUSY, "busy", "the runner is busy; retry");
+        st->pins--;
         hv_files_free(&j->files);
         free(j);
         fail_launch(m, r, &e);
@@ -2469,13 +2559,16 @@ static void h_stop(KlHttpRequest *req, KlHttpResponse *res, void *ud)
         if (r->ingress) hv_ingress_close(r->ingress);
         if (r->broker) hv_broker_close(r->broker);
         r->url[0] = 0;
-        if (r->launch_reply) {
+        if (r->launching) {
+            /* The launch job still owns the run: launch_done unwinds it. */
+            r->stop_requested = 1;
+        } else if (r->launch_reply) {
+            /* Started but never ready: no graceful stop to wait for. */
             hv_err_set(&e, HV_REFUSED, "stopped", "the run was stopped during startup");
             fail_launch(m, r, &e);
-            snprintf(r->status, sizeof r->status, "stopping");
-        }
-        if (r->vm_started && !r->vm_gone) {
+        } else if (r->vm_started && !r->vm_gone) {
             m->be->request_stop(&r->vm);
+            if (r->kill_timer >= 0) kl_timer_cancel(m->ev, r->kill_timer);
             r->kill_timer = kl_timer_add(m->ev, (uint64_t)m->c->vm.stop_grace_s * 1000u,
                                          on_stop_grace, r);
         } else {
@@ -2509,7 +2602,8 @@ static void gc_runs(HvManager *m)
     for (Run **pp = &m->runs; *pp;) {
         Run *r = *pp;
         int drop = 0;
-        if (r->finalized && !r->log_waiters && !r->end_waiters && !r->launch_reply) {
+        if (r->finalized && !r->launching && !r->log_waiters && !r->end_waiters &&
+            !r->launch_reply) {
             if (r->ended_at > 0 && r->ended_at < cutoff) drop = 1;
             int newer = 0;
             for (Run *o = m->runs; o; o = o->next)
@@ -2568,6 +2662,12 @@ HvManager *hv_manager_new(HvConfig *c, const HvBackend *be, KlHttpServer *srv, K
     m->slots = calloc((size_t)c->vm.jail_uid_count, 1);
     m->log_tick = -1;
     m->gc_timer = kl_timer_add(m->ev, 60000, gc_tick, m);
+    KlThreadPoolConfig tpc;
+    memset(&tpc, 0, sizeof tpc);
+    tpc.num_workers = 2;
+    tpc.queue_capacity = 256;
+    m->dns_pool = kl_thread_pool_create(m->ev, &tpc);
+    if (!m->dns_pool) m->dns_pool = pool;
     g_m = m;
     g_cfg_for_build_policy = c;
     ensure_dirs(m);

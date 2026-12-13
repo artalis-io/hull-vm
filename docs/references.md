@@ -49,6 +49,9 @@ suites.
 
 - `cli/lib/display.ts`: `display()` from hscli `lib/display.ts` (AGPL-3.0-or-later).
 - `cli/lib/paths.ts`: adapted from hscli `lib/paths.ts`.
+- `.github/actions/hull/action.yml`: copied from hscli `.github/actions/hull/action.yml` (pinned
+  Hull install from gethull.dev, retried). The CI layout (runner tests on Linux and macOS, a
+  sanitizer job, a short libFuzzer job per target) follows Hull's own `fuzz/` and CI practice.
 - `runner/third_party/hull/`: `embed.h`, `sh_json.h`, `sh_arena.h` and the mbedTLS headers with
   `hull_config.h`, from Hull v0.30.3 (AGPL-3.0-or-later, mbedTLS Apache-2.0).
 - `runner/third_party/utest/utest.h`: from Hull v0.30.3 (public domain).

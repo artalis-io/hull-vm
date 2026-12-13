@@ -21,7 +21,7 @@ else
   PLATFORM := linux-$(subst amd64,x86_64,$(UNAME_M))
 endif
 
-BUILD      := build/$(PLATFORM)
+BUILD      ?= build/$(PLATFORM)
 DEPS       := build/deps/$(HULL_PIN)
 LIBHULL    := $(DEPS)/libhull-$(PLATFORM).a
 KEEL       := vendor/keel
@@ -35,8 +35,9 @@ WARN       := -Wall -Wextra -Wshadow -Wformat=2 -Wno-unused-parameter
 ifneq ($(UNAME_S),Darwin)
   WARN     += -Wno-format-truncation
 endif
-CFLAGS     ?= -O2 -g
-CFLAGS     += -std=c11 $(WARN) -D_GNU_SOURCE -D_DARWIN_C_SOURCE -fstack-protector-strong \
+OPT        ?= -O2 -g
+SANFLAGS   ?=
+CFLAGS     := $(OPT) $(SANFLAGS) -std=c11 $(WARN) -D_GNU_SOURCE -D_DARWIN_C_SOURCE -fstack-protector-strong \
               -D_FORTIFY_SOURCE=2 -fPIE \
               -Isrc -Ithird_party/hull/include -I$(KEEL)/include \
               -Ithird_party/hull/mbedtls/include -Ithird_party/hull/mbedtls \
@@ -52,7 +53,7 @@ LIB_OBJS   := $(filter-out $(BUILD)/main.o,$(OBJS))
 all: $(BUILD)/hull-vm-runner
 
 $(BUILD)/hull-vm-runner: $(MAIN_OBJS) $(GLUE) $(LIBHULL) $(LIBKEEL)
-	$(CC) $(LDFLAGS) -o $@ $(MAIN_OBJS) $(LIBHULL) $(LIBKEEL) $(GLUE) $(LIBHULL) $(LDLIBS)
+	$(CC) $(LDFLAGS) $(SANFLAGS) -o $@ $(MAIN_OBJS) $(LIBHULL) $(LIBKEEL) $(GLUE) $(LIBHULL) $(LDLIBS)
 
 $(BUILD)/%.o: src/%.c src/hv.h | $(BUILD)
 	$(CC) $(CFLAGS) -c -o $@ $<
@@ -88,9 +89,44 @@ test: $(TEST_BINS) $(BUILD)/hull-vm-runner
 	@for t in $(TEST_BINS); do echo "== $$t"; $$t || exit 1; done
 
 $(BUILD)/test_%: tests/test_%.c $(LIB_OBJS) $(GLUE) $(LIBHULL) $(LIBKEEL)
-	$(CC) $(CFLAGS) -Itests -Ithird_party/utest -o $@ $< $(LIB_OBJS) $(LIBHULL) $(LIBKEEL) $(GLUE) $(LIBHULL) $(LDLIBS)
+	$(CC) $(CFLAGS) -Itests -Ithird_party/utest -o $@ $< $(LIB_OBJS) $(LIBHULL) $(LIBKEEL) $(GLUE) $(LIBHULL) $(LDLIBS) $(SANFLAGS)
 
 clean:
 	rm -rf build/$(PLATFORM)
 
 .PHONY: all deps test clean
+
+# ── sanitizers and fuzzing ────────────────────────────────────────────────
+# make asan     the runner + tests with ASan/UBSan (build/<platform>-asan)
+# make fuzz     libFuzzer targets (needs clang with libFuzzer, e.g. Homebrew llvm:
+#               make fuzz FUZZ_CC=/opt/homebrew/opt/llvm@18/bin/clang)
+# make fuzz-run FUZZ_SECONDS=60   run each target for that long
+SAN        := -fsanitize=address,undefined -fno-omit-frame-pointer -fno-sanitize-recover=undefined
+asan:
+	$(MAKE) BUILD=build/$(PLATFORM)-asan OPT="-O1 -g" SANFLAGS="$(SAN)" all test
+
+FUZZ_CC    ?= clang
+FUZZ_BUILD := build/$(PLATFORM)-fuzz
+FUZZERS    := sni frames manifest
+FUZZ_SECONDS ?= 60
+FUZZ_LIB_SRCS := $(filter-out src/main.c,$(SRCS))
+
+fuzz: $(FUZZERS:%=$(FUZZ_BUILD)/fuzz_%)
+
+$(FUZZ_BUILD)/fuzz_%: fuzz/fuzz_%.c $(FUZZ_LIB_SRCS) src/hv.h $(GLUE) $(LIBHULL) $(LIBKEEL)
+	mkdir -p $(FUZZ_BUILD)
+	$(FUZZ_CC) -std=c11 -g -O1 -fsanitize=fuzzer,address,undefined -D_GNU_SOURCE -D_DARWIN_C_SOURCE \
+	  -Isrc -Ithird_party/hull/include -I$(KEEL)/include -Ithird_party/hull/mbedtls/include \
+	  -Ithird_party/hull/mbedtls -DMBEDTLS_CONFIG_FILE='"hull_config.h"' \
+	  -o $@ $< $(FUZZ_LIB_SRCS) $(LIBHULL) $(LIBKEEL) $(GLUE) $(LIBHULL) $(LDLIBS)
+
+fuzz-run: fuzz
+	@for f in $(FUZZERS); do echo "== fuzz_$$f ($(FUZZ_SECONDS)s)"; \
+	  mkdir -p $(FUZZ_BUILD)/corpus_$$f; \
+	  $(FUZZ_BUILD)/fuzz_$$f -max_total_time=$(FUZZ_SECONDS) -print_final_stats=1 \
+	    -artifact_prefix=$(FUZZ_BUILD)/ \
+	    $(FUZZ_BUILD)/corpus_$$f fuzz/corpus_$$f > $(FUZZ_BUILD)/fuzz_$$f.log 2>&1; rc=$$?; \
+	  grep -E 'stat::number_of_executed_units|stat::new_units_added|ERROR|SUMMARY|crash-' $(FUZZ_BUILD)/fuzz_$$f.log; \
+	  [ $$rc -eq 0 ] || exit 1; done
+
+.PHONY: asan fuzz fuzz-run

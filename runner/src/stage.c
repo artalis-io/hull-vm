@@ -35,6 +35,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <grp.h>
 #include <pwd.h>
 #include <signal.h>
@@ -212,7 +213,7 @@ typedef struct { unsigned files; uint64_t bytes; char **skip; int nskip; } Walk;
 
 static void emit_file(Walk *wk, const char *name, int fd, const struct stat *st)
 {
-    if (++wk->files > MAX_FILES) w_refuse(HV_REFUSED, "more than %d files", MAX_FILES);
+    if (++wk->files > MAX_FILES) w_refuse(HV_REFUSED, "more than %d entries", MAX_FILES);
     wk->bytes += (uint64_t)st->st_size;
     if (wk->bytes > MAX_BYTES) w_refuse(HV_REFUSED, "more than %llu bytes",
                                         (unsigned long long)MAX_BYTES);
@@ -277,6 +278,7 @@ static void walk(Walk *wk, int dfd, const char *prefix, int depth)
         struct stat st;
         if (fstat(fd, &st) != 0) w_refuse(HV_FAILED, "stat %s", rel);
         if (S_ISDIR(st.st_mode)) {
+            if (++wk->files > MAX_FILES) w_refuse(HV_REFUSED, "more than %d entries", MAX_FILES);
             size_t rl = strlen(rel);
             w_all("D", 1);
             w_u16((uint16_t)rl);
@@ -347,10 +349,24 @@ int hv_stage_worker_main(int argc, char **argv)
 
 /* ── supervisor side ────────────────────────────────────────────────────── */
 
+/* The worker runs as the caller, who can stop it (SIGSTOP, a FUSE file): a
+ * read that makes no progress for STAGE_IDLE_MS fails, and the worker is
+ * killed, so a pool thread is never held forever. */
+#define STAGE_IDLE_MS 30000
+static __thread int r_timed_out;
+
 static int r_all(int fd, void *d, size_t n)
 {
     char *p = d;
     while (n) {
+        struct pollfd pf = {.fd = fd, .events = POLLIN};
+        int pr = poll(&pf, 1, STAGE_IDLE_MS);
+        if (pr < 0 && errno == EINTR) continue;
+        if (pr == 0) {
+            r_timed_out = 1;
+            return -1;
+        }
+        if (pr < 0) return -1;
         ssize_t r = read(fd, p, n);
         if (r < 0 && errno == EINTR) continue;
         if (r <= 0) return -1;
@@ -422,7 +438,7 @@ static int spawn_worker(const HvConfig *c, const char *src, int is_file, uid_t u
             dup2(null, 0);
             dup2(null, 2);
         }
-        for (int fd = 3; fd < 1024; fd++) close(fd);
+        hv_close_from3();
         if (drop) {
             if (setgroups(ngroups > 0 ? ngroups : 0, ngroups > 0 ? groups : NULL) != 0 ||
                 setgid(gid) != 0 || setuid(uid) != 0)
@@ -435,6 +451,114 @@ static int spawn_worker(const HvConfig *c, const char *src, int is_file, uid_t u
     close(p[1]);
     *pid_out = pid;
     return p[0];
+}
+
+/* Read the stage worker's frames from fd into the directory dfd. Every frame
+ * is untrusted (the worker runs as the caller); names, sizes and counts are
+ * checked here again. 0 once the end frame arrives; -1 with e set. */
+int hv_stage_read_frames(int fd, int dfd, HvFileSet *out, HvErr *e)
+{
+    uint64_t total = 0;
+    unsigned entries = 0;
+    int ended = 0;
+    r_timed_out = 0;
+    char name[1100];
+    static __thread char buf[65536];
+    for (;;) {
+        char t;
+        if (r_all(fd, &t, 1)) break;
+        if (t == 'E') {
+            ended = 1;
+            break;
+        }
+        if (t == 'X') {
+            uint8_t code;
+            uint16_t n;
+            if (r_all(fd, &code, 1) || r_u16(fd, &n) || n >= sizeof e->detail) break;
+            char msg[1024];
+            if (r_all(fd, msg, n)) break;
+            msg[n] = 0;
+            hv_err_set(e, (code == 0 || code > 13) ? HV_FAILED : (HvCode)code, "stage_refused", "%s",
+                       msg);
+            return -1;
+        }
+        if (t != 'D' && t != 'F') break;
+        uint16_t nl;
+        if (r_u16(fd, &nl) || nl == 0 || nl > 1024 || r_all(fd, name, nl)) break;
+        name[nl] = 0;
+        if (memchr(name, 0, nl) || !hv_safe_relname(name)) {
+            hv_err_set(e, HV_REFUSED, "bad_entry", "unsafe entry name");
+            return -1;
+        }
+        if (++entries > MAX_FILES) {
+            hv_err_set(e, HV_REFUSED, "too_large", "staging limit exceeded");
+            return -1;
+        }
+        if (t == 'D') {
+            if (mkdirat(dfd, name, 0700) != 0 && errno != EEXIST) {
+                hv_err_set(e, HV_FAILED, "stage_write", "mkdir %s: %s", name, strerror(errno));
+                return -1;
+            }
+            continue;
+        }
+        uint8_t ex;
+        uint64_t size;
+        if (r_all(fd, &ex, 1) || r_u64(fd, &size)) break;
+        if (size > MAX_BYTES - total) {
+            hv_err_set(e, HV_REFUSED, "too_large", "staging limit exceeded");
+            return -1;
+        }
+        total += size;
+        int of = openat(dfd, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (of < 0) {
+            hv_err_set(e, HV_FAILED, "stage_write", "create %s: %s", name, strerror(errno));
+            return -1;
+        }
+        mbedtls_sha256_context h;
+        mbedtls_sha256_init(&h);
+        mbedtls_sha256_starts(&h, 0);
+        uint64_t left = size;
+        int bad = 0;
+        while (left) {
+            size_t want = left < sizeof buf ? (size_t)left : sizeof buf;
+            if (r_all(fd, buf, want)) { bad = 1; break; }
+            mbedtls_sha256_update(&h, (unsigned char *)buf, want);
+            for (size_t off = 0; off < want;) {
+                ssize_t w = write(of, buf + off, want - off);
+                if (w < 0 && errno == EINTR) continue;
+                if (w <= 0) { bad = 2; break; }
+                off += (size_t)w;
+            }
+            if (bad) break;
+            left -= want;
+        }
+        close(of);
+        uint8_t dg[32];
+        mbedtls_sha256_finish(&h, dg);
+        mbedtls_sha256_free(&h);
+        if (bad) {
+            if (bad == 2) hv_err_set(e, HV_FAILED, "stage_write", "write %s failed", name);
+            else hv_err_set(e, HV_FAILED, "stage_stream", "staging stream ended early");
+            return -1;
+        }
+        HvFile *f = files_add(out, name);
+        if (!f) {
+            hv_err_set(e, HV_FAILED, "oom", "out of memory");
+            return -1;
+        }
+        hv_hex(dg, 32, f->sha256);
+        f->size = (int64_t)size;
+        f->exec = ex ? 1 : 0;
+    }
+    if (!ended) {
+        if (r_timed_out)
+            hv_err_set(e, HV_TIMEOUT, "stage_timeout",
+                       "the staging worker made no progress for %d s", STAGE_IDLE_MS / 1000);
+        else
+            hv_err_set(e, HV_FAILED, "stage_stream", "the staging worker ended without a result");
+        return -1;
+    }
+    return 0;
 }
 
 int hv_copy_in(const HvConfig *c, const char *src, int is_file, const char *dest_dir,
@@ -462,97 +586,7 @@ int hv_copy_in(const HvConfig *c, const char *src, int is_file, const char *dest
         hv_err_set(e, HV_FAILED, "spawn_failed", "cannot start the staging worker");
         return -1;
     }
-    uint64_t total = 0;
-    int rc = -1, ended = 0;
-    char name[1100];
-    static __thread char buf[65536];
-    for (;;) {
-        char t;
-        if (r_all(fd, &t, 1)) break;
-        if (t == 'E') {
-            ended = 1;
-            break;
-        }
-        if (t == 'X') {
-            uint8_t code;
-            uint16_t n;
-            if (r_all(fd, &code, 1) || r_u16(fd, &n) || n >= sizeof e->detail) break;
-            char msg[1024];
-            if (r_all(fd, msg, n)) break;
-            msg[n] = 0;
-            hv_err_set(e, code > 13 ? HV_FAILED : (HvCode)code, "stage_refused", "%s", msg);
-            goto out;
-        }
-        if (t != 'D' && t != 'F') break;
-        uint16_t nl;
-        if (r_u16(fd, &nl) || nl == 0 || nl > 1024 || r_all(fd, name, nl)) break;
-        name[nl] = 0;
-        if (memchr(name, 0, nl) || !hv_safe_relname(name)) {
-            hv_err_set(e, HV_REFUSED, "bad_entry", "unsafe entry name");
-            goto out;
-        }
-        if (t == 'D') {
-            if (mkdirat(dfd, name, 0700) != 0 && errno != EEXIST) {
-                hv_err_set(e, HV_FAILED, "stage_write", "mkdir %s: %s", name, strerror(errno));
-                goto out;
-            }
-            continue;
-        }
-        uint8_t ex;
-        uint64_t size;
-        if (r_all(fd, &ex, 1) || r_u64(fd, &size)) break;
-        total += size;
-        if (out->n >= MAX_FILES || total > MAX_BYTES) {
-            hv_err_set(e, HV_REFUSED, "too_large", "staging limit exceeded");
-            goto out;
-        }
-        int of = openat(dfd, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-        if (of < 0) {
-            hv_err_set(e, HV_FAILED, "stage_write", "create %s: %s", name, strerror(errno));
-            goto out;
-        }
-        mbedtls_sha256_context h;
-        mbedtls_sha256_init(&h);
-        mbedtls_sha256_starts(&h, 0);
-        uint64_t left = size;
-        int bad = 0;
-        while (left) {
-            size_t want = left < sizeof buf ? (size_t)left : sizeof buf;
-            if (r_all(fd, buf, want)) { bad = 1; break; }
-            mbedtls_sha256_update(&h, (unsigned char *)buf, want);
-            for (size_t off = 0; off < want;) {
-                ssize_t w = write(of, buf + off, want - off);
-                if (w < 0 && errno == EINTR) continue;
-                if (w <= 0) { bad = 2; break; }
-                off += (size_t)w;
-            }
-            if (bad) break;
-            left -= want;
-        }
-        close(of);
-        uint8_t dg[32];
-        mbedtls_sha256_finish(&h, dg);
-        mbedtls_sha256_free(&h);
-        if (bad) {
-            if (bad == 2) hv_err_set(e, HV_FAILED, "stage_write", "write %s failed", name);
-            else hv_err_set(e, HV_FAILED, "stage_stream", "staging stream ended early");
-            goto out;
-        }
-        HvFile *f = files_add(out, name);
-        if (!f) {
-            hv_err_set(e, HV_FAILED, "oom", "out of memory");
-            goto out;
-        }
-        hv_hex(dg, 32, f->sha256);
-        f->size = (int64_t)size;
-        f->exec = ex ? 1 : 0;
-    }
-    if (!ended) {
-        hv_err_set(e, HV_FAILED, "stage_stream", "the staging worker ended without a result");
-        goto out;
-    }
-    rc = 0;
-out:
+    int rc = hv_stage_read_frames(fd, dfd, out, e) == 0 ? 0 : -1;
     close(fd);
     close(dfd);
     int st = 0;

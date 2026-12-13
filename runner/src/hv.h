@@ -68,7 +68,8 @@ void hv_random_id(const char *prefix, char *out, size_t n);/* prefix + 12 hex */
 int  hv_sha256_file(const char *path, char out_hex[65], uint64_t *size_out);
 int  hv_sha256_buf(const void *d, size_t n, char out_hex[65]);
 int  hv_mkdirs(const char *path, mode_t mode);
-int  hv_rmtree(const char *path);                           /* restores write bits first */
+int  hv_rmtree(const char *path);                    /* restores write bits first */
+void hv_close_from3(void);                           /* in a forked child */
 int  hv_read_file(const char *path, size_t max, char **out, size_t *len);
 int  hv_write_file(const char *path, const void *d, size_t n, mode_t mode);  /* atomic */
 int  hv_move_file(const char *src, const char *dst);   /* rename, or copy+unlink across filesystems */
@@ -204,6 +205,7 @@ int hv_copy_in(const HvConfig *c, const char *src, int is_file, const char *dest
                uid_t uid, gid_t gid, int drop, const char *const *skip, HvFileSet *out,
                HvErr *e);
 int hv_stage_worker_main(int argc, char **argv);            /* "stage-worker" mode */
+int hv_stage_read_frames(int fd, int dfd, HvFileSet *out, HvErr *e);
 int hv_seal_tree(const char *root, HvFileSet *fs, gid_t group, int private_, HvErr *e);
 int hv_rehash(const char *root, const HvFileSet *want, char digest_out[72], HvErr *e);
 

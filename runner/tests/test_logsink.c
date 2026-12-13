@@ -60,6 +60,7 @@ UTEST(logsink, flood_through_pipe_is_capped)
     ASSERT_TRUE(strstr(first, "log_rotated") != NULL);
     hv_rmtree(d);
     kl_event_ctx_free(&ev);
+    free(al);
 }
 
 UTEST(logsink, oversized_single_write_keeps_tail)
@@ -82,6 +83,7 @@ UTEST(logsink, oversized_single_write_keeps_tail)
     ASSERT_LE(fsize(path), 65536);
     hv_rmtree(d);
     kl_event_ctx_free(&ev);
+    free(al);
 }
 
 UTEST_MAIN();

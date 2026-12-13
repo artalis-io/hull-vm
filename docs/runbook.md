@@ -46,6 +46,25 @@ Trust (`/etc/hull-vm/trust.json`, root-owned):
 Policy (`/etc/hull-vm/policy.json`): `default_grant_ttl_s`, `max_grant_ttl_s`, `deny_hosts`,
 `allow_input`, `max_input_bytes`. Both files are re-read for every decision.
 
+Runner config (`/etc/hull-vm/runner.json`, read at start). Resource keys and their defaults:
+
+| key | default | what it bounds |
+| --- | --- | --- |
+| `vm.cgroups` | `"auto"` | `auto`: each VM gets `hull-vm-runner.service/vms/<run>` (the unit is `Delegate=yes`); the runner refuses to start if that fails. `off`: no per-VM cgroup |
+| `vm.mem_overhead_mib` | 128 | `memory.max` = guest memory + this (the VMM's own) |
+| `vm.pids_max` | 256 | `pids.max` per VM; `cpu.max` is the vCPU count |
+| `vm.max_log_mib` | 16 | a run's (or build's) log; rotated once, so at most twice this |
+| `limits.max_runs` | 64 | active runs on the host |
+| `limits.max_runs_per_user` | 4 | active runs per user |
+| `limits.max_builds_per_user` | 1 | source builds in flight per user |
+| `limits.max_stages_per_user` | 16 | staged reviews per user (they expire after an hour) |
+| `limits.max_stage_mib_per_user` | 2048 | bytes in those staged reviews |
+| `limits.run_retention_hours` | 168 | ended runs (state, log) are deleted after this |
+| `limits.max_ended_runs_per_user` | 50 | ended runs kept in memory per user |
+
+Refusals carry `code` 8 (`busy`) and a `reason` starting with `quota_`. Expired stages, builds
+and runs are collected every minute.
+
 ## Use
 
 ```sh

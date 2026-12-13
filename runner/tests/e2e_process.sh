@@ -174,6 +174,29 @@ stage "$W/pkg"; launch
 [ "$(jq -r '.run.status // empty' "$W/run.json")" = ready ] && ok "after stopping, a run starts again" || bad "run after quota" "$(jq -c . "$W/run.json")"
 api -X POST -d '{}' "http://x/v1/runs/$(jq -r .run.run_id "$W/run.json")/stop" >/dev/null
 
+echo "== stop during startup"
+stage "$W/pkg"; launch &
+LPID=$!
+SR=""
+for _ in $(seq 100); do
+    SR=$(api http://x/v1/runs | jq -r '[.runs[] | select(.status=="starting")][0].run_id // empty')
+    [ -n "$SR" ] && break; sleep 0.05
+done
+if [ -n "$SR" ]; then
+    api -X POST -d '{}' "http://x/v1/runs/$SR/stop" > "$W/stop.json"
+    wait $LPID
+    st=$(api "http://x/v1/runs/$SR" | jq -r .run.status)
+    [ "$st" = failed ] || [ "$st" = stopped ] && ok "stopped during startup: $st ($(jq -r '.reason // .run.reason' "$W/run.json"))" || bad "stop during startup" "$st"
+    left=$(ls "$W/state/vms" 2>/dev/null | wc -l | tr -d ' ')
+    [ "$left" = 0 ] && ok "no VM state left" || bad "vm state left" "$left"
+    stage "$W/pkg"; launch
+    [ "$(jq -r '.run.status // empty' "$W/run.json")" = ready ] && ok "a run starts after a stop during startup" || bad "run after early stop" "$(jq -c . "$W/run.json")"
+    api -X POST -d '{}' "http://x/v1/runs/$(jq -r .run.run_id "$W/run.json")/stop" >/dev/null
+else
+    wait $LPID; ok "(startup too fast to interrupt; skipped)"
+    api -X POST -d '{}' "http://x/v1/runs/$(jq -r .run.run_id "$W/run.json")/stop" >/dev/null
+fi
+
 echo "== source build: intermediates removed, only built/ kept"
 mkdir -p "$W/src" && cp "$SAMPLE/app.ts" "$W/src/"
 stage "$W/src"
@@ -183,7 +206,7 @@ if [ -n "$BID" ]; then
     left=$(cd "$W/state/builds/$BID" && ls | tr '\n' ' ')
     [ "$left" = "build.log built " ] && ok "build $BID keeps only built/ and build.log" || bad "build intermediates" "$left"
 else
-    bad "source build" "$(echo "$b" | jq -c '{reason,detail}')"
+    bad "source build" "$(echo "$b" | jq -c '{reason,detail,log_tail}')"
 fi
 
 echo "== runner restart"

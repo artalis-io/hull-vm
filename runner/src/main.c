@@ -17,6 +17,21 @@
  */
 #include "hv.h"
 
+/* Sanitizer builds (make asan): LeakSanitizer's exit-time scan needs ptrace
+ * and prctl, which a sealed worker may not use, and workers run with a clean
+ * environment, so the default is set here. The unit tests keep leak checks. */
+#if defined(__SANITIZE_ADDRESS__)
+#define HV_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define HV_ASAN 1
+#endif
+#endif
+#ifdef HV_ASAN
+const char *__asan_default_options(void);
+const char *__asan_default_options(void) { return "detect_leaks=0:abort_on_error=1"; }
+#endif
+
 #include <errno.h>
 #include <limits.h>
 #include <sys/stat.h>

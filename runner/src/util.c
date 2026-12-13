@@ -19,6 +19,9 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 
 #include <mbedtls/sha256.h>
 #if defined(__APPLE__)
@@ -297,9 +300,14 @@ static int rmtree_at(int dfd, const char *name)
     struct stat st;
     if (fstatat(dfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) return errno == ENOENT ? 0 : -1;
     if (!S_ISDIR(st.st_mode)) return unlinkat(dfd, name, 0);
-    if (fchmodat(dfd, name, 0700, 0) != 0 && errno != EPERM) return -1;
+    /* Open, then chmod the fd: a name swapped for a link meanwhile is never
+     * followed (trees removed here may be writable by less-privileged uids). */
     int fd = openat(dfd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return -1;
+    if (fchmod(fd, 0700) != 0 && errno != EPERM) {
+        close(fd);
+        return -1;
+    }
     DIR *d = fdopendir(fd);
     if (!d) {
         close(fd);
@@ -314,6 +322,18 @@ static int rmtree_at(int dfd, const char *name)
     closedir(d);
     if (unlinkat(dfd, name, AT_REMOVEDIR) != 0) rc = -1;
     return rc;
+}
+
+/* In a forked child: close every fd above 2, however many the parent had.
+ * Async-signal-safe. */
+void hv_close_from3(void)
+{
+#if defined(__linux__) && defined(SYS_close_range)
+    if (syscall(SYS_close_range, 3u, ~0u, 0u) == 0) return;
+#endif
+    long max = sysconf(_SC_OPEN_MAX);
+    if (max < 0 || max > 1048576) max = 1048576;
+    for (long fd = 3; fd < max; fd++) close((int)fd);
 }
 
 int hv_rmtree(const char *path)
@@ -563,7 +583,7 @@ int hv_run(const HvSpawn *s, int *status_out, char **out, size_t *out_len)
         if (s->drop) {
             if (setgroups(0, NULL) != 0 || setgid(s->gid) != 0 || setuid(s->uid) != 0) _exit(126);
         }
-        for (int fd = 3; fd < 1024; fd++) close(fd);
+        hv_close_from3();
         sigset_t none;
         sigemptyset(&none);
         sigprocmask(SIG_SETMASK, &none, NULL);

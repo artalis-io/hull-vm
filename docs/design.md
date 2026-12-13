@@ -56,7 +56,7 @@ The runner is instead native C on the same substrate Hull is built from, with pr
   It parses nothing richer than its own API's JSON (sh_json, as Hull does) and a TLS ClientHello prefix. Fault and fuzz tests cover both, following Hull's fuzz/ practice.
 - **Sealed workers (libhull):** each child seals itself with `hl_embed_sandbox_phase1` → `allow_*` → `hl_embed_seal` before touching untrusted bytes. A sealed child cannot exec or fork, and its filesystem is confined.
   - **stage worker:** runs as the caller's uid. It reads the caller's tree and emits a validated stream.
-  - **extract worker:** runs as the helper uid. It reads build-guest output. This replaces `debugfs` as root.
+  - **extract (milestone 1):** build-guest output is read by `debugfs` running as the build's own jail uid (never root, never the shared helper uid), then staged by the stage worker as that uid. A sealed libhull extract worker is planned to replace `debugfs`.
 - **Signature verification:** stays `hull verify` (Hull's own tool VM, itself sandboxed), run as the helper uid. Hull's signature code is not a stable libhull ABI (`embed.h` exposes only sha256), so linking `signature.c` internals would be fragile.
 
 Build: link `libhull.a` and `libkeel.a` from the pinned Hull release, whose archives are signed in `hull.sha256` (docs/libhull_flavor.md), plus libm and pthread. Static on Linux. The same code carries to arm64 and macOS later, since Keel and libhull support darwin. Windows needs Keel's IOCP backend, plus a different VMM backend anyway.
@@ -222,8 +222,8 @@ the same broker.
 
 After approval:
 1. The source is booted in a **build guest**: a separate rootfs with hull, gcc and binutils, and an ephemeral key. It runs Hull's normal workflow there: `hull keygen` → `hull sign-platform` → `hull build --sign`, because `hull build` executes app code.
-2. The runner extracts the output (debugfs as the helper uid).
-3. It checks that the ephemeral `package.sig` binds exactly the host's staged sources and the built binary.
+2. The runner extracts the output (debugfs as the build's jail uid, while the build still holds that slot).
+3. It checks the ephemeral `package.sig` against the host's copy: `binary_hash` is the built binary's, it names at least one staged source, and every source it names (in `files`, or as a `generated` entry's `source`) has the staged file's hash. Staged files Hull does not embed (tests, package.json) are not required to appear.
 4. The CLI re-signs the package with the developer identity in `@state/dev.key`, so the key stays host-side in the user's process. It first proves its encoding is byte-identical by verifying the guest's ephemeral signatures, using Hull's crypto.
 5. The signed package is then reviewed like any other package.
    - It passes only if `dev.pub` is listed in trust as `kind = local-dev`.
@@ -359,7 +359,7 @@ docs/                design, runbook, security, backends, permissions, reference
 
 ## 11. Hull findings
 
-H1–H7 are listed with evidence in docs/qualification.md. The one that shaped the design, H1, has no
+H1–H8 are listed with evidence in docs/qualification.md. The one that shaped the design, H1, has no
 detached signing. Hull signs only inside `hull build --sign`. hull-vm builds in the guest with an
 ephemeral key; the runner binds that result to the staged sources and binary; the CLI then
 re-signs both layers in the developer's process. Before doing so, it proves its canonical encoder

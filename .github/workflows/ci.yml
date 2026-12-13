@@ -1,0 +1,85 @@
+# CI: everything that runs without KVM. The Firecracker qualification
+# (runner/tests/e2e_kvm.sh) needs a KVM host and root; see docs/runbook.md.
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+
+jobs:
+  runner:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: ./.github/actions/hull
+      - name: build (libhull from the pinned release, checked with hull verify-release)
+        run: make -C runner -j4 HULL=hull
+      - name: unit, broker and log tests
+        run: make -C runner test HULL=hull
+      - name: runner end to end (test-only process backend)
+        run: runner/tests/e2e_process.sh
+
+  sanitizers:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: ./.github/actions/hull
+      - name: ASan + UBSan build and tests
+        run: make -C runner asan HULL=hull
+      - name: runner end to end under ASan + UBSan
+        env:
+          ASAN_OPTIONS: detect_leaks=0:abort_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: runner/tests/e2e_process.sh "$PWD/runner/build/linux-x86_64-asan/hull-vm-runner"
+
+  fuzz-smoke:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: ./.github/actions/hull
+      - name: libFuzzer toolchain
+        run: sudo apt-get install -y --no-install-recommends clang libclang-rt-18-dev libstdc++-14-dev
+      - name: fuzz each target for 60 s
+        run: make -C runner fuzz-run HULL=hull FUZZ_CC=clang FUZZ_SECONDS=60
+
+  guest-init:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: static build, warnings are errors
+        run: gcc -static -O2 -Wall -Wextra -Werror -o /tmp/hull-vm-init guest/init/hull-vm-init.c
+
+  cli:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: cli/package-lock.json
+      - uses: ./.github/actions/hull
+      - run: cd cli && npm ci --no-audit --no-fund
+      - name: hull check --types (type gate, manifest, imports, tests)
+        run: cd cli && hull types . -o types >/dev/null && hull check --types .
+      - name: build
+        run: cd cli && hull build -o hull-vm . && ./hull-vm --version
+
+  sample:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/hull
+      - run: cd sample && hull check .

@@ -44,7 +44,15 @@ int hv_valid_hostname(const char *h)
         if (label == 0 && ch == '-') return 0;
         if (++label > 63) return 0;
     }
-    return label > 0 && h[n - 1] != '-';
+    if (label == 0 || h[n - 1] == '-') return 0;
+    /* Names only: no top-level label is all digits, and nothing the resolver
+     * would read as an IPv4 address in any notation ("16843009", "0x1.1"). */
+    const char *last = strrchr(h, '.');
+    last = last ? last + 1 : h;
+    if (strspn(last, "0123456789") == strlen(last)) return 0;
+    struct in_addr ia;
+    if (inet_aton(h, &ia)) return 0;
+    return 1;
 }
 
 static int is_ip_or_cidr(const char *s)
@@ -61,7 +69,11 @@ static int is_ip_or_cidr(const char *s)
 int hv_host_matches(const char *pattern, const char *host)
 {
     char p[256], h[256];
-    size_t pn = snprintf(p, sizeof p, "%s", pattern), hn = snprintf(h, sizeof h, "%s", host);
+    size_t pn = pattern ? strlen(pattern) : 0, hn = host ? strlen(host) : 0;
+    /* Longer than any host name (253): never a match, and never copied. */
+    if (pn == 0 || hn == 0 || pn >= sizeof p || hn >= sizeof h) return 0;
+    memcpy(p, pattern, pn + 1);
+    memcpy(h, host, hn + 1);
     for (size_t i = 0; i < pn; i++) p[i] = (char)tolower((unsigned char)p[i]);
     for (size_t i = 0; i < hn; i++) h[i] = (char)tolower((unsigned char)h[i]);
     while (pn && p[pn - 1] == '.') p[--pn] = 0;

@@ -96,6 +96,7 @@ struct HvBroker {
     Grant *grants;
     Conn *conns;
     int nconns, pending, closed, want_free;
+    int nstreams;            /* spliced streams, all grants: counted with nconns */
 };
 
 /* ── events ─────────────────────────────────────────────────────────────── */
@@ -245,6 +246,7 @@ static void stream_done(HvRelay *r, void *ud)
         }
     }
     g->nstreams--;
+    g->owner->nstreams--;
     free(s);
 }
 
@@ -317,6 +319,10 @@ static int allowed_addr(const HvBroker *b, const struct sockaddr *sa)
             return allowed_addr(b, (struct sockaddr *)&s4);
         }
         if ((x[0] & 0xE0) != 0x20) return 0;      /* only 2000::/3 global unicast */
+        /* Transition prefixes carry an IPv4 address the checks above never see. */
+        if (x[0] == 0x20 && x[1] == 0x02) return 0;                          /* 6to4 */
+        if (x[0] == 0x20 && x[1] == 0x01 && x[2] == 0 && x[3] == 0) return 0; /* Teredo */
+        if (x[0] == 0x20 && x[1] == 0x01 && x[2] == 0x0d && x[3] == 0xb8) return 0; /* doc */
         return 1;
     }
     return 0;
@@ -382,6 +388,7 @@ static void on_up_ready(KlSocketHandle fd, KlEventMask ready, void *ud)
     s->next = g->streams;
     g->streams = s;
     g->nstreams++;
+    b->nstreams++;
     g->used++;
     char kv[128];
     snprintf(kv, sizeof kv, "\"peer\":\"%s\"", peer);
@@ -588,7 +595,9 @@ static void on_accept(KlSocketHandle lfd, KlEventMask ready, void *ud)
         if (fd < 0) return;
         hv_set_nonblock(fd);
         hv_set_cloexec(fd);
-        if (b->closed || b->nconns >= b->c->broker.max_conns) {
+        /* Handshakes and spliced streams together: a guest cannot hold more
+         * than max_conns host sockets pairs, whatever it has been granted. */
+        if (b->closed || b->nconns + b->nstreams >= b->c->broker.max_conns) {
             event(b, "egress", "denied", NULL, b->closed ? "run_ended" : "busy", NULL);
             close(fd);
             continue;

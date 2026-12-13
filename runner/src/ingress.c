@@ -226,14 +226,20 @@ struct HvIngress {
     HvVm *vm;
     int lfd;
     Pair *pairs;
+    int npairs;
     int closed;
 };
+
+/* Anyone on the host can connect to the loopback port; each connection costs
+ * the root runner two sockets and a relay, so the count is capped. */
+#define INGRESS_MAX_PAIRS 256
 
 static void pair_unlink(Pair *p)
 {
     for (Pair **pp = &p->in->pairs; *pp; pp = &(*pp)->next) {
         if (*pp == p) {
             *pp = p->next;
+            p->in->npairs--;
             return;
         }
     }
@@ -275,7 +281,7 @@ static void on_accept(KlSocketHandle lfd, KlEventMask ready, void *ud)
         if (fd < 0) return;
         hv_set_cloexec(fd);
         Pair *p = calloc(1, sizeof *p);
-        if (!p || in->closed) {
+        if (!p || in->closed || in->npairs >= INGRESS_MAX_PAIRS) {
             free(p);
             close(fd);
             continue;
@@ -284,6 +290,7 @@ static void on_accept(KlSocketHandle lfd, KlEventMask ready, void *ud)
         p->client = fd;
         p->next = in->pairs;
         in->pairs = p;
+        in->npairs++;
         if (guest_dial(in->ev, in->be, in->vm, GUEST_INGRESS_PORT, 5000, pair_dialled, p) != 0) {
             pair_unlink(p);
             close(fd);
