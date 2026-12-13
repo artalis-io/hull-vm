@@ -2,9 +2,10 @@
 
 ## Milestone 1: Linux x86-64, KVM, Firecracker
 
-**Status: QUALIFIED on 2026-12-13, at commit `0991910c9f1b27c5f0953cd61458bfb0af8b6cf2`**
-(see "Re-qualification at 0991910" at the end). Earlier qualifications: 2026-12-12 at
-`63ced59` and 2026-12-13 at `553f810`; the first run, below, was on the pre-commit tree. The runner was in system mode (root, Firecracker jailer)
+**Status: QUALIFIED on 2026-12-13, at commit `db02e4809b7d5324d31b1a74da62c6c40612c9c7`**
+(see "Re-qualification at db02e48" at the end). Earlier qualifications: 2026-12-12 at
+`63ced59`, and 2026-12-13 at `553f810` and `0991910`; the first run, below, was on the
+pre-commit tree. The runner was in system mode (root, Firecracker jailer)
 on a real KVM host. Every check went through the normal CLI.
 
 ### What was tested
@@ -286,12 +287,75 @@ qualification host.
   `KillMode=mixed`.
 - **Milestones 2 to 4** (Linux ARM64, macOS ARM64, Windows 11 x86-64): not started.
 
-## Since 0991910 (not yet re-qualified)
+## Re-qualification at db02e48
 
-Changed on branch `architecture` after the qualified commit, so its results do not cover them:
-the fixes from the 2026-12-13 audits (docs/audits/). They change the runner only: bounded
-reaping of helpers, staged-input validation, the verifier directory hand-over, reentrant user
-lookups, the descriptor limit, the grant-history cap, broker cleanup on cancelled resolves,
-recovery by recorded backend, startup checks, and slot and run lifetime after a kill timeout. No
-guest image change. `make test` (also under ASan+UBSan) and `e2e_process.sh` pass on macOS and
-Linux; no KVM run yet.
+Changed since 0991910 (branch `architecture`):
+- **The audits' fixes** (`docs/audits/2026-12-13-*.md`):
+  - the sealed parse worker for untrusted JSON;
+  - bounded build-output extraction;
+  - bounded helper reaping and resolver use;
+  - recovery by recorded backend, with a startup sweep;
+  - builds tracked and reaped;
+  - no blocking VM work on the event loop;
+  - hardening flags.
+- **The VM interface split along its axes** (`docs/architecture.md`):
+  - transport (`stream_connect`, `stream_listen`);
+  - confinement (`confine.c`);
+  - disk extraction;
+  - the hypervisor probe;
+  - backend state hidden.
+- **Per-axis config objects.** The old flat keys are still read, with a warning.
+- **The guest contract:**
+  - a stop over a vsock control port, with the VMM's stop as the fallback;
+  - `hullvm.exit`;
+  - drives found by label;
+  - checked argument parsing and forks in the init.
+
+**Source:** a fresh `git clone` of `artalis-io/hull-vm` (branch `architecture`) at
+`db02e4809b7d5324d31b1a74da62c6c40612c9c7` on core-1, with the Keel submodule at `bedc7c63`.
+Nothing in the clone was edited.
+
+**Build** (everything from that clone; `make test` 14/14, 6/6, 2/2):
+
+| | |
+|---|---|
+| runner | `b1250a99235875fef9ee08f2c30634ba561183f5e3f8a1bcd063a983643898ec` |
+| CLI | `2b5dc92ca97b3fdd6e41b5e0531cc7dc7e83cda40fbd699c0ac3a9a8c9128e2c` (unchanged) |
+| `vmlinux` | `8c29c59b43ee4c4f741626f96f91dc9de7c8361ae828b045281f786e2cc142d6` (unchanged) |
+| `rootfs.ext4` | `db305d72027d46b8ad6a7c112e5a037ee8b95220af1c648f35c5369fd853606e` |
+| `build-rootfs.ext4` | `d590b72ecd561f84e03f1ded216caddfe8d0bc48d666f75962ad6725e516ca99` |
+| Firecracker, jailer, hull | as at 553f810 |
+
+The runner and both images are byte-identical to a development build of the same code made in
+another directory.
+
+**Install:**
+- The installer, the unit and the qualification helper were root-owned copies identical to the
+  clone's.
+- Every installed file was checked byte-for-byte against the build.
+- The live unit had `Delegate=yes`, `DelegateSubgroup=runner` and `KillMode=mixed`, with no
+  drop-ins.
+
+**Run:** `RESTART=1 CRASH=1 REAPER=1 GUEST_EXIT=1 HULL_DEV=<Hull v0.30.3 built from source>
+runner/tests/e2e_kvm.sh`, once. **68 passed, 0 failed.** The one new check: a `stop` was
+delivered through the guest contract's control port, not the VMM's own stop.
+
+On the same commit, `runner/tests/e2e_process.sh` passed:
+- 40/40 on core-1 (with the development-Hull case);
+- 38/38 on macOS.
+
+The log is kept on the qualification host.
+
+Found while preparing this run, before it (all fixed in db02e48; listed in
+`docs/audits/2026-12-13-c-audit.md`):
+- the parse worker's directory under `UMask=0077`;
+- NSS modules loaded after the pledge for uids without a passwd entry;
+- the built app's execute bit lost by `debugfs dump`.
+
+### Not verified at db02e48
+
+- **An app that exits through its own decision** (H8): the test hook covers the rest of the path.
+- **systemd older than 254** (`DelegateSubgroup`).
+- **A VMM other than Firecracker:** the interface is now neutral, but only Firecracker and the
+  test double implement it.
+- **Milestones 2 to 4:** not started.
