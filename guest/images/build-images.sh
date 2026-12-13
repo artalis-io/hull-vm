@@ -3,9 +3,13 @@
 #
 # usage: guest/images/build-images.sh OUT_DIR
 #
+# Images are built natively, for the architecture of the host that builds them
+# (x86_64 or aarch64): the guest runs on the same architecture as its host.
+#
 # Produces in OUT_DIR:
 #   firecracker, jailer      from the pinned release (SHA-256 checked)
-#   vmlinux                  guest kernel built by build-kernel.sh (Landlock on)
+#   vmlinux                  guest kernel built by build-kernel.sh (Landlock on);
+#                            on aarch64 the arm64 Image format Firecracker boots
 #   rootfs.ext4              run guest: /sbin/hull-vm-init + glibc, nothing else
 #   build-rootfs.ext4        build guest: the run guest + hull + the link toolchain
 #   hull                     the pinned hull (also the runner's verifier)
@@ -30,6 +34,13 @@ mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd -P)
 # shellcheck source=deps.lock
 . "$here/deps.lock"
 HULL_VERSION=$(cat "$repo/HULL_VERSION")
+case "$(uname -m)" in
+    x86_64)        ARCH=x86_64;  LOCK="$here/debs.lock";       DEB_BASE=$UBUNTU_SNAPSHOT ;;
+    aarch64|arm64) ARCH=aarch64; LOCK="$here/debs.arm64.lock"; DEB_BASE=$UBUNTU_PORTS_FILES ;;
+    *) echo "build-images: unsupported host architecture $(uname -m)" >&2; exit 1 ;;
+esac
+TRIPLET=$ARCH-linux-gnu
+fc_sha=FIRECRACKER_SHA256_$ARCH
 for t in curl sha256sum ar zstd tar readelf mkfs.ext4 debugfs docker; do
     command -v "$t" >/dev/null || PATH=$PATH:/sbin:/usr/sbin command -v "$t" >/dev/null \
         || { echo "build-images: needs $t" >&2; exit 1; }
@@ -45,13 +56,14 @@ fetch() { # url sha256 dest
     mv "$3.part" "$3"
 }
 
-echo "== firecracker $FIRECRACKER_VERSION"
-fetch "$FIRECRACKER_URL" "$FIRECRACKER_SHA256" "$tmp/fc.tgz"
+echo "== firecracker $FIRECRACKER_VERSION ($ARCH)"
+fetch "$FIRECRACKER_RELEASES/$FIRECRACKER_VERSION/firecracker-$FIRECRACKER_VERSION-$ARCH.tgz" \
+      "${!fc_sha}" "$tmp/fc.tgz"
 tar -xzf "$tmp/fc.tgz" -C "$tmp"
-rel="$tmp/release-$FIRECRACKER_VERSION-x86_64"
+rel="$tmp/release-$FIRECRACKER_VERSION-$ARCH"
 ( cd "$rel" && sha256sum -c --quiet SHA256SUMS 2>/dev/null || true )
-install -m 0755 "$rel/firecracker-$FIRECRACKER_VERSION-x86_64" "$OUT/firecracker"
-install -m 0755 "$rel/jailer-$FIRECRACKER_VERSION-x86_64" "$OUT/jailer"
+install -m 0755 "$rel/firecracker-$FIRECRACKER_VERSION-$ARCH" "$OUT/firecracker"
+install -m 0755 "$rel/jailer-$FIRECRACKER_VERSION-$ARCH" "$OUT/jailer"
 
 echo "== kernel"
 "$here/build-kernel.sh" "$OUT"
@@ -70,15 +82,19 @@ docker run --rm --network=bridge -v "$repo/guest:/g:ro" -v "$tmp/init:/w" "$BASE
   gcc -std=c11 -static -O2 -Wall -Wextra -Wshadow -Wformat=2 -Werror -o /w/hull-vm-init /g/init/hull-vm-init.c
   chown '"$(id -u):$(id -g)"' /w/hull-vm-init'
 
-echo "== packages ($UBUNTU_SNAPSHOT)"
+echo "== packages ($(basename "$LOCK"), $DEB_BASE)"
 mkdir -p "$tmp/debs"
 : > "$tmp/run.packages"; : > "$tmp/build.packages"
 while read -r img pkg ver sha path; do
     case "$img" in run|build) ;; *) continue ;; esac
-    fetch "$UBUNTU_SNAPSHOT/$path" "$sha" "$tmp/debs/$pkg.deb"
+    case "$ARCH" in
+        x86_64)  url="$DEB_BASE/$path" ;;             # the archive snapshot's pool
+        aarch64) url="$DEB_BASE/${path##*/}" ;;       # Launchpad keeps every published file
+    esac
+    fetch "$url" "$sha" "$tmp/debs/$pkg.deb"
     echo "$pkg $ver $sha" >> "$tmp/build.packages"
     [ "$img" = run ] && echo "$pkg $ver $sha" >> "$tmp/run.packages"
-done < "$here/debs.lock"
+done < "$LOCK"
 
 unpack() { # deb dir: the data member only (no maintainer scripts run), minus usr/share
     local m; m=$(ar t "$1" | grep '^data\.tar') || { echo "no data member in $1" >&2; exit 1; }
@@ -116,7 +132,7 @@ closure() { # root file...
         [ -n "$n" ] && queue+=("$n")
         for lib in $(readelf -d "$root$f" 2>/dev/null | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'); do
             found=""
-            for dir in /usr/lib/x86_64-linux-gnu /usr/lib64 /usr/lib; do
+            for dir in /usr/lib/$TRIPLET /usr/lib64 /usr/lib; do
                 [ -e "$root$dir/$lib" ] && { found=$dir/$lib; break; }
             done
             if [ -n "$found" ]; then queue+=("$found"); else echo "  $f needs $lib: not in the image" >&2; missing=1; fi
@@ -138,7 +154,7 @@ mkimage() { # dir out.ext4 size_mib
     if grep -v '^debugfs' "$tmp/own.err" | grep -q .; then cat "$tmp/own.err" >&2; exit 1; fi
     e2fsck -fn "$2" >/dev/null || { echo "e2fsck failed on $2" >&2; exit 1; }
     local p
-    for p in / /usr/sbin/hull-vm-init /usr/lib/x86_64-linux-gnu/libc.so.6 /etc/passwd; do
+    for p in / /usr/sbin/hull-vm-init /usr/lib/$TRIPLET/libc.so.6 /etc/passwd; do
         debugfs -R "stat \"$p\"" "$2" 2>/dev/null | grep -Eq 'User: +0 +Group: +0' \
             || { echo "$p in $2 is not root-owned" >&2; exit 1; }
     done
@@ -159,20 +175,20 @@ B=$tmp/build; mkdir -p "$B"; skeleton "$B"
 while read -r pkg _; do unpack "$tmp/debs/$pkg.deb" "$B"; done < "$tmp/build.packages"
 mkdir -p "$B/usr/local/bin"; install -m 0755 "$OUT/hull" "$B/usr/local/bin/hull"
 # What the Debian alternatives and meta packages would have linked.
-ln -sf x86_64-linux-gnu-gcc-13 "$B/usr/bin/cc"; ln -sf x86_64-linux-gnu-gcc-13 "$B/usr/bin/gcc"
+ln -sf "$TRIPLET-gcc-13" "$B/usr/bin/cc"; ln -sf "$TRIPLET-gcc-13" "$B/usr/bin/gcc"
 for t in ld ld.bfd nm strip ar ranlib objcopy objdump readelf; do
-    [ -e "$B/usr/bin/x86_64-linux-gnu-$t" ] && ln -sf "x86_64-linux-gnu-$t" "$B/usr/bin/$t"
+    [ -e "$B/usr/bin/$TRIPLET-$t" ] && ln -sf "$TRIPLET-$t" "$B/usr/bin/$t"
 done
 # hull build emits its own object file: the compilers proper are not needed,
 # and are left out rather than shipped unrunnable.
-rm -f "$B"/usr/libexec/gcc/x86_64-linux-gnu/13/{cc1,lto1,cc1plus,cc1obj}
-closure "$B" /usr/local/bin/hull /usr/sbin/hull-vm-init /usr/bin/x86_64-linux-gnu-gcc-13 \
-    /usr/libexec/gcc/x86_64-linux-gnu/13/collect2 /usr/libexec/gcc/x86_64-linux-gnu/13/lto-wrapper \
-    /usr/libexec/gcc/x86_64-linux-gnu/13/liblto_plugin.so \
-    /usr/bin/x86_64-linux-gnu-ld.bfd /usr/bin/x86_64-linux-gnu-nm /usr/bin/x86_64-linux-gnu-strip \
+rm -f "$B"/usr/libexec/gcc/$TRIPLET/13/{cc1,lto1,cc1plus,cc1obj}
+closure "$B" /usr/local/bin/hull /usr/sbin/hull-vm-init /usr/bin/$TRIPLET-gcc-13 \
+    /usr/libexec/gcc/$TRIPLET/13/collect2 /usr/libexec/gcc/$TRIPLET/13/lto-wrapper \
+    /usr/libexec/gcc/$TRIPLET/13/liblto_plugin.so \
+    /usr/bin/$TRIPLET-ld.bfd /usr/bin/$TRIPLET-nm /usr/bin/$TRIPLET-strip \
     || { echo "build rootfs is missing libraries" >&2; exit 1; }
 for f in Scrt1.o crti.o crtn.o libc.so libm.so libc_nonshared.a libpthread.a; do
-    [ -e "$B/usr/lib/x86_64-linux-gnu/$f" ] || { echo "build rootfs lacks $f" >&2; exit 1; }
+    [ -e "$B/usr/lib/$TRIPLET/$f" ] || { echo "build rootfs lacks $f" >&2; exit 1; }
 done
 mkimage "$B" "$OUT/build-rootfs.ext4" 384
 

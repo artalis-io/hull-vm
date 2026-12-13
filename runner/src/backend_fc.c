@@ -34,11 +34,24 @@
 #include <unistd.h>
 
 /* Firecracker's part of the kernel command line: its console and root device,
- * and how its guest ends the VM (reboot=k: a guest reboot exits Firecracker,
- * so the init ends the VM with a reboot). The guest contract's own arguments
- * (init=, hullvm.*) come from the core. */
+ * and how its guest ends the VM. The guest contract's own arguments (init=,
+ * hullvm.*) come from the core. Chosen at compile time: the runner and its
+ * guests run on the host's architecture.
+ *   x86_64:  reboot=k makes a guest reboot exit Firecracker (i8042 reset), so
+ *            the init ends the VM with a reboot.
+ *   aarch64: Firecracker exits on the guest's PSCI SYSTEM_OFF, so the init
+ *            powers off. */
+#if defined(__x86_64__)
 #define BOOT_ARGS "console=ttyS0 reboot=k panic=1 pci=off quiet loglevel=3 root=/dev/vda ro " \
                   "rootfstype=ext4 random.trust_cpu=on hullvm.exit=reboot"
+#elif defined(__aarch64__)
+#define BOOT_ARGS "console=ttyS0 panic=1 quiet loglevel=3 root=/dev/vda ro rootfstype=ext4 " \
+                  "hullvm.exit=poweroff"
+#else
+/* macOS (dev builds) and other hosts: Firecracker does not run there; the
+ * driver is compiled for the process double's tests only. */
+#define BOOT_ARGS "console=ttyS0 panic=1 root=/dev/vda ro rootfstype=ext4 hullvm.exit=reboot"
+#endif
 
 static int fc_drive_from_tree(const HvConfig *c, const char *tree, const char *out_base,
                               const char *label, int ro, int size_mib, uid_t owner,
@@ -335,9 +348,15 @@ static int fc_stream_connect(KlEventCtx *ev, HvVm *vm, uint32_t port, int timeou
     return hv_dial_fd(ev, fd, pre, "OK ", timeout_ms, cb, ud);
 }
 
-/* PUT /actions {"action_type":"SendCtrlAltDel"}: the guest init gets SIGINT. */
+/* PUT /actions {"action_type":"SendCtrlAltDel"}: the guest init gets SIGINT.
+ * x86_64 only (an i8042 key sequence); on aarch64 Firecracker has no such
+ * action, and the guest contract's control port is the stop. */
 static int fc_request_stop(HvVm *vm)
 {
+#if !defined(__x86_64__)
+    (void)vm;
+    return -1;
+#endif
     struct sockaddr_un sa;
     memset(&sa, 0, sizeof sa);
     sa.sun_family = AF_UNIX;

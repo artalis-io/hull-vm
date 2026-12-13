@@ -1,0 +1,35 @@
+# Guest root filesystems, without a distribution (docs/design.md §7 "Images").
+#
+# A Hull app is one ELF that needs only the dynamic loader, libc.so.6 and
+# libm.so.6 (readelf -d on a release build). `hull build` is compiler-free: it
+# emits its own object file and only drives the system `cc` to link
+# (Hull docs/toolchain_free_build.md); an strace of a real `hull build` in
+# the build guest's workload execs cc, collect2, ld and nm, nothing else.
+# So the guests carry those files and no userland: no shell, no package
+# manager, no coreutils.
+#
+# arm64 (built on an aarch64 host). The same packages and versions as
+# debs.lock (amd64); see there for why these files are enough.
+#
+# The files come from Ubuntu 24.04 (noble) arm64 binary packages, unpacked
+# without dpkg. Each is fetched from Launchpad by file name (UBUNTU_PORTS_FILES
+# in deps.lock: permanent URLs) and checked against the SHA-256 here. Those are
+# the values in the ports archive's signed Packages indexes (noble,
+# noble-updates, noble-security; InRelease verified with gpgv against the
+# Ubuntu archive key, 2026-12-13). usr/share (docs, man, locales) is left out.
+#
+# image  package  version  sha256  pool path (the file name is what is fetched)
+run   libc6                      2.39-0ubuntu8.13         c8440b6380f1a4a541cab5f7b9beac779f8d60a783aa2f93e54e217da6d6f1b8  pool/main/g/glibc/libc6_2.39-0ubuntu8.13_arm64.deb
+run   libgcc-s1                  14.2.0-4ubuntu2~24.04.2  4523d90c86019f5c8c2306694e9406af7e52c77b4ec49712e6a289206bbfd26f  pool/main/g/gcc-14/libgcc-s1_14.2.0-4ubuntu2~24.04.2_arm64.deb
+build libc6-dev                  2.39-0ubuntu8.13         36fa41ee151b706365f87075c58a531d80dded104d453d1c4d1d759a2ccbf667  pool/main/g/glibc/libc6-dev_2.39-0ubuntu8.13_arm64.deb
+build libgcc-13-dev              13.3.0-6ubuntu2~24.04.2  adca1bc1b7e050e438768a0d5c3c1ceee1823ae7d9ee2e1ec1ae98255a943eeb  pool/main/g/gcc-13/libgcc-13-dev_13.3.0-6ubuntu2~24.04.2_arm64.deb
+build gcc-13-aarch64-linux-gnu   13.3.0-6ubuntu2~24.04.2  3c7bf5f4636487fc60ce0875068fb7ab9b3f2b93d2e738dc6179ad6382c47cd0  pool/main/g/gcc-13/gcc-13-aarch64-linux-gnu_13.3.0-6ubuntu2~24.04.2_arm64.deb
+build binutils-aarch64-linux-gnu 2.42-4ubuntu2.11         09bef0a7169677325806467c3f22311478e0bcc71afa0077f0a1aa77e1721282  pool/main/b/binutils/binutils-aarch64-linux-gnu_2.42-4ubuntu2.11_arm64.deb
+build binutils-common            2.42-4ubuntu2.11         3a1eda00eb1ccf64c608f93cada0170d4f9f60614238df19ca0ff3983929c1f8  pool/main/b/binutils/binutils-common_2.42-4ubuntu2.11_arm64.deb
+build libbinutils                2.42-4ubuntu2.11         a0c4833d63530dd6c476cdbaa2bc2ae22e4d86344a82c4c1a003d5122c062992  pool/main/b/binutils/libbinutils_2.42-4ubuntu2.11_arm64.deb
+build libctf0                    2.42-4ubuntu2.11         743fd8197b0fb290d3789a61c3446a35e5c3fb97693c3b578cfb8a6e58b6960d  pool/main/b/binutils/libctf0_2.42-4ubuntu2.11_arm64.deb
+build libctf-nobfd0              2.42-4ubuntu2.11         78b713134fe3ba8129984428f0cfa3b19927cac4a14535265168ce2128c0664b  pool/main/b/binutils/libctf-nobfd0_2.42-4ubuntu2.11_arm64.deb
+build libsframe1                 2.42-4ubuntu2.11         9af2aeec32f64c7759e7009df293f04e99335e93f0123ae57cf316f2e3d10443  pool/main/b/binutils/libsframe1_2.42-4ubuntu2.11_arm64.deb
+build libjansson4                2.14-2build2             a9d513eae76f4efb1c7370413bd21634fcfc0955e103d26af95f298af6c90abd  pool/main/j/jansson/libjansson4_2.14-2build2_arm64.deb
+build libzstd1                   1.5.5+dfsg2-2ubuntu0.1   6d62f40da7c3602f0faf0d375954f4e18bdb99ce635943b5d7c664bec567fb19  pool/main/libz/libzstd/libzstd1_1.5.5+dfsg2-2ubuntu0.1_arm64.deb
+build zlib1g                     1:1.3.dfsg-3.1ubuntu2.3  84536bcf440cf0f988899b24b6c7df32cb9ff9f0dfa97d5e7efcc2dc088d15dc  pool/main/z/zlib/zlib1g_1.3.dfsg-3.1ubuntu2.3_arm64.deb

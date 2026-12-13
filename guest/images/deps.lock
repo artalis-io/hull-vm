@@ -1,10 +1,12 @@
 # Pinned guest and VMM dependencies (docs/design.md §7). Every download is
 # checked against the SHA-256 here before use.
 #
-# Firecracker: official release tarball; its own .sha256.txt is also checked.
+# Firecracker: official release tarballs, one per architecture (each matches
+# the release's own firecracker-<v>-<arch>.tgz.sha256.txt).
 FIRECRACKER_VERSION=v1.18.0
-FIRECRACKER_URL=https://github.com/firecracker-microvm/firecracker/releases/download/v1.18.0/firecracker-v1.18.0-x86_64.tgz
-FIRECRACKER_SHA256=1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd
+FIRECRACKER_RELEASES=https://github.com/firecracker-microvm/firecracker/releases/download
+FIRECRACKER_SHA256_x86_64=1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd
+FIRECRACKER_SHA256_aarch64=2a6130ff0338901ff9d7fbd73ce046c6b1c6123889dc84a34d678aa53bd0c0c2
 # Guest kernel: built by build-kernel.sh from the kernel.org release below,
 # with Firecracker's CI configuration (vsock, virtio-blk, ext4, 8250 console
 # built in) plus Landlock, via `make olddefconfig`.
@@ -19,12 +21,20 @@ FIRECRACKER_SHA256=1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca662
 # on 2026-12-12.
 KERNEL_SRC_URL=https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.2.15.tar.xz
 KERNEL_SRC_SHA256=d0f6b1d7324c937ccaeb5c4ca7084bfcf71db2edb3e2d3a31f0ad83a681809ab
-KERNEL_CONFIG_URL=https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/x86_64/vmlinux-6.1.155.config
-KERNEL_CONFIG_SHA256=024b2aae62fe7131f9a9ab80f27619c882c0a37265dd105adae01d2867bef7c3
+# Firecracker's CI kernel configuration, per architecture.
+KERNEL_CONFIG_URL_x86_64=https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/x86_64/vmlinux-6.1.155.config
+KERNEL_CONFIG_SHA256_x86_64=024b2aae62fe7131f9a9ab80f27619c882c0a37265dd105adae01d2867bef7c3
+KERNEL_CONFIG_URL_aarch64=https://s3.amazonaws.com/spec.ccfc.min/firecracker-ci/v1.15/aarch64/vmlinux-6.1.155.config
+KERNEL_CONFIG_SHA256_aarch64=3bf796f6dd0d2449d596d688ea5be1a0996e3ed3f404f0cc1116d3a8fa1bc3a2
 # Guest root filesystems: no distribution. The files they carry (glibc 2.39,
 # and for the build guest the link toolchain) come from the Ubuntu 24.04
 # packages pinned in debs.lock, fetched from this immutable archive snapshot.
 UBUNTU_SNAPSHOT=https://snapshot.ubuntu.com/ubuntu/20261213T000000Z
+# arm64 (debs.arm64.lock): the snapshot service does not carry the ports
+# archive, so the packages come from Launchpad, which keeps every published
+# file at a permanent URL. Their SHA-256s are from the ports archive's signed
+# Packages indexes (InRelease checked with gpgv against the Ubuntu archive key).
+UBUNTU_PORTS_FILES=https://launchpad.net/ubuntu/+archive/primary/+files
 # Container image used only on the image-building host, to compile the kernel
 # and the static init (nothing from it goes into a guest), pinned by digest.
 BASE_IMAGE=ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391

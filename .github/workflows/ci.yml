@@ -1,5 +1,7 @@
-# CI: everything that runs without KVM. The Firecracker qualification
-# (runner/tests/e2e_kvm.sh) needs a KVM host and root; see docs/runbook.md.
+# CI: everything that runs without KVM, on x86-64 and arm64 Linux (and macOS
+# for the runner). The Firecracker qualification (runner/tests/e2e_kvm.sh)
+# needs a KVM host and root, on each architecture; see docs/runbook.md. CI's
+# process-backend results are not VM qualification.
 name: ci
 on:
   push:
@@ -13,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -28,7 +30,11 @@ jobs:
         run: runner/tests/e2e_process.sh
 
   sanitizers:
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -40,7 +46,7 @@ jobs:
         env:
           ASAN_OPTIONS: detect_leaks=0:abort_on_error=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
-        run: runner/tests/e2e_process.sh "$PWD/runner/build/linux-x86_64-asan/hull-vm-runner"
+        run: runner/tests/e2e_process.sh "$PWD/runner/build/linux-$(uname -m)-asan/hull-vm-runner"
 
   fuzz-smoke:
     runs-on: ubuntu-24.04
@@ -55,7 +61,11 @@ jobs:
         run: make -C runner fuzz-run HULL=hull FUZZ_CC=clang FUZZ_SECONDS=60
 
   guest-init:
-    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - name: static build, warnings are errors

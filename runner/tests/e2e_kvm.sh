@@ -83,7 +83,7 @@ setup() {
 [ -n "${SETUP_ONLY:-}" ] && { setup; echo "trust file: $W/trust.json"; exit 0; }
 : > "$LOG"
 setup
-{ echo "# hull-vm KVM qualification $(date -u +%FT%TZ) on $(hostname) ($(uname -r))"
+{ echo "# hull-vm KVM qualification $(date -u +%FT%TZ) on $(hostname) ($(uname -m), $(uname -r))"
   echo "# runner $(sha256sum /usr/local/lib/hull-vm/hull-vm-runner | cut -c1-64)"
   echo "# cli    $(sha256sum "$CLI" | cut -c1-64)"
   ( cd /var/lib/hull-vm/images && sha256sum vmlinux rootfs.ext4 build-rootfs.ext4 ) | sed 's/^/# /'

@@ -9,7 +9,9 @@
 # own in-guest sandbox stays fully in force as a second layer inside the VM.
 #
 # usage: guest/images/build-kernel.sh OUT_DIR
-# Produces OUT_DIR/vmlinux (and vmlinux.config). Needs docker, curl, sha256sum.
+# Produces OUT_DIR/vmlinux (and vmlinux.config) for the host's architecture:
+# on x86_64 the ELF vmlinux, on aarch64 the arm64 Image (the format Firecracker
+# boots there), under the same file name. Needs docker, curl, sha256sum.
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
 set -euo pipefail
@@ -21,6 +23,13 @@ mkdir -p "$OUT"; OUT=$(cd "$OUT" && pwd -P)
 KERNEL_SRC_URL=${HVM_KERNEL_SRC_URL:-$KERNEL_SRC_URL}
 KERNEL_SRC_SHA256=${HVM_KERNEL_SRC_SHA256:-$KERNEL_SRC_SHA256}
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+case "$(uname -m)" in
+    x86_64)        KARCH=x86;   KTARGET=vmlinux; KOUT=vmlinux;                 cfg=x86_64 ;;
+    aarch64|arm64) KARCH=arm64; KTARGET=Image;   KOUT=arch/arm64/boot/Image;   cfg=aarch64 ;;
+    *) echo "build-kernel: unsupported host architecture $(uname -m)" >&2; exit 1 ;;
+esac
+cu=KERNEL_CONFIG_URL_$cfg; cs=KERNEL_CONFIG_SHA256_$cfg
+KERNEL_CONFIG_URL=${!cu}; KERNEL_CONFIG_SHA256=${!cs}
 
 fetch() {
     curl -fsSL --retry 5 -o "$3.part" "$1"
@@ -38,13 +47,13 @@ docker run --rm -v "$tmp:/w" "$BASE_IMAGE" bash -euc '
   cp /w/fc.config .config
   ./scripts/config --enable SECURITY_LANDLOCK \
                    --set-str LSM "landlock,lockdown,yama,loadpin,safesetid,integrity,selinux,smack,tomoyo,apparmor,bpf"
-  make olddefconfig >/dev/null
+  make ARCH='"$KARCH"' olddefconfig >/dev/null
   grep -q "^CONFIG_SECURITY_LANDLOCK=y" .config
   # No build time, user, host or build count in the image (reproducible builds).
   export KBUILD_BUILD_TIMESTAMP="2026-01-01 00:00:00 UTC" KBUILD_BUILD_USER=hull-vm \
          KBUILD_BUILD_HOST=hull-vm KBUILD_BUILD_VERSION=1
-  make -j"$(nproc)" vmlinux >/dev/null
-  cp vmlinux /w/vmlinux && cp .config /w/vmlinux.config
+  make ARCH='"$KARCH"' -j"$(nproc)" '"$KTARGET"' >/dev/null
+  cp '"$KOUT"' /w/vmlinux && cp .config /w/vmlinux.config
   cd /w && rm -rf linux-*/
   chown '"$(id -u):$(id -g)"' /w/vmlinux /w/vmlinux.config'
 install -m 0444 "$tmp/vmlinux" "$OUT/vmlinux"
