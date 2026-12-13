@@ -1,0 +1,6 @@
+{
+  "scope": "plain, names_ok, count_nodes and kv_scalar in runner/src/parse_worker.c: the checks that decide what of an untrusted package.sig or build-guest result.json reaches the root runner in the parse worker's summary.",
+  "files": {
+    "runner/src/parse_worker.c": "2989d01d695b84f620899d1566d4b9eec0dc6df835af8a57c9105834a49cb8cf"
+  }
+}

@@ -1,0 +1,63 @@
+{
+  "cbmc": {
+    "harness": "harness.c",
+    "sources": {},
+    "flags": [
+      "--bounds-check",
+      "--pointer-check",
+      "--pointer-overflow-check",
+      "--unsigned-overflow-check",
+      "--signed-overflow-check",
+      "--pointer-primitive-check",
+      "--memory-leak-check",
+      "--unwinding-assertions",
+      "--no-standard-checks",
+      "--drop-unused-functions"
+    ],
+    "checks": [
+      {"function": "check_plain", "length": 4},
+      {"function": "check_names_ok", "length": 4},
+      {"function": "check_count_nodes_leaf", "length": 2, "unwind": 3, "unwindset": "count_nodes:2", "flags": ["--no-simplify"]},
+      {"function": "check_count_nodes_array", "length": 2, "unwind": 3, "unwindset": "count_nodes:2", "flags": ["--no-simplify"]},
+      {"function": "check_count_nodes_object", "length": 2, "unwind": 3, "unwindset": "count_nodes:2", "flags": ["--no-simplify"]},
+      {"function": "check_kv_scalar", "length": 4}
+    ],
+    "mutants": [
+      {
+        "name": "plain-no-nul-check",
+        "file": "runner/src/parse_worker.c",
+        "from": "return s && len <= max && strlen(s) == len;   /* no embedded NUL */",
+        "to": "return s && len <= max;",
+        "check": "check_plain"
+      },
+      {
+        "name": "plain-off-by-one",
+        "file": "runner/src/parse_worker.c",
+        "from": "return s && len <= max && strlen(s) == len;   /* no embedded NUL */",
+        "to": "return s && len < max && strlen(s) == len;",
+        "check": "check_plain"
+      },
+      {
+        "name": "names-empty-key",
+        "file": "runner/src/parse_worker.c",
+        "from": "if (!plain(mb->key, mb->key_len, PW_MAX_NAME) || !mb->key_len) return 0;",
+        "to": "if (!plain(mb->key, mb->key_len, PW_MAX_NAME)) return 0;",
+        "check": "check_names_ok"
+      },
+      {
+        "name": "count-no-decrement",
+        "file": "runner/src/parse_worker.c",
+        "from": "    budget--;\n",
+        "to": "\n",
+        "check": "check_count_nodes_array"
+      },
+      {
+        "name": "scalar-any-type",
+        "file": "runner/src/parse_worker.c",
+        "from": "if (v && sh_json_type(v) == SH_JSON_STRING &&\n        plain(",
+        "to": "if (v &&\n        plain(",
+        "check": "check_kv_scalar"
+      }
+    ]
+  }
+}

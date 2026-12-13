@@ -143,4 +143,9 @@ fuzz-run: fuzz
 	  grep -E 'stat::number_of_executed_units|stat::new_units_added|ERROR|SUMMARY|crash-' $(FUZZ_BUILD)/fuzz_$$f.log; \
 	  [ $$rc -eq 0 ] || exit 1; done
 
-.PHONY: asan fuzz fuzz-run
+# Formal checks (formal/, tools/formal.py). Needs the pinned CBMC: HV_CBMC, or
+# tools/formal.py --fetch DIR. Never a build or runtime dependency.
+formal-check:
+	python3 ../tools/formal.py --output $(BUILD)/formal
+
+.PHONY: asan fuzz fuzz-run formal-check
