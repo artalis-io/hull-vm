@@ -156,9 +156,19 @@ Anything else is ignored and listed in the review.
 | `trusted` | Valid signature, signer in the trust file | Allowed after approval |
 | `untrusted` | Valid signature, unknown signer | Denied |
 | `missing` | No `package.sig` | Denied |
-| `invalid` | Verify fails, binary modified, legacy or malformed signature | Denied |
+| `invalid` | Verify fails, binary modified, legacy or malformed signature, development-Hull build | Denied |
 
 Approval can never override any outcome but `trusted`.
+
+**Release Hull only.** A release Hull from gethull.dev writes `platform.gethull` into
+`package.sig`: the gethull-signed manifest of the platform archives the app links,
+inside the app signature. A Hull built from source has no such layer to embed (it
+builds only with `--no-verify-platform`), so nothing attests the runtime linked into
+the app. Hull's verifier refuses that shape. When that is its only finding, the
+runner reports `invalid` with reason `dev_hull_build` and says so in words; a
+release package with the layer stripped also fails the app signature and stays
+`signature_invalid`. The way to run code from a development tree is `hull-vm run
+<dir>`: it is built by the pinned release Hull in a build guest.
 
 **Guest re-check.** The guest starts `app --verify-sig /pkg/signer.pub`. The Hull
 runtime then refuses to start if its runtime manifest or modules differ from the

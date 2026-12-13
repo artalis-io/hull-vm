@@ -124,6 +124,37 @@ mkdir -p "$W/tbin" && cp -R "$W/pkg/." "$W/tbin/" && printf 'x' >> "$W/tbin/app"
 stage "$W/tbin"
 [ "$(jq -r .signature.reason "$W/st.json")" = binary_modified ] && ok "tampered payload: invalid (binary_modified)" || bad "tampered payload" "$(jq -c .signature "$W/st.json")"
 
+# The gethull layer is inside the signed payload: stripping it from a release
+# build is tampering, and must not pass for a development build.
+mkdir -p "$W/tgh" && cp -R "$W/pkg/." "$W/tgh/"
+jq -c 'del(.platform.gethull)' "$W/pkg/package.sig" > "$W/tgh/package.sig"
+stage "$W/tgh"
+[ "$(jq -r .signature.reason "$W/st.json")" = signature_invalid ] && ok "gethull layer stripped: invalid (signature_invalid)" || bad "gethull stripped" "$(jq -c .signature "$W/st.json")"
+
+# HULL_DEV=<hull source tree, after `make && make platform`>: a package built
+# by a development Hull (no gethull.dev layer) is refused with its own reason.
+if [ -n "${HULL_DEV:-}" ]; then
+    mkdir -p "$W/devh/keys" "$W/devh/pkg" "$W/devh/home"; chmod 700 "$W/devh" "$W/devh/home"; cp "$SAMPLE/app.ts" "$W/devh/pkg/"
+    ( export HOME=$W/devh/home HULL_CACHE_DIR=$W/devh/home/cache
+      cd "$W/devh/keys" && "$HULL_DEV/build/hull" keygen dev >/dev/null 2>&1 \
+      && "$HULL_DEV/build/hull" sign-platform --dir "$W/devh/keys/" "$W/devh/keys/dev" >/dev/null 2>&1 \
+      || "$HULL_DEV/build/hull" sign-platform --dir "$HULL_DEV/build/" "$W/devh/keys/dev" >/dev/null 2>&1
+      ps=$W/devh/keys/platform.sig; [ -f "$ps" ] || ps=$HULL_DEV/build/platform.sig
+      "$HULL_DEV/build/hull" build --no-verify-platform --sign "$W/devh/keys/dev.key" --platform-sig "$ps" \
+          -o "$W/devh/pkg/app" "$W/devh/pkg" >"$W/devh/build.out" 2>&1 )
+    if [ -f "$W/devh/pkg/package.sig" ] && [ "$(jq -r '.platform.gethull // "none"' "$W/devh/pkg/package.sig")" = none ]; then
+        printf '{"signers":[{"name":"e2e-dev","public_key":"%s","kind":"publisher"},{"name":"e2e-devhull","public_key":"%s","kind":"publisher"}]}\n' \
+            "$(cat "$W/keys/dev.pub")" "$(cut -c1-64 "$W/devh/keys/dev.pub")" > "$W/trust.json"
+        stage "$W/devh/pkg"
+        [ "$(jq -r .signature.status "$W/st.json")/$(jq -r .signature.reason "$W/st.json")" = invalid/dev_hull_build ] \
+            && ok "development-Hull build (trusted key): invalid (dev_hull_build)" || bad "dev hull build" "$(jq -c .signature "$W/st.json")"
+        echo "    report: $(jq -c '.signature | {status, reason, detail}' "$W/st.json")"
+        launch; [ "$(jq -r .ok "$W/run.json")" = false ] && ok "development-Hull build: launch refused ($(jq -r .reason "$W/run.json"))" || bad "dev hull launch"
+    else
+        bad "dev hull package not built" "$(tail -3 "$W/devh/build.out")"
+    fi
+fi
+
 echo "== review binding"
 stage "$W/pkg"
 SID=$(jq -r .stage_id "$W/st.json")

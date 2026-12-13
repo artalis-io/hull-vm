@@ -12,7 +12,12 @@
 #   - CLI=<hull-vm binary>, HULL=<pinned hull>, SAMPLE=<repo>/sample;
 #   - outbound HTTPS to example.com and proof.ovh.net (the brokered origins);
 #   - optional: docker (caller identity checks as other uids),
-#     RESTART=1 with `sudo -n systemctl restart hull-vm-runner` allowed.
+#     RESTART=1 with `sudo -n systemctl restart hull-vm-runner` allowed;
+#     CRASH=1: SIGKILL the runner with a run live (`sudo -n systemctl kill
+#     --kill-whom=main --signal=SIGKILL hull-vm-runner` if allowed, otherwise the
+#     script asks the operator to run it and waits CRASH_WAIT seconds, default 600);
+#     HULL_DEV=<hull source tree after `make && make platform`>: also check a
+#     package built by a development Hull.
 #
 # Writes WORK_DIR/qualification.log: every command and its observed result.
 # SPDX-License-Identifier: AGPL-3.0-or-later
@@ -60,6 +65,12 @@ setup() {
     "$HULL" build --sign "$W/keys/publisher.key" --platform-sig "$W/keys/platform.sig" -o "$W/crash/app" "$W/crash" >/dev/null 2>&1
     printf 'id,amount\n1,10\n2,32\n' > "$W/data.csv"
     echo "HOST-ONLY SECRET" > "$W/host-secret.txt"
+    if [ -n "${HULL_DEV:-}" ]; then # a development Hull: no gethull.dev layer (signed by the trusted publisher)
+        rm -rf "$W/devh"; mkdir -p "$W/devh"; cp "$SAMPLE/app.ts" "$W/devh/"
+        "$HULL_DEV/build/hull" sign-platform --dir "$HULL_DEV/build/" "$W/keys/publisher" >/dev/null 2>&1
+        "$HULL_DEV/build/hull" build --no-verify-platform --sign "$W/keys/publisher.key" \
+            --platform-sig "$HULL_DEV/build/platform.sig" -o "$W/devh/app" "$W/devh" >"$W/build-devh.log" 2>&1
+    fi
 }
 
 [ -n "${SETUP_ONLY:-}" ] && { setup; echo "trust file: $W/trust.json"; exit 0; }
@@ -133,6 +144,16 @@ for c in "pkg-other:untrusted" "missing:missing" "tman:invalid" "tbin:invalid"; 
         && ok "$d: $want; check rc 10, run refused rc 10" || bad "$d" "check=$crc run=$rrc $(grep -m1 '^signature' "$W/check-$d.out")"
 done
 
+if [ -n "${HULL_DEV:-}" ]; then
+    sec "package built by a development Hull (no gethull.dev layer), trusted signer"
+    hv check "$W/devh" > "$W/check-devh.out" 2>&1; crc=$?
+    hvy run "$W/devh" > /dev/null 2>"$W/run-devh.err"; rrc=$?
+    cat "$W/check-devh.out" >> "$LOG"
+    grep -q 'dev_hull_build' "$W/check-devh.out" && grep -q 'development (non-release) Hull' "$W/check-devh.out" \
+        && [ $crc = 10 ] && [ $rrc = 10 ] && ok "devh: invalid (dev_hull_build) with the reason in words; check rc 10, run refused rc 10" \
+        || bad "devh" "check=$crc run=$rrc $(grep -m1 '^signature' "$W/check-devh.out")"
+fi
+
 sec "approval is bound to the reviewed artifact and policy"
 rm -rf "$W/chg"; mkdir "$W/chg"; cp "$W/pkg/app.ts" "$W/chg/"
 "$HULL" build --sign "$W/keys/publisher.key" --platform-sig "$W/keys/platform.sig" -o "$W/chg/app" "$W/chg" >/dev/null 2>&1
@@ -195,6 +216,33 @@ if [ -n "${RESTART:-}" ]; then
     [ "$(pgrep -c -x firecracker)" = 0 ] && ok "VMM gone after restart" || bad "VMM after restart"
     curl -s --max-time 2 "$U6" >/dev/null && bad "loopback after restart" || ok "loopback gone after restart"
     hv status "$R6" | grep -qE 'run_ended|^grants' && ! hv status "$R6" | grep -q ' active ' && ok "no grant active after restart" || bad "grants after restart"
+fi
+
+if [ -n "${CRASH:-}" ]; then
+    sec "runner crash (SIGKILL with a run live): stale VMM reaped, nothing revived"
+    hvy run "$W/pkg" > "$W/run7.out" 2>/dev/null; R7=$(field run "$W/run7.out"); U7=$(field url "$W/run7.out")
+    hv allow "$R7" https://example.com --ttl 10m >/dev/null
+    old=$(pgrep -o -x hull-vm-runner); vmm=$(pgrep -x firecracker | tr '\n' ' ')
+    echo "runner pid $old, VMM pids $vmm, run $R7" >> "$LOG"
+    KILL="systemctl kill --kill-whom=main --signal=SIGKILL hull-vm-runner"
+    if ! sudo -n /usr/bin/$KILL 2>/dev/null; then
+        echo "  >> operator: run now on this host:  sudo $KILL" | tee -a "$LOG"
+    fi
+    new=""; for _ in $(seq 1 "${CRASH_WAIT:-600}"); do
+        new=$(pgrep -o -x hull-vm-runner); [ -n "$new" ] && [ "$new" != "$old" ] && hv status >/dev/null 2>&1 && break
+        new=""; sleep 1
+    done
+    [ -n "$new" ] && ok "runner SIGKILLed (pid $old) and restarted by systemd (pid $new)" || bad "runner did not restart"
+    sleep 2
+    left=0; for p in $vmm; do kill -0 "$p" 2>/dev/null && left=1; done
+    [ $left = 0 ] && [ "$(pgrep -c -x firecracker)" = 0 ] && ok "stale VMM gone" || bad "stale VMM" "$(pgrep -x firecracker | tr '\n' ' ')"
+    curl -s --max-time 2 "$U7" >/dev/null && bad "loopback after crash" || ok "loopback gone after crash"
+    [ ! -e "/srv/hull-vm/jail/firecracker/$R7" ] && ok "jail removed" || bad "jail left"
+    ls -d /sys/fs/cgroup/system.slice/hull-vm-runner.service/vms/$R7 >/dev/null 2>&1 && bad "cgroup left" || ok "per-VM cgroup removed"
+    hv status "$R7" > "$W/crash-status.out" 2>&1
+    grep -q 'aborted' "$W/crash-status.out" && grep -q 'runner_restarted' "$W/crash-status.out" && ! grep -q ' active ' "$W/crash-status.out" \
+        && ok "run aborted (runner_restarted), no grant revived" || bad "run state after crash" "$(head -5 "$W/crash-status.out")"
+    sudo -n /usr/bin/journalctl -u hull-vm-runner --since "-15min" --no-pager 2>/dev/null | grep -E 'SIGKILL|firecracker|Killing' >> "$LOG"
 fi
 
 echo "== $PASS passed, $FAIL failed" | tee -a "$LOG"

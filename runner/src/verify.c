@@ -19,6 +19,8 @@
  *      still checked for self-consistency (valid signature, unknown signer).
  *
  *   trusted | untrusted | missing | invalid. Only `trusted` may launch.
+ *   A package built by a development Hull (no platform.gethull layer) is
+ *   `invalid` with reason dev_hull_build (docs/design.md §4).
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
@@ -119,7 +121,7 @@ static void keep_failures(HvSigReport *r, const char *out)
         if (strstr(line, "FAILED") || strstr(line, "MODIFIED") || strstr(line, "MISSING") ||
             strstr(line, "Missing") || strstr(line, "Modified") || strstr(line, "Unsigned") ||
             strstr(line, "expected:") || strstr(line, "actual:") || strstr(line, "invalid") ||
-            strstr(line, "cannot") || (line[0] == ' ' && line[1] == ' ')) {
+            strstr(line, "cannot") || strstr(line, "[sig]") || (line[0] == ' ' && line[1] == ' ')) {
             char *s = line;
             while (*s == ' ') s++;
             if (*s) {
@@ -130,6 +132,27 @@ static void keep_failures(HvSigReport *r, const char *out)
         if (!nl) break;
         p = nl + 1;
     }
+}
+
+/* A release Hull (gethull.dev) writes package.sig.platform.gethull: the signed
+ * manifest of the platform archives the app links. A Hull built from source
+ * has none to embed (and builds only with --no-verify-platform). */
+static int has_release_layer(const ShJsonValue *sig)
+{
+    const ShJsonValue *plat = sh_json_get(sig, "platform");
+    const ShJsonValue *gh = (plat && sh_json_type(plat) == SH_JSON_OBJECT) ? sh_json_get(plat, "gethull") : NULL;
+    if (!gh || sh_json_type(gh) != SH_JSON_OBJECT) return 0;
+    const char *m = hv_json_str(gh, "manifest"), *g = hv_json_str(gh, "signature");
+    return m && *m && g && *g;
+}
+
+static void dev_hull(HvSigReport *r)
+{
+    set(r, "invalid", "dev_hull_build",
+        "the app was built with a development (non-release) Hull: package.sig has no gethull.dev "
+        "platform layer, so nothing attests the Hull runtime linked into it");
+    detail(r, "rebuild it with a release Hull from gethull.dev, or run the source tree "
+              "(hull-vm run <dir>) to build it in a build guest");
 }
 
 int hv_verify_decide(const HvConfig *c, const HvTrust *t, const char *pkg, HvSigReport *r,
@@ -259,7 +282,17 @@ int hv_verify_decide(const HvConfig *c, const HvTrust *t, const char *pkg, HvSig
         hv_err_set(e, HV_DEPENDENCY, "hull_unavailable", "cannot run the verifier %s", c->hull);
         return -1;
     }
+    int dev = !has_release_layer(r->sig);
     if (!(WIFEXITED(status) && WEXITSTATUS(status) == 0)) {
+        /* Hull's verifier names it ("gethull layer: MISSING"); classify it
+         * as a development build only when that is its one finding, so a
+         * release package stripped of the layer stays signature_invalid. */
+        if (dev && out && strstr(out, "gethull layer: MISSING") &&
+            strstr(out, "FAILED - 1 issue(s)") && !strstr(out, "App layer: FAILED")) {
+            dev_hull(r);
+            free(out);
+            return 0;
+        }
         set(r, "invalid", "signature_invalid", NULL);
         keep_failures(r, out ? out : "");
         if (!r->detail.len) {
@@ -271,6 +304,10 @@ int hv_verify_decide(const HvConfig *c, const HvTrust *t, const char *pkg, HvSig
         return 0;
     }
     free(out);
+    if (dev) { /* a verifier without the pinned gethull key let it through */
+        dev_hull(r);
+        return 0;
+    }
     if (!signer) {
         char l[700];
         snprintf(l, sizeof l, "the signature is valid, but its key is not in the host trust file (%s)",
