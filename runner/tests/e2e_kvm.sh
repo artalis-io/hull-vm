@@ -1,8 +1,25 @@
 #!/usr/bin/env bash
-# e2e_kvm.sh - qualification of the Firecracker milestone on a real KVM host,
-# through the normal CLI, against an installed SYSTEM runner (root + jailer).
+# e2e_kvm.sh - VM acceptance through the normal CLI: the same user-visible
+# checks on every backend, with backend-specific checks recorded as such.
 #
 # usage: runner/tests/e2e_kvm.sh WORK_DIR
+#
+# HV_TARGET selects the host (default linux-system):
+#   linux-system  a SYSTEM runner (root + jailer) installed with
+#                 packaging/install-system.sh: Firecracker on KVM. This is the
+#                 qualification target of Milestones 1 and 2.
+#   macos-dev     a DEV runner this script starts itself: the vz backend
+#                 (Virtualization.framework) with isolation "none". Needs
+#                 RUNNER (hull-vm-runner), VZ_HELPER (hull-vm-vz), IMAGES (an
+#                 aarch64 image set: vmlinux, rootfs.ext4, build-rootfs.ext4),
+#                 E2FS (the e2fsprogs sbin directory), and a WORK_DIR prepared
+#                 with SETUP_ONLY=1 on an aarch64 Linux host (the packages are
+#                 linux-aarch64), on a short path without symlinks (macOS Unix
+#                 socket paths are short). HULL is the host's hull (the
+#                 verifier). Restart and crash act on that runner process; the
+#                 guest-exit hook is set in its environment.
+# A check that does not apply to the target is logged as "N/A (why)" and
+# counted apart: it is not a pass.
 #
 # Needs, on the host:
 #   - hull-vm-runner installed by packaging/install-system.sh, with WORK_DIR/trust.json
@@ -42,8 +59,40 @@ PASS=0; FAIL=0
 ok()  { PASS=$((PASS+1)); echo "  PASS: $1" | tee -a "$LOG"; }
 bad() { FAIL=$((FAIL+1)); echo "  FAIL: $1 ${2:+(got: $2)}" | tee -a "$LOG"; }
 sec() { echo "== $1" | tee -a "$LOG"; }
-hv()  { echo "\$ hull-vm $*" >>"$LOG"; sg hull-vm -c "$(printf '%q ' "$CLI" "$@")" ; }
-hvy() { echo "\$ hull-vm $* (approved: y)" >>"$LOG"; printf 'y\ny\n' | sg hull-vm -c "$(printf '%q ' "$CLI" "$@")"; }
+NA=0
+na()  { NA=$((NA+1)); echo "  N/A: $1 ($2)" | tee -a "$LOG"; }
+TARGET=${HV_TARGET:-linux-system}
+case "$TARGET" in
+    linux-system)
+        VMM=firecracker; STATE=/var/lib/hull-vm; SOCK=/run/hull-vm/runner.sock
+        clix() { sg hull-vm -c "$(printf '%q ' "$CLI" "$@")"; }
+        apix() { sg hull-vm -c "curl -s --unix-socket $SOCK $(printf '%q ' "$@")"; }
+        nonloop() { ss -ltn | awk '{print $4}' | grep ":$1\$" | grep -v '^127.0.0.1:'; }
+        runner_restart() { sudo -n /usr/bin/systemctl restart hull-vm-runner; sleep 2; }
+        ;;
+    macos-dev)
+        VMM=hull-vm-vz; STATE=$W/state; SOCK=$W/cli-state/runner.sock
+        RUNNER=${RUNNER:?set RUNNER}; VZ_HELPER=${VZ_HELPER:?set VZ_HELPER}
+        IMAGES=${IMAGES:?set IMAGES}; E2FS=${E2FS:?set E2FS}
+        export HULL_VM_RUNNER=dev
+        clix() { "$CLI" "$@"; }
+        apix() { curl -s --unix-socket "$SOCK" "$@"; }
+        nonloop() { lsof -nP -iTCP:"$1" -sTCP:LISTEN 2>/dev/null | awk 'NR>1{print $9}' | grep -v '^127.0.0.1:'; }
+        runner_start() { # [VAR=value ...]: the dev runner, until it answers
+            env "$@" "$RUNNER" --config "$W/runner.json" serve >> "$W/runner.log" 2>&1 &
+            echo $! > "$W/runner.pid"
+            for _ in $(seq 1 100); do apix http://x/v1/health >/dev/null 2>&1 && return 0; sleep 0.1; done
+            echo "the dev runner did not start:"; tail -5 "$W/runner.log"; exit 2
+        }
+        runner_stop() { local p; p=$(cat "$W/runner.pid" 2>/dev/null) || return 0
+            kill -TERM "$p" 2>/dev/null; for _ in $(seq 1 100); do kill -0 "$p" 2>/dev/null || break; sleep 0.1; done; }
+        runner_restart() { runner_stop; runner_start "$@"; }
+        ;;
+    *) echo "unknown HV_TARGET $TARGET"; exit 2 ;;
+esac
+vmm_count() { pgrep -x "$VMM" | wc -l | tr -d ' '; }
+hv()  { echo "\$ hull-vm $*" >>"$LOG"; clix "$@"; }
+hvy() { echo "\$ hull-vm $* (approved: y)" >>"$LOG"; printf 'y\ny\n' | clix "$@"; }
 field() { awk -v k="$1" '$1==k{print $2}' "$2"; }
 fetch() { curl -s --max-time 60 "$1"; }
 
@@ -69,6 +118,12 @@ setup() {
     rm -rf "$W/tman"; cp -r "$W/pkg" "$W/tman"
     jq -c '.manifest.hosts += ["attacker.example"]' "$W/pkg/package.sig" > "$W/tman/package.sig"
     rm -rf "$W/tbin"; cp -r "$W/pkg" "$W/tbin"; printf x >> "$W/tbin/app"
+    # Approval binding: chg-a, and chg-b (the same app re-signed after a change).
+    for d in chg-a chg-b; do
+        rm -rf "${W:?}/${d:?}"; mkdir "$W/$d"; cp "$SAMPLE/app.ts" "$W/$d/"
+        [ "$d" = chg-b ] && sed -i 's/hull-vm-sample/hull-vm-sample-v2/' "$W/$d/app.ts"
+        "$HULL" build --sign "$W/keys/publisher.key" --platform-sig "$W/keys/platform.sig" -o "$W/$d/app" "$W/$d" >/dev/null 2>&1
+    done
     rm -rf "$W/crash"; mkdir "$W/crash"
     printf 'import { app } from "hull:app";\napp.manifest({ modules: ["hull/http-server@1"] });\napp.get("/", (_q, r) => r.json({}));\nthrow new Error("boom at startup");\n' > "$W/crash/app.ts"
     "$HULL" build --sign "$W/keys/publisher.key" --platform-sig "$W/keys/platform.sig" -o "$W/crash/app" "$W/crash" >/dev/null 2>&1
@@ -84,13 +139,35 @@ setup() {
 
 [ -n "${SETUP_ONLY:-}" ] && { setup; echo "trust file: $W/trust.json"; exit 0; }
 : > "$LOG"
-setup
-{ echo "# hull-vm KVM qualification $(date -u +%FT%TZ) on $(hostname) ($(uname -m), $(uname -r))"
-  echo "# runner $(sha256sum /usr/local/lib/hull-vm/hull-vm-runner | cut -c1-64)"
-  echo "# cli    $(sha256sum "$CLI" | cut -c1-64)"
-  ( cd /var/lib/hull-vm/images && sha256sum vmlinux rootfs.ext4 build-rootfs.ext4 ) | sed 's/^/# /'
-  echo "# firecracker $(/usr/local/lib/hull-vm/firecracker --version | head -1)"; } >> "$LOG"
-cmp -s "$W/trust.json" /etc/hull-vm/trust.json || { echo "install $W/trust.json as /etc/hull-vm/trust.json first"; exit 2; }
+if [ "$TARGET" = linux-system ]; then
+    setup
+    { echo "# hull-vm KVM qualification $(date -u +%FT%TZ) on $(hostname) ($(uname -m), $(uname -r))"
+      echo "# target linux-system"
+      echo "# runner $(sha256sum /usr/local/lib/hull-vm/hull-vm-runner | cut -c1-64)"
+      echo "# cli    $(sha256sum "$CLI" | cut -c1-64)"
+      ( cd /var/lib/hull-vm/images && sha256sum vmlinux rootfs.ext4 build-rootfs.ext4 ) | sed 's/^/# /'
+      echo "# firecracker $(/usr/local/lib/hull-vm/firecracker --version | head -1)"; } >> "$LOG"
+    cmp -s "$W/trust.json" /etc/hull-vm/trust.json || { echo "install $W/trust.json as /etc/hull-vm/trust.json first"; exit 2; }
+else
+    # The work dir was prepared (SETUP_ONLY=1) on an aarch64 Linux host.
+    [ -f "$W/trust.json" ] && [ -d "$W/pkg" ] && [ -d "$W/chg-a" ] || { echo "prepare $W with SETUP_ONLY=1 on aarch64 Linux first"; exit 2; }
+    printf '{"default_grant_ttl_s":300,"max_grant_ttl_s":3600,"deny_hosts":[],"allow_input":true}\n' > "$W/policy.json"
+    cat > "$W/runner.json" <<CFG
+{"mode":"dev","state_dir":"$STATE","socket":"$SOCK","trust_file":"$W/trust.json",
+ "policy_file":"$W/policy.json","hull":"$HULL",
+ "vm":{"backend":"vz","isolation":"none","kernel":"$IMAGES/vmlinux","rootfs":"$IMAGES/rootfs.ext4",
+       "build_rootfs":"$IMAGES/build-rootfs.ext4","boot_timeout_s":60,"vz":{"binary":"$VZ_HELPER"},
+       "ext4":{"mkfs":"$E2FS/mkfs.ext4","debugfs":"$E2FS/debugfs"}}}
+CFG
+    { echo "# hull-vm VM acceptance $(date -u +%FT%TZ) on $(hostname) ($(uname -m), macOS $(sw_vers -productVersion))"
+      echo "# target macos-dev (vz, isolation none: development, not an isolation boundary)"
+      echo "# runner $(shasum -a 256 "$RUNNER" | cut -c1-64)"
+      echo "# vz     $(shasum -a 256 "$VZ_HELPER" | cut -c1-64)"
+      echo "# cli    $(shasum -a 256 "$CLI" | cut -c1-64)"
+      ( cd "$IMAGES" && shasum -a 256 vmlinux rootfs.ext4 build-rootfs.ext4 ) | sed 's/^/# /'; } >> "$LOG"
+    trap 'runner_stop' EXIT
+    runner_start
+fi
 
 sec "signed package: review, approval, launch, loopback, input, host files"
 hv check "$W/pkg" --input "$W/data.csv" > "$W/check.out"; rc=$?
@@ -102,9 +179,13 @@ fetch "$U1" | grep -q hull-vm-sample && ok "app answers at the printed URL" || b
 fetch "${U1}read?name=data.csv" | grep -q 'id,amount' && ok "selected input readable at input/data.csv" || bad "input readable"
 fetch "${U1}read?name=host-secret.txt" | grep -q not_found && ok "another host file is not there" || bad "host file absent"
 fetch "${U1}etc-hosts" | grep -q 'hull-vm guest' && ok "/etc/hosts in the app is the guest's, not the host's" || bad "guest /etc/hosts"
-[ -z "$(ss -ltn | awk '{print $4}' | grep ":${U1##*:}\$" | grep -v '^127.0.0.1:')" ] && ok "published on 127.0.0.1 only" || bad "loopback only"
+P1=${U1##*:}; P1=${P1%/}
+[ -z "$(nonloop "$P1")" ] && ok "published on 127.0.0.1 only" || bad "loopback only"
 
 sec "per-VM cgroup with limits"
+if [ "$TARGET" != linux-system ]; then
+    na "per-VM cgroup with limits" "backend-specific: Linux jailer cgroups; the vz backend has no confinement provider yet"
+else
 FCP=$(pgrep -f "firecracker --id $R1" | head -1)
 CG=$(sed -n 's/^0:://p' /proc/$FCP/cgroup 2>/dev/null)
 case "$CG" in */hull-vm-runner.service/vms/$R1)
@@ -114,6 +195,7 @@ case "$CG" in */hull-vm-runner.service/vms/$R1)
         && ok "limits: memory.max $MM, cpu.max $CM, pids.max $PM" || bad "cgroup limits" "$MM / $CM / $PM";;
   *) bad "VMM cgroup" "$CG";;
 esac
+fi
 
 sec "HTTPS through the broker (real origin, end-to-end TLS)"
 F="${U1}fetch?url=https://example.com/"
@@ -133,8 +215,8 @@ fetch "${U1}fetch?url=https://example.com/" | grep -q '"status":200' && fetch "$
 sec "grants cut live streams (revoke and expiry)"
 hvy run "$W/pkg-stream" > "$W/run3.out" 2>/dev/null; R3=$(field run "$W/run3.out"); U3=$(field url "$W/run3.out")
 hv allow "$R3" https://proof.ovh.net --ttl 5m >/dev/null
-( fetch "${U3}stream?url=https://proof.ovh.net/files/1Gb.dat" > "$W/stream1.out" ) & sleep 5
-hv revoke "$R3" https://proof.ovh.net >> "$LOG"; wait
+( fetch "${U3}stream?url=https://proof.ovh.net/files/1Gb.dat" > "$W/stream1.out" ) & fpid=$!; sleep 5
+hv revoke "$R3" https://proof.ovh.net >> "$LOG"; wait "$fpid"   # only the fetch (a dev runner is a job too)
 grep -q '"phase":"body"' "$W/stream1.out" && grep -q '"code":"io_error"' "$W/stream1.out" \
     && ok "revoke cut an in-flight stream: $(jq -c '{bytes,ms,error:.error.code}' "$W/stream1.out")" || bad "revoke cut stream" "$(cat "$W/stream1.out")"
 hv allow "$R3" https://proof.ovh.net --ttl 8s >/dev/null
@@ -164,16 +246,14 @@ if [ -n "${HULL_DEV:-}" ]; then
 fi
 
 sec "approval is bound to the reviewed artifact and policy"
-rm -rf "$W/chg"; mkdir "$W/chg"; cp "$W/pkg/app.ts" "$W/chg/"
-"$HULL" build --sign "$W/keys/publisher.key" --platform-sig "$W/keys/platform.sig" -o "$W/chg/app" "$W/chg" >/dev/null 2>&1
+# chg-a is reviewed; chg-b, the same app changed and re-signed, is what then runs.
+rm -rf "${W:?}/chg"; cp -r "$W/chg-a" "$W/chg"
 D=$(hv check "$W/chg" | awk '/^review /{print $2}')
-sed -i 's/hull-vm-sample/hull-vm-sample-v2/' "$W/chg/app.ts"
-"$HULL" build --sign "$W/keys/publisher.key" --platform-sig "$W/keys/platform.sig" -o "$W/chg/app" "$W/chg" >/dev/null 2>&1
+rm -rf "${W:?}/chg"; cp -r "$W/chg-b" "$W/chg"
 hv run "$W/chg" --approve "$D" > /dev/null 2>"$W/chg.err"; rc=$?
 [ $rc = 5 ] && grep -q 'review changed since it was approved' "$W/chg.err" && ok "re-signed change after approval: refused before launch (CLI)" || bad "changed after approval" "rc=$rc"
-S=/run/hull-vm/runner.sock
-SID=$(sg hull-vm -c "curl -s --unix-socket $S -d '{\"path\":\"$W/chg\"}' http://x/v1/stage" | jq -r .stage_id)
-r=$(sg hull-vm -c "curl -s --unix-socket $S -d '{\"stage_id\":\"$SID\",\"review_digest\":\"$D\"}' http://x/v1/runs")
+SID=$(apix -d "{\"path\":\"$W/chg\"}" http://x/v1/stage | jq -r .stage_id)
+r=$(apix -d "{\"stage_id\":\"$SID\",\"review_digest\":\"$D\"}" http://x/v1/runs)
 [ "$(echo "$r" | jq -r .reason)" = review_stale ] && ok "the runner itself refuses the stale approval (review_stale)" || bad "runner stale" "$r"
 D2=$(hv check "$W/pkg" --input "$W/data.csv" | awk '/^review /{print $2}')
 echo "3,99" >> "$W/data.csv"
@@ -185,8 +265,8 @@ grep -q '^signature    trusted  qual-local-dev (local-dev)' "$W/src.out" && grep
     && ok "built and signed locally; reviewed as local-dev with the provenance note" || bad "source review" "$(tail -3 "$W/src.err")"
 fetch "$U4" | grep -q hull-vm-sample && ok "locally built app answers at $U4" || bad "source app answers"
 BID=$(grep -o 'built b-[0-9a-f]*' "$W/src.err" | cut -d' ' -f2)
-left=0; for n in src-tree src.ext4 out.ext4 out-tree; do [ -e "/var/lib/hull-vm/builds/$BID/$n" ] && left=1; done
-[ -n "$BID" ] && [ $left = 0 ] && [ -e "/var/lib/hull-vm/builds/$BID/built" ] && ok "build $BID: intermediates removed, built/ kept" || bad "build intermediates" "$BID"
+left=0; for n in src-tree drives out-files vm-record.json; do [ -e "$STATE/builds/$BID/$n" ] && left=1; done
+[ -n "$BID" ] && [ $left = 0 ] && [ -e "$STATE/builds/$BID/built" ] && ok "build $BID: intermediates removed, built/ kept" || bad "build intermediates" "$BID"
 
 sec "teardown"
 # Stop first: four live runs are the per-user limit (limits.max_runs_per_user).
@@ -196,15 +276,23 @@ hvy run "$W/crash" > /dev/null 2>"$W/crash.err"; rc=$?
 hv logs "$R1" --tail 40 | grep -q 'hull-vm-init: powering off' && ok "stop: guest app got SIGTERM, guest powered off (guest exit path)" || bad "graceful stop"
 hv logs "$R1" --tail 60 | grep -q 'stop requested by the host (control port)' \
     && ok "stop: delivered through the guest contract's control port (not the VMM's)" || bad "stop over the control port"
-[ "$(pgrep -c -x firecracker)" = 0 ] && ok "no VMM left" || bad "VMMs left" "$(pgrep -c -x firecracker)"
+[ "$(vmm_count)" = 0 ] && ok "no VMM left" || bad "VMMs left" "$(vmm_count)"
 for u in "$U1" "$U2" "$U3" "$U4"; do curl -s --max-time 2 "$u" >/dev/null && bad "listener still up: $u"; done; ok "all loopback listeners closed"
-left=0; for r in $R1 $R2 $R3 $R4; do [ -e "/srv/hull-vm/jail/firecracker/$r" ] && left=1; done
-[ $left = 0 ] && ok "jails removed" || bad "jails left"
-cgl=0; for r in $R1 $R2 $R3 $R4; do ls -d /sys/fs/cgroup/system.slice/hull-vm-runner.service/vms/$r >/dev/null 2>&1 && cgl=1; done
-[ $cgl = 0 ] && ok "per-VM cgroups removed" || bad "cgroups left"
+if [ "$TARGET" = linux-system ]; then
+    left=0; for r in $R1 $R2 $R3 $R4; do [ -e "/srv/hull-vm/jail/firecracker/$r" ] && left=1; done
+    [ $left = 0 ] && ok "jails removed" || bad "jails left"
+    cgl=0; for r in $R1 $R2 $R3 $R4; do ls -d /sys/fs/cgroup/system.slice/hull-vm-runner.service/vms/$r >/dev/null 2>&1 && cgl=1; done
+    [ $cgl = 0 ] && ok "per-VM cgroups removed" || bad "cgroups left"
+else
+    left=0; for r in $R1 $R2 $R3 $R4; do [ -e "$STATE/vms/$r" ] && left=1; done
+    [ $left = 0 ] && ok "VM work directories removed (backend-specific: vz)" || bad "VM work directories left"
+fi
 hv status "$R1" | grep -q 'run_ended\|revoked\|expired' && ok "grants ended with the run" || bad "grants ended"
 
-if command -v docker >/dev/null; then
+if [ "$TARGET" != linux-system ]; then
+    sec "caller identity (other uids, via a container with only the runner socket)"
+    na "caller identity" "system mode only: a dev runner serves its own uid, with no socket group"
+elif command -v docker >/dev/null; then
     sec "caller identity (other uids, via a container with only the runner socket)"
     hvy run "$W/pkg" > "$W/run5.out" 2>/dev/null; R5=$(field run "$W/run5.out")
     G=$(getent group hull-vm | cut -d: -f3); IMG=$(sed -n 's/^BASE_IMAGE=//p' "$SAMPLE/../guest/images/deps.lock")
@@ -226,8 +314,8 @@ if [ -n "${RESTART:-}" ]; then
     sec "runner restart: runs end, no grant survives"
     hvy run "$W/pkg" > "$W/run6.out" 2>/dev/null; R6=$(field run "$W/run6.out"); U6=$(field url "$W/run6.out")
     hv allow "$R6" https://example.com --ttl 10m >/dev/null
-    sudo -n /usr/bin/systemctl restart hull-vm-runner; sleep 2
-    [ "$(pgrep -c -x firecracker)" = 0 ] && ok "VMM gone after restart" || bad "VMM after restart"
+    runner_restart
+    [ "$(vmm_count)" = 0 ] && ok "VMM gone after restart" || bad "VMM after restart"
     curl -s --max-time 2 "$U6" >/dev/null && bad "loopback after restart" || ok "loopback gone after restart"
     hv status "$R6" | grep -qE 'run_ended|^grants' && ! hv status "$R6" | grep -q ' active ' && ok "no grant active after restart" || bad "grants after restart"
 fi
@@ -244,22 +332,32 @@ trap undrop EXIT
 gone_checks() { # run url vmm-pids what
     local left=0 p
     for p in $3; do kill -0 "$p" 2>/dev/null && left=1; done
-    [ $left = 0 ] && [ "$(pgrep -c -x firecracker)" = 0 ] && ok "$4: VMM gone" || bad "$4: VMM left" "$(pgrep -x firecracker | tr '\n' ' ')"
+    [ $left = 0 ] && [ "$(vmm_count)" = 0 ] && ok "$4: VMM gone" || bad "$4: VMM left" "$(pgrep -x "$VMM" | tr '\n' ' ')"
     curl -s --max-time 2 "$2" >/dev/null && bad "$4: loopback still up" || ok "$4: loopback gone"
-    [ ! -e "/srv/hull-vm/jail/firecracker/$1" ] && ok "$4: jail removed" || bad "$4: jail left"
-    ls -d "/sys/fs/cgroup/system.slice/hull-vm-runner.service/vms/$1" >/dev/null 2>&1 && bad "$4: cgroup left" || ok "$4: per-VM cgroup removed"
+    if [ "$TARGET" = linux-system ]; then
+        [ ! -e "/srv/hull-vm/jail/firecracker/$1" ] && ok "$4: jail removed" || bad "$4: jail left"
+        ls -d "/sys/fs/cgroup/system.slice/hull-vm-runner.service/vms/$1" >/dev/null 2>&1 && bad "$4: cgroup left" || ok "$4: per-VM cgroup removed"
+    else
+        [ ! -e "$STATE/vms/$1" ] && ok "$4: VM work directory removed (backend-specific: vz)" || bad "$4: VM work directory left"
+    fi
 }
 
 if [ -n "${GUEST_EXIT:-}" ]; then
     sec "the app exits on its own after the run is ready (test hook: the guest init SIGKILLs it)"
     GE=${GUEST_EXIT_S:-20}
-    if sudo -n "$QD" guest-exit "$GE" >> "$LOG" 2>&1; then
-        DROPINS=1; sudo -n /usr/bin/systemctl restart hull-vm-runner; sleep 2
+    if [ "$TARGET" != linux-system ]; then
+        runner_restart HULL_VM_TEST_GUEST_EXIT_S="$GE"; hooked=1
+    elif sudo -n "$QD" guest-exit "$GE" >> "$LOG" 2>&1; then
+        DROPINS=1; sudo -n /usr/bin/systemctl restart hull-vm-runner; sleep 2; hooked=1
+    else
+        hooked=0
+    fi
+    if [ "$hooked" = 1 ]; then
         hvy run "$W/pkg" > "$W/run9.out" 2>/dev/null; R9=$(field run "$W/run9.out"); U9=$(field url "$W/run9.out")
         hv status "$R9" | grep -q '^status       ready' && fetch "$U9" | grep -q hull-vm-sample \
             && ok "run $R9 ready and answering before the app exits" || bad "run ready before exit"
         hv allow "$R9" https://example.com --ttl 10m >/dev/null
-        vmm=$(pgrep -x firecracker | tr '\n' ' ')
+        vmm=$(pgrep -x "$VMM" | tr '\n' ' ')
         st=""; for _ in $(seq 1 $((GE + 40))); do
             st=$(hv status "$R9" 2>/dev/null | awk '$1=="status"{print $2}'); [ "$st" = exited ] && break; sleep 1
         done
@@ -272,8 +370,13 @@ if [ -n "${GUEST_EXIT:-}" ]; then
             || bad "guest log" "$(tail -3 "$W/ge-log.out")"
         sleep 2; gone_checks "$R9" "$U9" "$vmm" "after the app exited"
         ! grep -q ' active ' "$W/ge-status.out" && ok "after the app exited: grants ended with the run" || bad "grant after exit"
-        undrop
-        systemctl show hull-vm-runner -p Environment | grep -q HULL_VM_TEST && bad "test hook still set" || ok "test hook removed again"
+        if [ "$TARGET" = linux-system ]; then
+            undrop
+            systemctl show hull-vm-runner -p Environment | grep -q HULL_VM_TEST && bad "test hook still set" || ok "test hook removed again"
+        else
+            runner_restart
+            ok "test hook removed again (the dev runner restarted without it)"
+        fi
     else
         bad "guest-exit drop-in: sudo -n $QD not allowed (docs/runbook.md \"Qualify\")"
     fi
@@ -350,8 +453,32 @@ if [ -n "${CRASH:-}" ]; then
             && ok "run aborted (runner_restarted), no grant revived" || bad "run state after crash" "$(head -5 "$W/$3-status.out")"
         echo "$jr" | grep -E 'SIGKILL|firecracker|Killing|left-over|previous runner' >> "$LOG"
     }
-    crash_case "shipped unit, KillMode=mixed" systemd crash1
-    if [ -n "${REAPER:-}" ]; then
+    dev_crash() { # the dev runner: SIGKILL it; the restarted runner must kill the stale VMM
+        sec "runner crash (dev runner SIGKILL): SIGKILL with a run live; the stale VMM is killed by runner, nothing revived"
+        hvy run "$W/pkg" > "$W/crash-dev.out" 2>/dev/null; local R U old vmm mark
+        R=$(field run "$W/crash-dev.out"); U=$(field url "$W/crash-dev.out")
+        hv allow "$R" https://example.com --ttl 10m >/dev/null
+        old=$(cat "$W/runner.pid"); vmm=$(pgrep -x "$VMM" | tr '\n' ' ')
+        echo "runner pid $old, VMM pids $vmm, run $R" >> "$LOG"
+        kill -KILL "$old"; sleep 1
+        mark=$(wc -l < "$W/runner.log")
+        runner_start
+        ok "runner SIGKILLed (pid $old) and started again (pid $(cat "$W/runner.pid"))"
+        sleep 2
+        tail -n +"$((mark + 1))" "$W/runner.log" | grep -q '"vmms_killed":1' \
+            && ok "the restarted runner killed the stale VMM itself (vmms_killed 1)" || bad "reaper" "$(tail -3 "$W/runner.log")"
+        gone_checks "$R" "$U" "$vmm" "after the crash"
+        hv status "$R" > "$W/crash-dev-status.out" 2>&1
+        grep -q 'aborted' "$W/crash-dev-status.out" && grep -q 'runner_restarted' "$W/crash-dev-status.out" && ! grep -q ' active ' "$W/crash-dev-status.out" \
+            && ok "run aborted (runner_restarted), no grant revived" || bad "run state after crash" "$(head -5 "$W/crash-dev-status.out")"
+    }
+    if [ "$TARGET" != linux-system ]; then
+        dev_crash
+        na "runner crash under systemd (KillMode=mixed, KillMode=process)" "Linux system install only"
+    else
+        crash_case "shipped unit, KillMode=mixed" systemd crash1
+    fi
+    if [ "$TARGET" = linux-system ] && [ -n "${REAPER:-}" ]; then
         if sudo -n "$QD" reaper >> "$LOG" 2>&1; then
             DROPINS=1
             crash_case "KillMode=process drop-in" runner crash2
@@ -362,5 +489,6 @@ if [ -n "${CRASH:-}" ]; then
     fi
 fi
 
-echo "== $PASS passed, $FAIL failed" | tee -a "$LOG"
+if [ "$NA" -gt 0 ]; then echo "== $PASS passed, $FAIL failed, $NA not applicable to $TARGET" | tee -a "$LOG"
+else echo "== $PASS passed, $FAIL failed" | tee -a "$LOG"; fi
 [ "$FAIL" -eq 0 ]
