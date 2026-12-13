@@ -140,6 +140,12 @@ typedef struct {
         char *override_host[16], *override_addr[16]; int override_port[16]; int overrides;
         int allow_private, max_conns, hello_timeout_s, connect_timeout_s;
     } broker;
+    /* Qualification only: HULL_VM_TEST_GUEST_EXIT_S in the runner's environment
+     * (a root-owned systemd drop-in, never runner.json). The guest init SIGKILLs
+     * the app that many seconds after starting it, so the path "the app exits
+     * on its own after it is ready" can be tested (Hull gives an app no way to
+     * exit; docs/qualification.md H8). 0 = off. */
+    int test_guest_exit_s;
 } HvConfig;
 
 int hv_config_load(HvConfig *c, const char *path, HvErr *e);
@@ -276,6 +282,9 @@ typedef struct HvBackend {
     int  (*request_stop)(HvVm *vm);
     int  (*kill)(HvVm *vm);
     int  (*cleanup)(const HvConfig *c, HvVm *vm);
+    /* End what a previous runner left of a run: kill its VMM if that exact
+     * process (pid plus start time) still lives, remove its files. Returns 1
+     * if it killed a live VMM, 0 if there was none. */
     int  (*reap_stale)(const HvConfig *c, const ShJsonValue *meta);
     int  (*meta_json)(HvVm *vm, ShJsonWriter *w);
 } HvBackend;
@@ -347,7 +356,7 @@ void hv_logsink_free(HvLogSink *s);
 typedef struct HvManager HvManager;
 HvManager *hv_manager_new(HvConfig *c, const HvBackend *be, KlHttpServer *srv,
                           KlThreadPool *pool);
-int  hv_manager_recover(HvManager *m);
+int  hv_manager_recover(HvManager *m, int *reaped);   /* returns runs ended; *reaped = live VMMs killed */
 void hv_manager_shutdown(HvManager *m);
 int  hv_api_register(KlHttpServer *srv, HvManager *m);
 

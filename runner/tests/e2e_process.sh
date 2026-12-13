@@ -251,6 +251,8 @@ r=$(api "http://x/v1/runs/$RID")
 [ "$(echo "$r" | jq -r .run.status)" = aborted ] && ok "restart: run aborted" || bad "restart status" "$r"
 [ "$(echo "$r" | jq -r '.run.grants|length')" = 0 ] && ok "restart: no grant revived" || bad "restart grants" "$r"
 kill -0 "$pid" 2>/dev/null && bad "restart: stale guest killed" || ok "restart: stale guest killed"
+grep 'previous runner' "$W/runner.out" | tail -1 | grep -q '"vmms_killed":1' && ok "restart: the runner reports it killed the stale guest" \
+    || bad "restart: reaper report" "$(grep 'previous runner' "$W/runner.out" | tail -1)"
 curl -s --max-time 2 "$URL" >/dev/null && bad "restart: loopback gone" || ok "restart: loopback gone"
 
 echo "== $PASS passed, $FAIL failed"

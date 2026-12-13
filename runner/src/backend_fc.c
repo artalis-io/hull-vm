@@ -377,14 +377,15 @@ static int fc_reap_stale(const HvConfig *c, const ShJsonValue *meta)
 {
     int pid = sh_json_as_int(sh_json_get(meta, "pid"), 0);
     double st = sh_json_as_double(sh_json_get(meta, "starttime"), 0);
+    int killed = 0;
     if (pid > 0 && st > 0 && (double)proc_starttime(pid) == st) {
-        kill(pid, SIGKILL);
+        killed = kill(pid, SIGKILL) == 0;
         for (int i = 0; i < 50 && (double)proc_starttime(pid) == st; i++) usleep(100000);
     }
     const char *root = hv_json_str(meta, "root"), *id = hv_json_str(meta, "run_id");
     int jailed = sh_json_as_bool(sh_json_get(meta, "jailed"), false);
     if (id) cleanup_paths(c, jailed, root, id);
-    return 0;
+    return killed;
 }
 
 static int fc_meta_json(HvVm *vm, ShJsonWriter *w)

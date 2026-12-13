@@ -99,6 +99,16 @@ int main(int argc, char **argv)
         return fail(&e);
     }
     if (hv_config_preflight(&cfg, &e) != 0) return fail(&e);
+    const char *tge = getenv("HULL_VM_TEST_GUEST_EXIT_S");
+    if (tge && *tge) {
+        char *end = NULL;
+        long v = strtol(tge, &end, 10);
+        if (*end || v < 1 || v > 3600) {
+            hv_err_set(&e, HV_USAGE, "bad_value", "HULL_VM_TEST_GUEST_EXIT_S must be 1..3600");
+            return fail(&e);
+        }
+        cfg.test_guest_exit_s = (int)v;
+    }
     const HvBackend *be = hv_backend_select(&cfg, &e);
     if (!be) return fail(&e);
 #if defined(__linux__)
@@ -154,13 +164,17 @@ int main(int argc, char **argv)
         return fail(&e);
     }
     HvManager *m = hv_manager_new(&cfg, be, &srv, pool);
-    int aborted = hv_manager_recover(m);
+    int reaped = 0, aborted = hv_manager_recover(m, &reaped);
     if (aborted)
-        hv_log("ended runs left by a previous runner; their grants are gone", "\"runs\":%d", aborted);
+        hv_log("ended runs left by a previous runner; their grants are gone",
+               "\"runs\":%d,\"vmms_killed\":%d", aborted, reaped);
     if (hv_api_register(&srv, m) != 0) {
         hv_err_set(&e, HV_FAILED, "routes", "cannot register the API");
         return fail(&e);
     }
+    if (cfg.test_guest_exit_s)
+        hv_log("TEST HOOK: run guests kill their app after a fixed time (qualification only)",
+               "\"seconds\":%d", cfg.test_guest_exit_s);
     hv_log("serving", "\"socket\":\"%s\",\"mode\":\"%s\",\"backend\":\"%s\",\"isolation\":\"%s\","
                       "\"version\":\"%s\"",
            act > 0 ? "(socket activation)" : cfg.socket, cfg.system ? "system" : "dev", be->name,

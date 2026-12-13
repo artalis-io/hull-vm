@@ -1245,6 +1245,11 @@ static void launch_done(void *ud)
     snprintf(sp->guest_args, sizeof sp->guest_args,
              "hullvm.mode=run hullvm.port=8080 hullvm.ingress=80 hullvm.egress=%d hullvm.input=%d",
              EGRESS_PORT, j->ndrives == 3 ? 1 : 0);
+    if (m->c->test_guest_exit_s > 0) {
+        size_t used = strlen(sp->guest_args);
+        snprintf(sp->guest_args + used, sizeof sp->guest_args - used, " hullvm.test_exit_s=%d",
+                 m->c->test_guest_exit_s);
+    }
     snprintf(sp->log_path, sizeof sp->log_path, "%s", r->log);
     if (m->be->prepare(m->c, &r->vm, e) != 0) {
         r->vm_started = 1;      /* so cleanup removes what prepare made */
@@ -2675,8 +2680,9 @@ HvManager *hv_manager_new(HvConfig *c, const HvBackend *be, KlHttpServer *srv, K
     return m;
 }
 
-int hv_manager_recover(HvManager *m)
+int hv_manager_recover(HvManager *m, int *reaped)
 {
+    *reaped = 0;
     char dir[700], p[900];
     const char *purge[] = {"stages", "builds", "work", "vms", NULL};
     for (int i = 0; purge[i]; i++) {
@@ -2704,7 +2710,8 @@ int hv_manager_recover(HvManager *m)
         if (status && (!strcmp(status, "starting") || !strcmp(status, "ready") ||
                        !strcmp(status, "stopping"))) {
             const ShJsonValue *meta = sh_json_get(v, "backend");
-            if (meta && sh_json_type(meta) == SH_JSON_OBJECT) m->be->reap_stale(m->c, meta);
+            if (meta && sh_json_type(meta) == SH_JSON_OBJECT && m->be->reap_stale(m->c, meta) > 0)
+                (*reaped)++;
             const char *names[] = {"pkg", "data", "input", "pkg.ext4", "data.ext4", "input.ext4",
                                    "pkg-tree", "private", NULL};
             for (int i = 0; names[i]; i++) {

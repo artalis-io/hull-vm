@@ -73,7 +73,7 @@
 #define HOST_CID 2
 
 static char g_mode[16] = "run";
-static int g_port = 8080, g_ingress = 80, g_egress = 1080, g_input = 0;
+static int g_port = 8080, g_ingress = 80, g_egress = 1080, g_input = 0, g_test_exit_s = 0;
 static volatile sig_atomic_t g_stop = 0;
 
 static void logf_(const char *fmt, ...)
@@ -129,6 +129,7 @@ static void read_cmdline(void)
         else if (!strcmp(k, "ingress")) g_ingress = atoi(v);
         else if (!strcmp(k, "egress")) g_egress = atoi(v);
         else if (!strcmp(k, "input")) g_input = atoi(v);
+        else if (!strcmp(k, "test_exit_s")) g_test_exit_s = atoi(v);
     }
 }
 
@@ -451,8 +452,18 @@ int main(void)
     }
 
     time_t kill_at = 0;
+    /* Qualification only (the runner sets it from a root-only setting): end the
+     * app as if it had exited on its own, to test that path (Hull gives an app
+     * no way to exit). */
+    time_t test_exit_at = (strcmp(g_mode, "build") && g_test_exit_s > 0 && g_test_exit_s <= 3600)
+                              ? time(NULL) + g_test_exit_s : 0;
     int status = 0;
     for (;;) {
+        if (test_exit_at && !g_stop && time(NULL) >= test_exit_at) {
+            logf_("test hook: SIGKILL to the app after %ds", g_test_exit_s);
+            kill(-main_pid, SIGKILL);
+            test_exit_at = 0;
+        }
         if (g_stop == 1) {
             g_stop = 2;
             logf_("stop requested: SIGTERM to pid %d (grace 5s)", (int)main_pid);
@@ -464,7 +475,7 @@ int main(void)
             kill(-main_pid, SIGKILL);
             kill_at = 0;
         }
-        if (kill_at) alarm(1);
+        if (kill_at || test_exit_at) alarm(1);
         pid_t pid = waitpid(-1, &status, 0);
         if (pid < 0) {
             if (errno == EINTR) continue;

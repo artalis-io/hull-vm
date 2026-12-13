@@ -283,10 +283,10 @@ static int p_reap_stale(const HvConfig *c, const ShJsonValue *meta)
 {
     (void)c;
     int pid = sh_json_as_int(sh_json_get(meta, "pid"), 0);
-    if (pid > 0) kill(-pid, SIGKILL);
+    int killed = pid > 0 && kill(-pid, SIGKILL) == 0;
     const char *root = hv_json_str(meta, "root");
     if (root) hv_rmtree(root);
-    return 0;
+    return killed;
 }
 
 static int p_meta_json(HvVm *vm, ShJsonWriter *w)

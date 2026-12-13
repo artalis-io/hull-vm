@@ -16,6 +16,13 @@
 #     CRASH=1: SIGKILL the runner with a run live (`sudo -n systemctl kill
 #     --kill-whom=main --signal=SIGKILL hull-vm-runner` if allowed, otherwise the
 #     script asks the operator to run it and waits CRASH_WAIT seconds, default 600);
+#     REAPER=1 (with CRASH=1): crash once more with KillMode=process, so the
+#     restarted runner itself must kill the stale VMM;
+#     GUEST_EXIT=1: the app exits on its own after the run is ready (the guest
+#     init kills it after GUEST_EXIT_S seconds, default 20: Hull gives an app no
+#     way to exit). REAPER and GUEST_EXIT need runner/tests/qual-dropin.sh
+#     installed root-owned (QUAL_DROPIN, default /usr/local/lib/hull-vm-qual/)
+#     and allowed by `sudo -n`; its drop-ins are removed when the script ends;
 #     HULL_DEV=<hull source tree after `make && make platform`>: also check a
 #     package built by a development Hull.
 #
@@ -219,42 +226,104 @@ if [ -n "${RESTART:-}" ]; then
     hv status "$R6" | grep -qE 'run_ended|^grants' && ! hv status "$R6" | grep -q ' active ' && ok "no grant active after restart" || bad "grants after restart"
 fi
 
-if [ -n "${CRASH:-}" ]; then
-    # The unit has KillMode=mixed: when the main process dies, systemd SIGKILLs
-    # the rest of the service cgroup (the VMM) before the restart. So on KVM
-    # the stale VMM is killed by systemd; the runner's own reaper (pid plus
-    # /proc start time) is the fallback, covered by e2e_process.sh. What the
-    # restarted runner must do here: remove the jail and the VM cgroup, end the
-    # run, and revive no grant.
-    sec "runner crash (SIGKILL with a run live): stale VMM gone, nothing revived"
-    hvy run "$W/pkg" > "$W/run7.out" 2>/dev/null; R7=$(field run "$W/run7.out"); U7=$(field url "$W/run7.out")
-    hv allow "$R7" https://example.com --ttl 10m >/dev/null
-    old=$(pgrep -o -x hull-vm-runner); vmm=$(pgrep -x firecracker | tr '\n' ' ')
-    echo "runner pid $old, VMM pids $vmm, run $R7" >> "$LOG"
-    t0=$(date '+%Y-%m-%d %H:%M:%S')
-    KILL="systemctl kill --kill-whom=main --signal=SIGKILL hull-vm-runner"
-    if ! sudo -n /usr/bin/$KILL 2>/dev/null; then
-        echo "  >> operator: run now on this host:  sudo $KILL" | tee -a "$LOG"
+# Qualification drop-ins (runner/tests/qual-dropin.sh, installed root-owned by the
+# operator): always removed again when this script ends.
+QD=${QUAL_DROPIN:-/usr/local/lib/hull-vm-qual/qual-dropin.sh}
+DROPINS=""
+undrop() {
+    [ -n "$DROPINS" ] || return 0
+    sudo -n "$QD" reset >> "$LOG" 2>&1; sudo -n /usr/bin/systemctl restart hull-vm-runner; sleep 2; DROPINS=""
+}
+trap undrop EXIT
+gone_checks() { # run url vmm-pids what
+    local left=0 p
+    for p in $3; do kill -0 "$p" 2>/dev/null && left=1; done
+    [ $left = 0 ] && [ "$(pgrep -c -x firecracker)" = 0 ] && ok "$4: VMM gone" || bad "$4: VMM left" "$(pgrep -x firecracker | tr '\n' ' ')"
+    curl -s --max-time 2 "$2" >/dev/null && bad "$4: loopback still up" || ok "$4: loopback gone"
+    [ ! -e "/srv/hull-vm/jail/firecracker/$1" ] && ok "$4: jail removed" || bad "$4: jail left"
+    ls -d "/sys/fs/cgroup/system.slice/hull-vm-runner.service/vms/$1" >/dev/null 2>&1 && bad "$4: cgroup left" || ok "$4: per-VM cgroup removed"
+}
+
+if [ -n "${GUEST_EXIT:-}" ]; then
+    sec "the app exits on its own after the run is ready (test hook: the guest init SIGKILLs it)"
+    GE=${GUEST_EXIT_S:-20}
+    if sudo -n "$QD" guest-exit "$GE" >> "$LOG" 2>&1; then
+        DROPINS=1; sudo -n /usr/bin/systemctl restart hull-vm-runner; sleep 2
+        hvy run "$W/pkg" > "$W/run9.out" 2>/dev/null; R9=$(field run "$W/run9.out"); U9=$(field url "$W/run9.out")
+        hv status "$R9" | grep -q '^status       ready' && fetch "$U9" | grep -q hull-vm-sample \
+            && ok "run $R9 ready and answering before the app exits" || bad "run ready before exit"
+        hv allow "$R9" https://example.com --ttl 10m >/dev/null
+        vmm=$(pgrep -x firecracker | tr '\n' ' ')
+        st=""; for _ in $(seq 1 $((GE + 40))); do
+            st=$(hv status "$R9" 2>/dev/null | awk '$1=="status"{print $2}'); [ "$st" = exited ] && break; sleep 1
+        done
+        hv status "$R9" > "$W/ge-status.out" 2>&1
+        [ "$st" = exited ] && grep -q guest_exited "$W/ge-status.out" && ok "the runner saw it: run exited (guest_exited)" \
+            || bad "run state after the app exited" "$st"
+        hv logs "$R9" --tail 80 > "$W/ge-log.out" 2>&1
+        grep -q 'test hook: SIGKILL to the app' "$W/ge-log.out" && grep -q 'app killed signal=9' "$W/ge-log.out" \
+            && grep -q 'powering off' "$W/ge-log.out" && ok "in the guest: the app ended, the init powered off" \
+            || bad "guest log" "$(tail -3 "$W/ge-log.out")"
+        sleep 2; gone_checks "$R9" "$U9" "$vmm" "after the app exited"
+        ! grep -q ' active ' "$W/ge-status.out" && ok "after the app exited: grants ended with the run" || bad "grant after exit"
+        undrop
+        systemctl show hull-vm-runner -p Environment | grep -q HULL_VM_TEST && bad "test hook still set" || ok "test hook removed again"
+    else
+        bad "guest-exit drop-in: sudo -n $QD not allowed (docs/runbook.md \"Qualify\")"
     fi
-    new=""; for _ in $(seq 1 "${CRASH_WAIT:-600}"); do
-        new=$(pgrep -o -x hull-vm-runner); [ -n "$new" ] && [ "$new" != "$old" ] && hv status >/dev/null 2>&1 && break
-        new=""; sleep 1
-    done
-    [ -n "$new" ] && ok "runner SIGKILLed (pid $old) and restarted by systemd (pid $new)" || bad "runner did not restart"
-    sleep 2
-    left=0; for p in $vmm; do kill -0 "$p" 2>/dev/null && left=1; done
-    [ $left = 0 ] && [ "$(pgrep -c -x firecracker)" = 0 ] && ok "stale VMM gone" || bad "stale VMM" "$(pgrep -x firecracker | tr '\n' ' ')"
-    jr=$(sudo -n /usr/bin/journalctl -u hull-vm-runner --since "$t0" --no-pager -o cat 2>/dev/null)
-    by="the runner"; for p in $vmm; do echo "$jr" | grep -q "Killing process $p (firecracker)" && by="systemd (KillMode=mixed)"; done
-    echo "stale VMM killed by: $by" >> "$LOG"
-    echo "$jr" | grep -q 'ended runs left by a previous runner' && ok "restarted runner ended the stale run (VMM killed by $by)" || bad "no stale-run cleanup logged"
-    curl -s --max-time 2 "$U7" >/dev/null && bad "loopback after crash" || ok "loopback gone after crash"
-    [ ! -e "/srv/hull-vm/jail/firecracker/$R7" ] && ok "jail removed" || bad "jail left"
-    ls -d /sys/fs/cgroup/system.slice/hull-vm-runner.service/vms/$R7 >/dev/null 2>&1 && bad "cgroup left" || ok "per-VM cgroup removed"
-    hv status "$R7" > "$W/crash-status.out" 2>&1
-    grep -q 'aborted' "$W/crash-status.out" && grep -q 'runner_restarted' "$W/crash-status.out" && ! grep -q ' active ' "$W/crash-status.out" \
-        && ok "run aborted (runner_restarted), no grant revived" || bad "run state after crash" "$(head -5 "$W/crash-status.out")"
-    echo "$jr" | grep -E 'SIGKILL|firecracker|Killing|previous runner' >> "$LOG"
+fi
+
+if [ -n "${CRASH:-}" ]; then
+    # Twice. 1) The shipped unit (KillMode=mixed): when the main process dies,
+    # systemd kills the rest of the service cgroup (the VMM) before the restart.
+    # 2) With KillMode=process (REAPER=1, a qualification drop-in): systemd
+    # leaves the VMM running, and the restarted runner must kill it itself
+    # (reap_stale: pid plus /proc start time) and clean up. In both cases the
+    # run is aborted and no grant is revived.
+    crash_case() { # name expect(systemd|runner) out
+        sec "runner crash ($1): SIGKILL with a run live; the stale VMM is killed by $2, nothing revived"
+        hvy run "$W/pkg" > "$W/$3.out" 2>/dev/null; local R U old vmm t0 new jr by p
+        R=$(field run "$W/$3.out"); U=$(field url "$W/$3.out")
+        hv allow "$R" https://example.com --ttl 10m >/dev/null
+        old=$(pgrep -o -x hull-vm-runner); vmm=$(pgrep -x firecracker | tr '\n' ' ')
+        echo "runner pid $old, VMM pids $vmm, run $R" >> "$LOG"
+        t0=$(date '+%Y-%m-%d %H:%M:%S')
+        KILL="systemctl kill --kill-whom=main --signal=SIGKILL hull-vm-runner"
+        if ! sudo -n /usr/bin/$KILL 2>/dev/null; then
+            echo "  >> operator: run now on this host:  sudo $KILL" | tee -a "$LOG"
+        fi
+        new=""; for _ in $(seq 1 "${CRASH_WAIT:-600}"); do
+            new=$(pgrep -o -x hull-vm-runner); [ -n "$new" ] && [ "$new" != "$old" ] && hv status >/dev/null 2>&1 && break
+            new=""; sleep 1
+        done
+        [ -n "$new" ] && ok "runner SIGKILLed (pid $old) and restarted by systemd (pid $new)" || bad "runner did not restart"
+        sleep 2
+        jr=$(sudo -n /usr/bin/journalctl -u hull-vm-runner --since "$t0" --no-pager -o cat 2>/dev/null)
+        by=runner; for p in $vmm; do echo "$jr" | grep -q "Killing process $p (firecracker)" && by=systemd; done
+        echo "stale VMM killed by: $by" >> "$LOG"
+        if [ "$2" = runner ]; then
+            [ "$by" = runner ] && echo "$jr" | grep -q '"vmms_killed":1' \
+                && ok "systemd left the VMM; the restarted runner killed it (vmms_killed 1)" || bad "reaper" "by=$by"
+        else
+            [ "$by" = systemd ] && echo "$jr" | grep -q 'ended runs left by a previous runner' \
+                && ok "systemd killed the VMM; the restarted runner ended the stale run" || bad "systemd kill" "by=$by"
+        fi
+        gone_checks "$R" "$U" "$vmm" "after the crash"
+        hv status "$R" > "$W/$3-status.out" 2>&1
+        grep -q 'aborted' "$W/$3-status.out" && grep -q 'runner_restarted' "$W/$3-status.out" && ! grep -q ' active ' "$W/$3-status.out" \
+            && ok "run aborted (runner_restarted), no grant revived" || bad "run state after crash" "$(head -5 "$W/$3-status.out")"
+        echo "$jr" | grep -E 'SIGKILL|firecracker|Killing|left-over|previous runner' >> "$LOG"
+    }
+    crash_case "shipped unit, KillMode=mixed" systemd crash1
+    if [ -n "${REAPER:-}" ]; then
+        if sudo -n "$QD" reaper >> "$LOG" 2>&1; then
+            DROPINS=1
+            crash_case "KillMode=process drop-in" runner crash2
+            undrop
+        else
+            bad "reaper drop-in: sudo -n $QD not allowed (docs/runbook.md \"Qualify\")"
+        fi
+    fi
 fi
 
 echo "== $PASS passed, $FAIL failed" | tee -a "$LOG"

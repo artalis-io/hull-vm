@@ -29,7 +29,7 @@ bound to that run.
 |---|---|---|
 | `hull-vm` CLI | TypeScript on Hull (`app.main`) | Required. Uses Hull's CLI model as hscli does. Talks to the runner through Hull's `http+unix://` client. |
 | `hull-vm-runner` | **C on Keel and libhull**, one native binary plus sealed workers | Built from Hull's own substrate (§1.1). |
-| `hull-vm-init` | C, static (musl), about 500 lines | PID 1 in the guest. |
+| `hull-vm-init` | C, static (glibc), about 800 lines with the build steps | PID 1 in the guest. |
 | Sample app | TypeScript on Hull | Required. |
 
 ### 1.1 Why the runner is not a Hull app, and why C with libhull
@@ -274,6 +274,16 @@ Hull's own HTTP client therefore calls the usual URL. This was verified: Hull do
 not refuse loopback resolution.
 
 When the app exits, the guest powers off.
+
+**Qualification hook.** Hull gives an app no way to end its own process
+(docs/qualification.md H8), so that path cannot be reached from an app. For tests,
+`HULL_VM_TEST_GUEST_EXIT_S` in the runner's environment makes the runner add
+`hullvm.test_exit_s=N` to a run guest's kernel command line. The init then SIGKILLs
+the app N seconds after starting it, as if it had exited. The variable can be set
+only by root, through a systemd drop-in (`runner/tests/qual-dropin.sh`); it is not a
+`runner.json` key or an API field. The runner logs `TEST HOOK` at startup while it is
+set. A caller can already end their own run with `stop`, so the hook gives nobody a
+new capability.
 
 **Images.** The guests carry no distribution. A Hull app is one ELF that needs the
 dynamic loader, `libc.so.6` and `libm.so.6`; Hull itself generates `FROM scratch`
