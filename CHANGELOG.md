@@ -2,8 +2,11 @@
 
 ## 0.2.0 (2026-12-13)
 
-Milestone 1 (Linux x86-64, KVM, Firecracker) qualified at `0896ca9`; see
-`docs/qualification.md`.
+- Milestone 1: Linux x86-64 (KVM, Firecracker) qualified at `0896ca9`, and again at `f23f697`.
+- Milestone 2: Linux ARM64 (KVM, Firecracker) qualified at `f23f697` on DGX Spark GB10 with the
+  vendor 7.0 kernel.
+
+See `docs/qualification.md`.
 
 ### Changed
 
@@ -78,12 +81,14 @@ Runs in flight are not carried across the upgrade. A runner restart ends them, a
 - **The same runner and code.** Images are built natively per architecture, and the Firecracker
   driver chooses its boot arguments at compile time (PSCI power-off, no Ctrl-Alt-Del on aarch64).
 - **Pins:** `deps.lock` pins both architectures, and `debs.arm64.lock` pins the arm64 packages.
-- **Qualified** on a DGX Spark (Milestone 2); see `docs/qualification.md`.
+- **Qualified** on DGX Spark GB10 with the vendor 7.0 kernel (7.0.0-1024-nvidia), at
+  `f23f697` (Milestone 2); see `docs/qualification.md`.
 
 ### Limitations
 
-- Qualified on Linux x86-64 and Linux ARM64 with KVM and Firecracker. ARM64 is qualified on one
-  platform only: a DGX Spark with its vendor kernel. macOS and Windows are not started.
+- Qualified on Linux x86-64 and Linux ARM64 with KVM and Firecracker. Linux ARM64 is qualified on
+  DGX Spark GB10 with the vendor 7.0 kernel only. Other ARM64 hosts (Graviton included) and other
+  host kernels are not. macOS and Windows are not started.
 - No VMM other than Firecracker is implemented. The interface is separated, but separation is not
   qualification of another VMM.
 - An app ending its own process is not qualified through a Hull API: Hull v0.30.3 has none. A

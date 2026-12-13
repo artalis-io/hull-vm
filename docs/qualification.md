@@ -3,7 +3,7 @@
 | Milestone | Status | Commit |
 |---|---|---|
 | 1. Linux x86-64, KVM, Firecracker | **qualified**; regression-qualified again at `f23f697` | `0896ca9`, `f23f697` |
-| 2. Linux ARM64, KVM, Firecracker | **qualified** on hardware (see "Milestone 2" at the end) | `f23f697` |
+| 2. Linux ARM64, KVM, Firecracker | **qualified** on DGX Spark GB10 with the vendor 7.0 kernel (see "Milestone 2" at the end) | `f23f697` |
 | 3. macOS ARM64 | not started | |
 | 4. Windows 11 x86-64 | not started | |
 
