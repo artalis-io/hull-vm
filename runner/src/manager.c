@@ -862,6 +862,11 @@ static void stage_work(void *ud)
         HvFileSet in = {0};
         if (hv_copy_in(m->c, j->input, 1, idir, j->uid, j->gid, drop, NULL, &in, &j->err) != 0)
             return;
+        if (in.n != 1 || strchr(in.f[0].name, '/') || !in.f[0].name[0]) {
+            hv_files_free(&in);
+            hv_err_set(&j->err, HV_FAILED, "stage_worker", "the staging worker returned a bad input");
+            return;
+        }
         st->has_input = 1;
         snprintf(st->input_name, sizeof st->input_name, "%s", in.f[0].name);
         snprintf(st->input_sha, sizeof st->input_sha, "%s", in.f[0].sha256);
@@ -941,8 +946,13 @@ static void finalize(HvManager *m, Run *r)
             else unlink(p);
         }
     }
-    free_slot(m, r->slot);
-    r->slot = -1;
+    /* A VMM that has not reported its exit (killed, but not yet reaped) keeps
+     * its uid slot: a new VM must never get the uid of a live VMM. on_vm_exit
+     * releases it. */
+    if (!r->vm_started || r->vm_gone) {
+        free_slot(m, r->slot);
+        r->slot = -1;
+    }
     if (!strcmp(r->status, "starting") || !strcmp(r->status, "ready")) {
         snprintf(r->status, sizeof r->status, "%s", r->ready_at > 0 ? "exited" : "failed");
         if (!r->reason[0]) snprintf(r->reason, sizeof r->reason, "guest_exited");
@@ -1025,6 +1035,10 @@ static void on_vm_exit(pid_t pid, int status, void *ud)
         fail_launch(m, r, &e);
     }
     if (!r->torn_down) teardown(m, r, "guest_exited");
+    if (r->finalized && r->slot >= 0) {     /* finalized after a kill timeout */
+        free_slot(m, r->slot);
+        r->slot = -1;
+    }
     finalize(m, r);
 }
 
@@ -2011,8 +2025,12 @@ static int authorize(HvManager *m, KlHttpRequest *req, Caller *c, HvErr *e)
         return 0;
     }
     if (c->uid == 0) return 0;
-    struct group *g = getgrnam(m->c->socket_group);
-    struct passwd *pw = getpwuid(c->uid);
+    /* Reentrant: pool threads look users up at the same time. */
+    struct group gb, *g = NULL;
+    struct passwd pwb, *pw = NULL;
+    char gbuf[16384], pwbuf[16384];
+    if (getgrnam_r(m->c->socket_group, &gb, gbuf, sizeof gbuf, &g) != 0) g = NULL;
+    if (getpwuid_r(c->uid, &pwb, pwbuf, sizeof pwbuf, &pw) != 0) pw = NULL;
     if (g && pw) {
         gid_t groups[256];
         int n = 256;
@@ -2272,8 +2290,12 @@ static void h_run_create(KlHttpRequest *req, KlHttpResponse *res, void *ud)
     if (!e.code && strcmp(rd, st->review_digest)) {
         hv_err_set(&e, HV_REFUSED, "review_stale",
                    "this is not the review that was approved; review again");
+        /* rd is the caller's: echoed only when it is digest-shaped. */
+        size_t rl = strlen(rd);
+        int shaped = rl > 0 && rl < 80 && strspn(rd, "0123456789abcdefABCDEF:sh") == rl;
         char x[200];
-        snprintf(x, sizeof x, "\"approved\":\"%s\",\"current\":\"%s\"", rd, st->review_digest);
+        snprintf(x, sizeof x, "\"approved\":\"%s\",\"current\":\"%s\"", shaped ? rd : "",
+                 st->review_digest);
         hv_err_extra(&e, x);
     }
     if (!e.code) quota_run(m, c.uid, &e);
@@ -2608,8 +2630,10 @@ static void gc_runs(HvManager *m)
     for (Run **pp = &m->runs; *pp;) {
         Run *r = *pp;
         int drop = 0;
+        /* Never while the child watch still points at the run (a VMM killed
+         * but not yet reaped). */
         if (r->finalized && !r->launching && !r->log_waiters && !r->end_waiters &&
-            !r->launch_reply) {
+            !r->launch_reply && (!r->vm_started || r->vm_gone)) {
             if (r->ended_at > 0 && r->ended_at < cutoff) drop = 1;
             int newer = 0;
             for (Run *o = m->runs; o; o = o->next)
@@ -2709,9 +2733,18 @@ int hv_manager_recover(HvManager *m, int *reaped)
         const char *status = v ? hv_json_str(v, "status") : NULL;
         if (status && (!strcmp(status, "starting") || !strcmp(status, "ready") ||
                        !strcmp(status, "stopping"))) {
+            /* Reap with the backend that started the VM, not the one configured
+             * now; never the process backend's reaper in system mode. */
             const ShJsonValue *meta = sh_json_get(v, "backend");
-            if (meta && sh_json_type(meta) == SH_JSON_OBJECT && m->be->reap_stale(m->c, meta) > 0)
-                (*reaped)++;
+            const char *bn = meta && sh_json_type(meta) == SH_JSON_OBJECT ? hv_json_str(meta, "backend") : NULL;
+            const HvBackend *rb = !bn ? NULL
+                                  : !strcmp(bn, "firecracker") ? hv_backend_firecracker()
+                                  : (!strcmp(bn, "process") && !m->c->system) ? hv_backend_process()
+                                  : NULL;
+            if (rb && rb->reap_stale(m->c, meta) > 0) (*reaped)++;
+            else if (meta && !rb)
+                hv_log("cannot reap a VM left by another backend; ending its run only",
+                       "\"run\":\"%s\"", de->d_name);
             const char *names[] = {"pkg", "data", "input", "pkg.ext4", "data.ext4", "input.ext4",
                                    "pkg-tree", "private", NULL};
             for (int i = 0; names[i]; i++) {

@@ -44,6 +44,8 @@
 #define HELLO_MAX (5 + 16384)
 #define MAX_ADDRS 8
 
+#define MAX_ENDED_GRANTS 64
+
 typedef struct Grant Grant;
 typedef struct Conn Conn;
 
@@ -206,9 +208,22 @@ int hv_broker_allow(HvBroker *b, const char *host, int ttl_s, uid_t by, char **o
     g->by = by;
     g->owner = b;
     g->timer = kl_timer_add(b->ev, (uint64_t)ttl_s * 1000u, on_expire, g);
-    /* Newest first; older entries for the same host stay as history. */
+    /* Newest first; older entries for the same host stay as history, the
+     * newest MAX_ENDED_GRANTS of them: repeated allow calls must not grow root
+     * memory and state.json without bound. An ended grant has no streams
+     * (end_grant aborts them, and the relay's done callback unlinks each). */
     g->next = b->grants;
     b->grants = g;
+    int ended = 0;
+    for (Grant **pp = &b->grants; *pp;) {
+        Grant *o = *pp;
+        if (o->ended && !o->streams && o->timer < 0 && ++ended > MAX_ENDED_GRANTS) {
+            *pp = o->next;
+            free(o);
+            continue;
+        }
+        pp = &o->next;
+    }
     char kv[64];
     snprintf(kv, sizeof kv, "\"ttl_s\":%d,\"uid\":%d", ttl_s, (int)by);
     event(b, "grant", NULL, host, NULL, kv);
@@ -397,6 +412,7 @@ static void on_up_ready(KlSocketHandle fd, KlEventMask ready, void *ud)
     if (!s->relay) {
         g->streams = s->next;
         g->nstreams--;
+        b->nstreams--;
         free(s);
     }
     conn_free(c);
@@ -486,11 +502,15 @@ static void resolve_done(void *ud)
     try_connect(c);
 }
 
+/* The pool dropped the job (shutdown): as resolve_done for a dead conn, so the
+ * conn leaves the broker's list and a broker waiting to be freed is freed. */
 static void resolve_cancel(void *ud)
 {
     Conn *c = ud;
-    c->b->pending--;
-    free(c);
+    HvBroker *b = c->b;
+    b->pending--;
+    conn_free(c);
+    if (b->want_free && b->pending == 0) hv_broker_free(b);
 }
 
 static void after_hello(Conn *c)

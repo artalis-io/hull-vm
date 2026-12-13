@@ -372,7 +372,8 @@ int hv_config_preflight(HvConfig *c, HvErr *e)
     const char *need[] = {fc ? c->vm.kernel : NULL, fc ? c->vm.rootfs : NULL,
                           fc ? c->vm.firecracker : NULL,
                           fc && !strcmp(c->vm.isolation, "jailer") ? c->vm.jailer : NULL,
-                          fc ? c->vm.mkfs : NULL, c->hull};
+                          fc ? c->vm.mkfs : NULL, fc ? c->vm.debugfs : NULL,
+                          fc ? c->vm.build_rootfs : NULL, c->hull};
     for (size_t i = 0; i < sizeof need / sizeof need[0]; i++) {
         if (need[i] && access(need[i], F_OK) != 0) {
             hv_err_set(e, HV_DEPENDENCY, "missing_dependency", "not found: %s", need[i]);

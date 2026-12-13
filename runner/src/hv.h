@@ -112,6 +112,11 @@ typedef struct {
     int stdout_fd;                      /* >= 0: stdout goes here, not captured */
 } HvSpawn;
 int hv_run(const HvSpawn *s, int *status_out, char **out, size_t *out_len);  /* 0 = ran */
+/* Reap pid, waiting until deadline_ms (hv_now_ms clock) at most; past it, SIGKILL
+ * the process (and its group when group) and reap. A child that runs as another
+ * uid can stop itself, so a plain waitpid could block forever. Returns 1 if it
+ * had to kill, 0 if the child exited by itself, -1 on error. */
+int hv_reap_bounded(pid_t pid, int group, int *status, uint64_t deadline_ms);
 
 /* ── config / trust / policy ────────────────────────────────────────────── */
 

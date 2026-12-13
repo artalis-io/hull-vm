@@ -245,9 +245,11 @@ int hv_verify_decide(const HvConfig *c, const HvTrust *t, const char *pkg, HvSig
         hv_write_file(keyf, line, strlen(line), 0400);
     }
     if (c->system) {
-        if (chown(tmp, c->helper_uid, c->helper_gid) != 0 ||
-            chown(home, c->helper_uid, c->helper_gid) != 0 ||
-            (signer && chown(keyf, c->helper_uid, c->helper_gid) != 0)) {
+        /* Entries first, the directory last, never following links: until
+         * tmp changes owner, the helper uid cannot replace what is inside. */
+        if ((signer && lchown(keyf, c->helper_uid, c->helper_gid) != 0) ||
+            lchown(home, c->helper_uid, c->helper_gid) != 0 ||
+            lchown(tmp, c->helper_uid, c->helper_gid) != 0) {
             hv_rmtree(tmp);
             hv_err_set(e, HV_FAILED, "verify_tmp", "cannot prepare the verifier's directory");
             return -1;

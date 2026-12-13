@@ -561,6 +561,23 @@ int hv_json_write_value(ShJsonWriter *w, const ShJsonValue *v)
 
 /* ── subprocess ─────────────────────────────────────────────────────────── */
 
+int hv_reap_bounded(pid_t pid, int group, int *status, uint64_t deadline_ms)
+{
+    for (;;) {
+        pid_t w = waitpid(pid, status, WNOHANG);
+        if (w == pid) return 0;
+        if (w < 0 && errno != EINTR) return -1;
+        if (hv_now_ms() >= deadline_ms) break;
+        usleep(10000);
+    }
+    if (group) kill(-pid, SIGKILL);
+    kill(pid, SIGKILL);              /* also ends a stopped process */
+    while (waitpid(pid, status, 0) < 0) {
+        if (errno != EINTR) return -1;
+    }
+    return 1;
+}
+
 int hv_run(const HvSpawn *s, int *status_out, char **out, size_t *out_len)
 {
     int pfd[2];
@@ -619,7 +636,8 @@ int hv_run(const HvSpawn *s, int *status_out, char **out, size_t *out_len)
     }
     close(pfd[0]);
     int status = 0;
-    while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    /* Output closed: the child gets what is left of its deadline to exit. */
+    if (hv_reap_bounded(pid, 1, &status, timed_out ? 0 : deadline) != 0) timed_out = 1;
     if (timed_out) status = -1;
     if (status_out) *status_out = status;
     if (out) {

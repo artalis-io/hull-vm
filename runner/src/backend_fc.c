@@ -327,9 +327,11 @@ static int fc_request_stop(HvVm *vm)
     struct sockaddr_un sa;
     memset(&sa, 0, sizeof sa);
     sa.sun_family = AF_UNIX;
-    snprintf(sa.sun_path, sizeof sa.sun_path, "%s/api.sock", vm->root);
+    if (snprintf(sa.sun_path, sizeof sa.sun_path, "%s/api.sock", vm->root) >= (int)sizeof sa.sun_path)
+        return -1;
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return -1;
+    hv_set_cloexec(fd);
     struct timeval tv = {1, 0};
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);

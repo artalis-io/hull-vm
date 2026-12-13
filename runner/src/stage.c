@@ -414,7 +414,10 @@ static int spawn_worker(const HvConfig *c, const char *src, int is_file, uid_t u
     char home[600] = "HOME=/nonexistent";
     gid_t groups[64];
     int ngroups = 64;
-    struct passwd *pw = getpwuid(uid);
+    /* Reentrant: this runs on pool threads, concurrently with other lookups. */
+    struct passwd pwb, *pw = NULL;
+    char pwbuf[16384];
+    if (getpwuid_r(uid, &pwb, pwbuf, sizeof pwbuf, &pw) != 0) pw = NULL;
     if (pw) {
         snprintf(home, sizeof home, "HOME=%s", pw->pw_dir);
 #if defined(__APPLE__)
@@ -590,8 +593,13 @@ int hv_copy_in(const HvConfig *c, const char *src, int is_file, const char *dest
     close(fd);
     close(dfd);
     int st = 0;
-    if (rc != 0) kill(pid, SIGKILL);
-    while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    /* The worker runs as the caller, who could stop it after its last frame:
+     * it gets 10 s to exit, then it is killed (and the copy fails). */
+    int killed = hv_reap_bounded(pid, 0, &st, rc != 0 ? 0 : hv_now_ms() + 10000);
+    if (rc == 0 && killed != 0) {
+        hv_err_set(e, HV_FAILED, "stage_worker", "the staging worker did not exit");
+        rc = -1;
+    }
     if (rc == 0 && !(WIFEXITED(st) && WEXITSTATUS(st) == 0)) {
         hv_err_set(e, HV_FAILED, "stage_worker", "the staging worker failed (status %d)", st);
         rc = -1;

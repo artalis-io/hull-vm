@@ -34,6 +34,7 @@ const char *__asan_default_options(void) { return "detect_leaks=0:abort_on_error
 
 #include <errno.h>
 #include <limits.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <signal.h>
 #include <stdio.h>
@@ -121,6 +122,18 @@ int main(int argc, char **argv)
     }
 
     signal(SIGPIPE, SIG_IGN);
+    /* Every run holds loopback, vsock and broker descriptors: the soft limit
+     * (often 1024) must not be what bounds the host. Use the hard limit. */
+    struct rlimit nof;
+    if (getrlimit(RLIMIT_NOFILE, &nof) == 0 && nof.rlim_cur < nof.rlim_max) {
+        rlim_t want = nof.rlim_max;
+#ifdef __APPLE__
+        if (want > (rlim_t)OPEN_MAX) want = (rlim_t)OPEN_MAX;   /* Darwin rejects more */
+#endif
+        nof.rlim_cur = want;
+        if (setrlimit(RLIMIT_NOFILE, &nof) != 0)
+            hv_log("cannot raise the descriptor limit", "\"soft\":%llu", (unsigned long long)nof.rlim_cur);
+    }
     umask(077);
 
     KlHttpServer srv;
