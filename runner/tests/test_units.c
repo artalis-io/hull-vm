@@ -483,4 +483,27 @@ UTEST(admission, build_limits_host_first)
     ASSERT_EQ(HV_ADMIT_HOST_LIMIT, hv_admit_build(32, 2, 32, 2));   /* both: the host's limit is reported */
 }
 
+UTEST(slots, release_waits_for_the_vmm)
+{
+    unsigned char t[4] = {1, 1, 0, 0};
+    int s = 1;
+    ASSERT_EQ(0, hv_slot_release_at_finalize(t, 4, &s, 1, 0));   /* VMM alive: kept */
+    ASSERT_EQ(1, s); ASSERT_EQ(1, t[1]);
+    hv_slot_release_at_exit(t, 4, &s, 1);                       /* exit seen after finalize */
+    ASSERT_EQ(-1, s); ASSERT_EQ(0, t[1]);
+    hv_slot_release_at_exit(t, 4, &s, 1);                       /* nothing left to release */
+    ASSERT_EQ(0, t[1]);
+    s = 0;
+    ASSERT_EQ(1, hv_slot_release_at_finalize(t, 4, &s, 1, 1));   /* VMM gone: released */
+    ASSERT_EQ(-1, s); ASSERT_EQ(0, t[0]);
+    s = 2; t[2] = 1;
+    ASSERT_EQ(1, hv_slot_release_at_finalize(t, 4, &s, 0, 0));   /* never started: released */
+    ASSERT_EQ(0, t[2]);
+    s = -1;
+    ASSERT_EQ(1, hv_slot_release_at_finalize(t, 4, &s, 0, 0));   /* no slot: nothing to free */
+    s = 3; t[3] = 1;
+    hv_slot_release_at_exit(t, 4, &s, 0);                       /* not finalized yet: kept */
+    ASSERT_EQ(3, s); ASSERT_EQ(1, t[3]);
+}
+
 UTEST_MAIN();
