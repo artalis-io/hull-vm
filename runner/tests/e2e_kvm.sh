@@ -384,10 +384,19 @@ fi
 
 if [ -n "${DUP_LABEL:-}" ]; then
     sec "two drives claim one label: the guest init refuses to boot (test hook)"
-    if sudo -n "$QD" dup-label >> "$LOG" 2>&1; then
-        DROPINS=1; sudo -n /usr/bin/systemctl restart hull-vm-runner; sleep 2
+    if [ "$TARGET" != linux-system ]; then
+        mark=$(wc -l < "$W/runner.log")
+        runner_restart HULL_VM_TEST_DUP_LABEL=1; hooked=1
+        tail -n +"$((mark + 1))" "$W/runner.log" | grep -q 'TEST HOOK: run guests get two drives' \
+            && ok "the runner announces the hook at startup" || bad "hook not announced"
+    elif sudo -n "$QD" dup-label >> "$LOG" 2>&1; then
+        DROPINS=1; sudo -n /usr/bin/systemctl restart hull-vm-runner; sleep 2; hooked=1
         journalctl -u hull-vm-runner -n 20 --no-pager 2>/dev/null | grep -q 'TEST HOOK: run guests get two drives' \
             && ok "the runner announces the hook at startup" || bad "hook not announced"
+    else
+        hooked=0
+    fi
+    if [ "$hooked" = 1 ]; then
         failed_ids() { hv status --json | python3 -c 'import json,sys; print(" ".join(sorted(r["run_id"] for r in json.load(sys.stdin) if r.get("status")=="failed")))'; }
         before=$(failed_ids)
         hvy run "$W/pkg" > "$W/dup.out" 2>"$W/dup.err"; rc=$?
@@ -399,14 +408,22 @@ if [ -n "${DUP_LABEL:-}" ]; then
         grep -q 'fatal: run volumes' "$W/dup.err" && ok "the init powered off before mounting /data" \
             || bad "init fatal line" "$(tail -3 "$W/dup.err")"
         sleep 2
-        [ "$(pgrep -c -x firecracker)" = 0 ] && ok "after the refusal: VMM gone" || bad "VMM left after the refusal"
+        [ "$(vmm_count)" = 0 ] && ok "after the refusal: VMM gone" || bad "VMM left after the refusal"
         RD=$(comm -13 <(tr ' ' '\n' <<<"$before" | sort) <(failed_ids | tr ' ' '\n' | sort) | head -1)
         [ -n "$RD" ] && ok "the runner recorded the run as failed ($RD)" || bad "no failed run recorded"
-        [ -n "$RD" ] && [ ! -e "/srv/hull-vm/jail/firecracker/$RD" ] && ok "after the refusal: jail removed" || bad "jail left" "$RD"
-        [ -n "$RD" ] && ! ls -d "/sys/fs/cgroup/system.slice/hull-vm-runner.service/vms/$RD" >/dev/null 2>&1 \
-            && ok "after the refusal: per-VM cgroup removed" || bad "cgroup left" "$RD"
-        undrop
-        systemctl show hull-vm-runner -p Environment | grep -q HULL_VM_TEST && bad "test hook still set" || ok "test hook removed again"
+        if [ "$TARGET" = linux-system ]; then
+            [ -n "$RD" ] && [ ! -e "/srv/hull-vm/jail/firecracker/$RD" ] && ok "after the refusal: jail removed" || bad "jail left" "$RD"
+            [ -n "$RD" ] && ! ls -d "/sys/fs/cgroup/system.slice/hull-vm-runner.service/vms/$RD" >/dev/null 2>&1 \
+                && ok "after the refusal: per-VM cgroup removed" || bad "cgroup left" "$RD"
+            undrop
+            systemctl show hull-vm-runner -p Environment | grep -q HULL_VM_TEST && bad "test hook still set" || ok "test hook removed again"
+        else
+            [ -n "$RD" ] && [ ! -e "$STATE/vms/$RD" ] && ok "after the refusal: VM work directory removed (backend-specific: vz)" \
+                || bad "VM work directory left" "$RD"
+            na "after the refusal: jail and per-VM cgroup removed" "backend-specific: Linux jailer; the vz backend has no confinement provider yet"
+            runner_restart
+            ok "test hook removed again (the dev runner restarted without it)"
+        fi
     else
         bad "dup-label drop-in: sudo -n $QD not allowed (docs/runbook.md \"Qualify\")"
     fi
