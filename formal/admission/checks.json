@@ -1,0 +1,103 @@
+{
+  "cbmc": {
+    "harness": "harness.c",
+    "sources": {},
+    "flags": [
+      "--bounds-check",
+      "--pointer-check",
+      "--pointer-overflow-check",
+      "--unsigned-overflow-check",
+      "--signed-overflow-check",
+      "--pointer-primitive-check",
+      "--memory-leak-check",
+      "--unwinding-assertions",
+      "--no-standard-checks",
+      "--drop-unused-functions"
+    ],
+    "checks": [
+      {
+        "function": "check_admit_run",
+        "length": 1,
+        "unwind": 2
+      },
+      {
+        "function": "check_admit_build",
+        "length": 1,
+        "unwind": 2
+      },
+      {
+        "function": "check_inflight_add",
+        "length": 1,
+        "unwind": 66
+      },
+      {
+        "function": "check_inflight_count_total",
+        "length": 1,
+        "unwind": 66
+      },
+      {
+        "function": "check_lifecycle",
+        "length": 1,
+        "unwind": 66
+      }
+    ],
+    "mutants": [
+      {
+        "name": "admit-owner-off-by-one",
+        "file": "runner/src/admission.c",
+        "from": "if (mine >= max_per_user) return HV_ADMIT_USER_LIMIT;",
+        "to": "if (mine > max_per_user) return HV_ADMIT_USER_LIMIT;",
+        "check": "check_admit_run"
+      },
+      {
+        "name": "admit-host-first",
+        "file": "runner/src/admission.c",
+        "from": "    if (mine >= max_per_user) return HV_ADMIT_USER_LIMIT;\n    if (all >= max_total) return HV_ADMIT_HOST_LIMIT;",
+        "to": "    if (all >= max_total) return HV_ADMIT_HOST_LIMIT;\n    if (mine >= max_per_user) return HV_ADMIT_USER_LIMIT;",
+        "check": "check_admit_run"
+      },
+      {
+        "name": "add-absent-release-claims",
+        "file": "runner/src/admission.c",
+        "from": "    if (d <= 0) return 0;\n",
+        "to": "\n",
+        "check": "check_inflight_add"
+      },
+      {
+        "name": "add-full-table-accepted",
+        "file": "runner/src/admission.c",
+        "from": "            return 0;\n        }\n    return -1;",
+        "to": "            return 0;\n        }\n    return 0;",
+        "check": "check_inflight_add"
+      },
+      {
+        "name": "add-matches-free-entry",
+        "file": "runner/src/admission.c",
+        "from": "        if (a[i].n && a[i].uid == uid) {\n            a[i].n += d;",
+        "to": "        if (a[i].uid == uid) {\n            a[i].n += d;",
+        "check": "check_inflight_add"
+      },
+      {
+        "name": "count-ignores-owner",
+        "file": "runner/src/admission.c",
+        "from": "        if (a[i].n && a[i].uid == uid) return a[i].n;",
+        "to": "        if (a[i].n) return a[i].n;",
+        "check": "check_inflight_count_total"
+      },
+      {
+        "name": "build-owner-first",
+        "file": "runner/src/admission.c",
+        "from": "    if (all >= max_total) return HV_ADMIT_HOST_LIMIT;\n    if (mine_builds >= max_builds_per_user) return HV_ADMIT_USER_LIMIT;",
+        "to": "    if (mine_builds >= max_builds_per_user) return HV_ADMIT_USER_LIMIT;\n    if (all >= max_total) return HV_ADMIT_HOST_LIMIT;",
+        "check": "check_admit_build"
+      },
+      {
+        "name": "build-host-off-by-one",
+        "file": "runner/src/admission.c",
+        "from": "    if (all >= max_total) return HV_ADMIT_HOST_LIMIT;\n    if (mine_builds",
+        "to": "    if (all > max_total) return HV_ADMIT_HOST_LIMIT;\n    if (mine_builds",
+        "check": "check_admit_build"
+      }
+    ]
+  }
+}

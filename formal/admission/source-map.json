@@ -1,0 +1,6 @@
+{
+  "scope": "runner/src/admission.c: the per-owner counters of work in flight, and the run and build admission decisions (CBMC target 5).",
+  "files": {
+    "runner/src/admission.c": "d59e360461bd4b8b2ec45cc5e8cb39a1a21da1789cf56a3b5dad725f090d1a46"
+  }
+}

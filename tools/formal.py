@@ -19,6 +19,9 @@ For each area:
    every loop be fully unwound (--unwinding-assertions).
 3. Each CBMC mutant edits one line of a copy of the sources, and must make its
    named check fail: the check depends on that line.
+4. A check with "expect": "reachable" is a witness: CBMC must refute exactly
+   its one witness assertion (and nothing else), showing that the scenario it
+   describes is reached within the bound.
 A JSON report with tool, input and source hashes is written to the output
 directory. CBMC comes from HV_CBMC (default: cbmc on PATH), with goto-cc and
 goto-instrument beside it; its version must match formal/tools.json.
@@ -170,6 +173,15 @@ def check_cbmc(area, cfg, output, record):
             programs[n] = cbmc_build(area, cfg, ROOT, output, record, 'tree', n)
         start = time.monotonic()
         code, log, total = cbmc_run(area, cfg, programs[n], check, record, 'tree-%d' % n)
+        if check.get('expect') == 'reachable':
+            failed = [l for l in log.splitlines() if l.endswith(': FAILURE')]
+            if ('VERIFICATION FAILED' not in log or len(failed) != 1
+                    or ('[%s.assertion.' % check['function']) not in failed[0]):
+                fail('%s: witness %s: expected exactly its own assertion refuted' % (area, check['function']), log)
+            results['checks'].append({'function': check['function'], 'expect': 'reachable',
+                                      'seconds': round(time.monotonic() - start, 1)})
+            print('  CBMC %s: reachable (witness found)' % check['function'])
+            continue
         if code or 'VERIFICATION SUCCESSFUL' not in log:
             fail('%s: CBMC check %s failed' % (area, check['function']), log)
         results['checks'].append({'function': check['function'], 'length': n, 'properties': total,
@@ -189,8 +201,12 @@ def check_cbmc(area, cfg, output, record):
         code, log, _ = cbmc_run(area, cfg, mutant, check, record, 'mutant-' + m['name'])
         if 'VERIFICATION FAILED' not in log:
             fail('%s: CBMC did not reject mutant %s in %s' % (area, m['name'], m['check']), log)
-        print('  CBMC mutant %s: rejected by %s' % (m['name'], m['check']))
-        results['mutants'].append({'name': m['name'], 'file': m['file'], 'check': m['check']})
+        refuted = [l.split(']')[0].lstrip('[') + ' (line ' + l.split(' line ')[1].split(' ')[0] + ')'
+                   if ' line ' in l else l.split(']')[0].lstrip('[')
+                   for l in log.splitlines() if l.endswith(': FAILURE')]
+        print('  CBMC mutant %s: rejected by %s: %s' % (m['name'], m['check'], ', '.join(refuted[:4])))
+        results['mutants'].append({'name': m['name'], 'file': m['file'], 'check': m['check'],
+                                   'refuted': refuted})
     return results
 
 

@@ -1,0 +1,110 @@
+{
+  "cbmc": {
+    "harness": "harness.c",
+    "sources": {},
+    "flags": [
+      "--bounds-check",
+      "--pointer-check",
+      "--pointer-overflow-check",
+      "--unsigned-overflow-check",
+      "--signed-overflow-check",
+      "--pointer-primitive-check",
+      "--memory-leak-check",
+      "--unwinding-assertions",
+      "--no-standard-checks",
+      "--drop-unused-functions"
+    ],
+    "checks": [
+      {
+        "function": "check_alloc",
+        "length": 1,
+        "unwind": 6
+      },
+      {
+        "function": "check_free",
+        "length": 1,
+        "unwind": 6
+      },
+      {
+        "function": "check_no_shared_slot",
+        "length": 1,
+        "unwind": 10
+      },
+      {
+        "function": "check_release_lifecycle",
+        "length": 1,
+        "unwind": 10
+      },
+      {
+        "function": "witness_finalize_then_exit_reuse",
+        "length": 1,
+        "unwind": 10,
+        "expect": "reachable"
+      },
+      {
+        "function": "witness_exit_then_finalize_reuse",
+        "length": 1,
+        "unwind": 10,
+        "expect": "reachable"
+      }
+    ],
+    "mutants": [
+      {
+        "name": "alloc-no-mark",
+        "file": "runner/src/slots.c",
+        "from": "            slots[i] = 1;\n",
+        "to": "\n",
+        "check": "check_no_shared_slot"
+      },
+      {
+        "name": "alloc-ignores-in-use",
+        "file": "runner/src/slots.c",
+        "from": "        if (!slots[i]) {",
+        "to": "        if (1) {",
+        "check": "check_no_shared_slot"
+      },
+      {
+        "name": "alloc-past-end",
+        "file": "runner/src/slots.c",
+        "from": "    for (int i = 0; i < n; i++) {",
+        "to": "    for (int i = 0; i <= n; i++) {",
+        "check": "check_alloc"
+      },
+      {
+        "name": "free-no-upper-bound",
+        "file": "runner/src/slots.c",
+        "from": "    if (s >= 0 && s < n) slots[s] = 0;",
+        "to": "    if (s >= 0) slots[s] = 0;",
+        "check": "check_free"
+      },
+      {
+        "name": "release-finalize-while-alive",
+        "file": "runner/src/slots.c",
+        "from": "    if (vm_started && !vm_gone) return 0;",
+        "to": "    if (0) return 0;",
+        "check": "check_release_lifecycle"
+      },
+      {
+        "name": "release-finalize-keeps-after-exit",
+        "file": "runner/src/slots.c",
+        "from": "    if (vm_started && !vm_gone) return 0;",
+        "to": "    if (vm_started) return 0;",
+        "check": "check_release_lifecycle"
+      },
+      {
+        "name": "release-exit-never",
+        "file": "runner/src/slots.c",
+        "from": "    if (finalized && *slot >= 0) {",
+        "to": "    if (0) {",
+        "check": "check_release_lifecycle"
+      },
+      {
+        "name": "release-exit-keeps-index",
+        "file": "runner/src/slots.c",
+        "from": "        hv_slot_free(slots, n, *slot);\n        *slot = -1;\n    }",
+        "to": "        hv_slot_free(slots, n, *slot);\n    }",
+        "check": "check_release_lifecycle"
+      }
+    ]
+  }
+}

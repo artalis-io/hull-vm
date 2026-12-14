@@ -1,0 +1,10 @@
+{
+  "scope": "runner/src/slots.c: the VM slot table and the release decisions finalize and on_vm_exit use (CBMC target 5). manager.c and the backends are pinned for the vm_gone audit in the harness header (vm_gone set only when no VMM process is alive, except at shutdown): a change there needs the audit again.",
+  "files": {
+    "runner/src/slots.c": "b61dee584fa7516dd37d33caf8692dd4526d984b11d3d8e9dfdb929e9653e266",
+    "runner/src/manager.c": "64e3f00256fa5bd8c8bc5514c5bd8053439630511d463160d0b75ca013f2c960",
+    "runner/src/backend_fc.c": "6c21317e376906d7fc1a5fe6cb5dfc7c38d42c4b9b034c42bb3813cbf35646ef",
+    "runner/src/backend_vz.c": "6632bce4d3ef0b5c8a9c4e7312860b5dd388176fc91ad50ddf338c4413165acc",
+    "runner/src/backend_proc.c": "68c1a63c764984ee287ab4972bea24b5cbec87f81f1af185ffb60c64af7f7cea"
+  }
+}

@@ -22,9 +22,11 @@ areas, if added, belong in this tree and get pinned here.
 | `parse-worker` | `runner/src/parse_worker.c` | The summary the sealed worker hands to the root runner:<br>• `plain` accepts exactly NUL-terminated strings within their limit;<br>• `names_ok` accepts exactly non-empty, bounded, NUL-free keys;<br>• `count_nodes` returns exactly the node budget left, or 0 for too many nodes (one check per root kind; **provisional**, see "Known tool issues");<br>• `kv_scalar` writes a string only for a checked JSON string.<br>Memory safety throughout. | Strings of 4 bytes. Trees of depth ≤ 1 with ≤ 2 children. 5 mutants. |
 | `guest-args` | `guest/init/hull-vm-init.c` (`num`, `parse_cmdline`) | How PID 1 of every guest parses the `hullvm.*` boot arguments:<br>• `num` takes only a whole decimal string, and only within its range;<br>• for any line, every setting stays in its domain (port 1–65535, input 0–1, exit reboot or power-off, mode terminated, …);<br>• real values are taken and bad ones refused.<br>Memory safety throughout. Not covered: `read_cmdline` (its 4 KiB buffer is beyond CBMC); review and every KVM boot cover it. | `num`: any 6-byte string. Any 8-byte line. `hullvm.<key>=` plus any 4 bytes, for each of the 8 keys. 5 mutants. |
 | `drive-label` | `guest/init/hull-vm-init.c` (`find_label`) | How every guest finds its drives by ext4 label:<br>• the result, `errno` and `/dev/<name>` are exactly as specified for any name, open or read outcome, magic and volume name;<br>• `.*`, `loop*` and `ram*` are skipped;<br>• every fd and the directory are closed.<br>Memory safety throughout. **Not covered: two or more devices, where uniqueness (`EEXIST`) lives.** See "Known tool issues". | 0 or 1 devices, names of 4 bytes, any 16-byte volume name. 4 mutants. |
+| `admission` | `runner/src/admission.c` | The runner's admission accounting:<br>• runs check the owner's limit first, then the host's;<br>• builds check the host's limit first, then the owner's build limit;<br>• `hv_inflight_add` changes exactly one entry, and a refused add (a full table) changes nothing;<br>• across any lifecycle, each owner's count equals its outstanding acquisitions, and everything is free once each is released once.<br>Memory safety throughout. | Any ints for the decisions. The whole 64-entry table for single steps. 3 owners and 6 operations for the lifecycle. 8 mutants. |
+| `slots` | `runner/src/slots.c` | The VM slot table and the production release decisions:<br>• exact allocation and release;<br>• no two holders share a slot;<br>• **a slot held by a live VMM is never free or held by another run**;<br>• **no leak at any quiescent state**;<br>• both orders (finalize then exit, exit then finalize) reach reuse of the released slot (witnesses).<br>Memory safety throughout. | 4-entry table for single steps. 1–2 slots, 3 runs and 8 events for the lifecycle. 8 mutants. |
 
-The planned areas are all in place. The admission and slot-accounting refactors come next. They
-land first, on their own, so their behaviour can be reviewed before proofs are added for them.
+Target 5 (admission and slot accounting) checks the production functions. Each was extracted from
+`manager.c` in its own reviewed and qualified refactor: #1, #3, #4 and #5.
 
 ## Bounds
 
@@ -35,6 +37,8 @@ Each proof holds only within these bounds.
 | `parse-worker` | 4 bytes (`plain`, `names_ok`, `kv_scalar`); 2 bytes (`count_nodes`) | JSON trees of depth ≤ 1, each node with ≤ 2 children | unwind length + 2; `count_nodes` recursion depth 2, proven enough |
 | `guest-args` | `num`: any 6-byte string, any range within `int`. Lines: any 8 bytes; `hullvm.<key>=` plus any 4 bytes (not NUL), for each of the 8 keys; one fixed line | ≤ 4 tokens per line, proven enough | unwind 8 to 28 per check |
 | `drive-label` | names of 4 bytes; volume names of 16 bytes (any) | 0 or 1 devices | unwind 18 |
+| `admission` | — (any ints) | the whole 64-entry table (single steps); 3 owners, 6 operations (lifecycle) | unwind 2 (decisions), 66 (table) |
+| `slots` | — | 4 entries (single steps); 1–2 slots, 3 holders, 8 operations; 3 runs, 8 events (release lifecycle) | unwind 6 to 10 |
 
 ## Outside the bounded proofs
 
@@ -44,6 +48,28 @@ These are covered by tests instead:
 |---|---|---|
 | `read_cmdline` (open `/proc/cmdline`, one read of ≤ 4095 bytes, the terminator, then `parse_cmdline`) | Its 4 KiB buffer exhausts CBMC (103 GB) even on a fixed line | Every boot in the KVM acceptance suite |
 | Duplicate-label refusal (`find_label` with two or more devices: `EEXIST`) | CBMC 6.11.0 is unsound there (see below) | The KVM regression test `DUP_LABEL=1` (`runner/tests/e2e_kvm.sh`): a run with two drives labelled `data` must be refused with `EEXIST` |
+
+## Lifecycle assumptions (target 5)
+
+Two kinds of property here hold only under an assumption about `manager.c` that the harness does
+not check. Each harness header states its assumption in full.
+
+| Area | Assumption | How it was established |
+|---|---|---|
+| `admission` | The manager releases each successful in-flight acquisition exactly once (staging: suspend failure, submit failure or `stage_done`; building: submit failure, `build_fail` or the success path), and releases nothing it did not acquire. | Review of every acquire and release site (#1). |
+| `slots` (table) | A holder frees only its own slot, once, and then forgets it (`slot = -1`). | Review; the release lifecycle below checks this for runs through the production release functions. |
+| `slots` (release) | `vm_gone` is set only when no VMM process is alive. | An audit of every production site (harness header): `on_vm_exit`; launch failures before `be->start`; `be->start` failing, which happens only before or at `fork` in all three backends. **Shutdown is outside the claim:** it sets `vm_gone` after a bounded wait, but the dying runner cannot reuse a slot, its table goes with it, and a restarted runner's recovery kills stale VMMs before serving. `source-map.json` pins `manager.c` and the backends, so a change there needs the audit again. |
+
+**Event-loop ownership.** Neither the in-flight counters nor the slot table is synchronized. Every
+caller runs on the manager's event loop thread. The sequential harnesses are therefore the only
+interleavings that exist.
+
+**Liveness.** Not claimed: that a VMM eventually exits, or that its exit event is delivered.
+`slots`' no-leak property holds at every quiescent state reached, once those events have occurred.
+
+**Witnesses** (`"expect": "reachable"` in `checks.json`) must be refuted by CBMC: exactly one
+failed property, the witness's own assertion. That shows the scenario is reached within the bound,
+so the safety checks are not vacuous for it.
 
 ## Evidence: manual runs, not CI
 
