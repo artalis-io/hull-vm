@@ -112,3 +112,23 @@ The same CBMC fault blocks `drive-label` for two or more devices:
 `check_find_label_2` and `check_find_label_3` stay in the harness but out of `checks.json` until
 a CBMC release checks them soundly. Uniqueness is therefore not proven. The `DUP_LABEL=1` KVM test
 covers it instead.
+
+### Reported upstream
+
+Each fault was reduced to a standalone program. Each still occurs on CBMC 6.11.0 and on `develop`
+at `df49d430` (2026-12-14). Each report gives the command, the versions and the native replay.
+
+| Fault | Report |
+|---|---|
+| A wrong verdict under the default simplifier: a recursive walk of a tagged union reads a NULL child | [diffblue/cbmc#9776](https://github.com/diffblue/cbmc/issues/9776) |
+| A wrong verdict under `--no-simplify`: `strncmp` on a struct's `char[256]` member | [diffblue/cbmc#9777](https://github.com/diffblue/cbmc/issues/9777) |
+| `--no-simplify` aborts in `lower_byte_update` ("constant size-of should imply fixed bit width") | an existing issue, [diffblue/cbmc#7893](https://github.com/diffblue/cbmc/issues/7893); reproducer added |
+
+**A caveat on the workaround.** The `count_nodes` checks rely on `--no-simplify`. In #7893, a
+maintainer notes that parts of CBMC assume the simplifier's normal form, so `--no-simplify` is not
+necessarily a supported mode, and #9777 shows it can give a wrong verdict. For the `count_nodes`
+checks, the native replay of every case in the bound agrees with the `--no-simplify` result. Each
+`count_nodes` mutant is also rejected under the same settings. Treat these three checks as weaker
+evidence than the others until #9776 is fixed. When CBMC is next pinned to a newer version, rerun
+them without `--no-simplify`.
+
