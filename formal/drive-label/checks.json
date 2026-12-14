@@ -1,0 +1,60 @@
+{
+  "cbmc": {
+    "harness": "harness.c",
+    "sources": {},
+    "flags": [
+      "--bounds-check",
+      "--pointer-check",
+      "--pointer-overflow-check",
+      "--unsigned-overflow-check",
+      "--signed-overflow-check",
+      "--pointer-primitive-check",
+      "--memory-leak-check",
+      "--unwinding-assertions",
+      "--no-standard-checks",
+      "--drop-unused-functions"
+    ],
+    "checks": [
+      {
+        "function": "check_find_label_0",
+        "length": 4,
+        "unwind": 18
+      },
+      {
+        "function": "check_find_label_1",
+        "length": 4,
+        "unwind": 18
+      }
+    ],
+    "mutants": [
+      {
+        "name": "label-no-magic",
+        "file": "guest/init/hull-vm-init.c",
+        "from": "|| sb[56] != 0x53 || sb[57] != 0xEF) continue;",
+        "to": ") continue;",
+        "check": "check_find_label_1"
+      },
+      {
+        "name": "label-short-read",
+        "file": "guest/init/hull-vm-init.c",
+        "from": "if (r != (ssize_t)sizeof sb ||",
+        "to": "if (r < 0 ||",
+        "check": "check_find_label_1"
+      },
+      {
+        "name": "label-no-skip-loop",
+        "file": "guest/init/hull-vm-init.c",
+        "from": "!strncmp(de->d_name, \"loop\", 4) || ",
+        "to": "",
+        "check": "check_find_label_1"
+      },
+      {
+        "name": "label-fd-leak",
+        "file": "guest/init/hull-vm-init.c",
+        "from": "        close(fd);\n        if (r != (ssize_t)sizeof sb",
+        "to": "        if (r != (ssize_t)sizeof sb",
+        "check": "check_find_label_1"
+      }
+    ]
+  }
+}
