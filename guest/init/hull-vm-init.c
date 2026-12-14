@@ -127,16 +127,12 @@ static void num(const char *v, long lo, long hi, int *out)
     if (!errno && end != v && *end == 0 && n >= lo && n <= hi) *out = (int)n;
 }
 
-static void read_cmdline(void)
+/* The hullvm.* settings in `line` (a NUL-terminated kernel command line,
+ * modified in place). Separate from read_cmdline so it can be checked on its
+ * own (formal/guest-args). */
+static void parse_cmdline(char *line)
 {
-    char buf[4096];
-    int fd = open("/proc/cmdline", O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return;
-    ssize_t n = read(fd, buf, sizeof buf - 1);
-    close(fd);
-    if (n <= 0) return;
-    buf[n] = 0;
-    for (char *tok = strtok(buf, " \n"); tok; tok = strtok(NULL, " \n")) {
+    for (char *tok = strtok(line, " \n"); tok; tok = strtok(NULL, " \n")) {
         if (strncmp(tok, "hullvm.", 7) != 0) continue;
         char *k = tok + 7, *v = strchr(k, '=');
         if (!v) continue;
@@ -152,6 +148,18 @@ static void read_cmdline(void)
         else if (!strcmp(k, "exit"))
             g_exit_cmd = !strcmp(v, "poweroff") ? RB_POWER_OFF : RB_AUTOBOOT;
     }
+}
+
+static void read_cmdline(void)
+{
+    char buf[4096];
+    int fd = open("/proc/cmdline", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0) return;
+    buf[n] = 0;
+    parse_cmdline(buf);
 }
 
 static void lo_up(void)
