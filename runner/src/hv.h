@@ -278,6 +278,12 @@ int hv_mkfs_ext4(const HvConfig *c, const char *tree, const char *img, const cha
  * changes). hv_slot_free of a free or out-of-range slot changes nothing. */
 int hv_slot_alloc(unsigned char *slots, int n);
 void hv_slot_free(unsigned char *slots, int n, int s);
+/* A run's slot at finalize: released (and *slot = -1) unless its VMM was
+ * started and has not been seen to exit; returns 1 if released. At the VMM's
+ * exit: a slot finalize had to keep is released then. Together they keep a
+ * slot from being reused while its VMM may be alive. */
+int hv_slot_release_at_finalize(unsigned char *slots, int n, int *slot, int vm_started, int vm_gone);
+void hv_slot_release_at_exit(unsigned char *slots, int n, int *slot, int finalized);
 
 typedef struct { char name[16]; char host_path[512]; int read_only; } HvDrive;
 

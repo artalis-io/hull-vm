@@ -988,10 +988,7 @@ static void finalize(HvManager *m, Run *r)
     /* A VMM that has not reported its exit (killed, but not yet reaped) keeps
      * its uid slot: a new VM must never get the uid of a live VMM. on_vm_exit
      * releases it. */
-    if (!r->vm_started || r->vm_gone) {
-        free_slot(m, r->slot);
-        r->slot = -1;
-    }
+    hv_slot_release_at_finalize(m->slots, m->c->vm.jail_uid_count, &r->slot, r->vm_started, r->vm_gone);
     if (!strcmp(r->status, "starting") || !strcmp(r->status, "ready")) {
         snprintf(r->status, sizeof r->status, "%s", r->ready_at > 0 ? "exited" : "failed");
         if (!r->reason[0]) snprintf(r->reason, sizeof r->reason, "guest_exited");
@@ -1074,10 +1071,8 @@ static void on_vm_exit(pid_t pid, int status, void *ud)
         fail_launch(m, r, &e);
     }
     if (!r->torn_down) teardown(m, r, "guest_exited");
-    if (r->finalized && r->slot >= 0) {     /* finalized after a kill timeout */
-        free_slot(m, r->slot);
-        r->slot = -1;
-    }
+    /* finalized after a kill timeout */
+    hv_slot_release_at_exit(m->slots, m->c->vm.jail_uid_count, &r->slot, r->finalized);
     finalize(m, r);
 }
 
