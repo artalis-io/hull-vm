@@ -4,7 +4,7 @@
 |---|---|---|
 | 1. Linux x86-64, KVM, Firecracker | **qualified**; regression-qualified again at `f23f697` and `044ccab` | `0896ca9`, `f23f697`, `044ccab` |
 | 2. Linux ARM64, KVM, Firecracker | **qualified** on DGX Spark GB10 with the vendor 7.0 kernel (see "Milestone 2"); re-qualified at `044ccab` | `f23f697`, `044ccab` |
-| 3. macOS ARM64 | not started | |
+| 3. macOS ARM64, Virtualization.framework | **in progress**: development-mode acceptance only (60/0/4 at `68ec38f`), not qualified (see "Milestone 3") | |
 | 4. Windows 11 x86-64 | not started | |
 
 VM qualification means `runner/tests/e2e_kvm.sh` on real KVM hardware, against a system install.
@@ -480,6 +480,10 @@ unit and process-backend results, not VM qualification.
 
 ## Re-qualification at 044ccab, both architectures
 
+**`044ccab` is the Linux qualification baseline for the corrected guest image permissions.** Both
+architectures passed 77/77 from that tree, including duplicate-label refusal. Earlier x86-64
+qualifications used images with group-writable (`0775`) top-level directories (see "Why").
+
 **Status: QUALIFIED on 2026-12-14, at commit `044ccab70ab599d13ec01a4112a861d47a7d8c6e`**
 (branch `cbmc`), on both qualification hosts. That commit was the branch head, and CI was green
 on it.
@@ -549,7 +553,7 @@ CI does not run `tools/formal.py` (`formal/README.md`, "Evidence"). This run was
 
 | Area | Checks (properties) | Mutants |
 |---|---|---|
-| `parse-worker` | 6 (66, 177, 79, 79, 79, 134) | 5 of 5 rejected |
+| `parse-worker` | 6 (66, 177, 79, 79, 79, 134); the three 79s are the `count_nodes` checks, provisional (they depend on `--no-simplify`; `formal/README.md`) | 5 of 5 rejected |
 | `guest-args` | 11 (149, 405, 8 × 435, 388) | 5 of 5 rejected |
 | `drive-label` | 2 (391, 393) | 4 of 4 rejected |
 
@@ -567,4 +571,93 @@ attempt passed.
 
 - **The `macos` branch** (Virtualization.framework, development only). It is not part of this
   tree and needs a rebase onto it.
+
+## Milestone 3: macOS ARM64, Virtualization.framework (in progress, not qualified)
+
+**Status: not qualified.** The backend runs only as a development runner (`mode: "dev"`,
+`isolation: "none"`).
+- No confinement provider wraps its VMM process yet; a macOS sandbox is the planned one.
+- There is no system-mode install (launchd) yet.
+
+So these results establish that the runner contract holds on the new backend. They do not
+establish isolation.
+
+**The contract test.** The existing VM interface needed no change for Virtualization.framework:
+
+| Contract | Firecracker | Virtualization.framework |
+|---|---|---|
+| Boot | `vm.json`, the jailer | `hull-vm-vz` (Swift): `VZLinuxBootLoader`, raw ext4 drives, virtio console; the same arm64 kernel and images as Milestone 2 |
+| Guest control | the control port, then Ctrl-Alt-Del (x86) | the control port, then `requestStop` |
+| Host brokering | hybrid vsock over UDS (`CONNECT`/`OK`, `<uds>_<port>`) | the helper speaks the same transport over `VZVirtioSocketDevice` |
+| Teardown | VMM exit on guest reboot/power-off; SIGKILL | the helper exits when the guest stops; SIGKILL |
+| Recovery | pid + `/proc` start time | pid + `sysctl` start time |
+
+**Acceptance run** (`HV_TARGET=macos-dev runner/tests/e2e_kvm.sh`, `RESTART=1 CRASH=1
+GUEST_EXIT=1 DUP_LABEL=1`, packages built and signed on the aarch64 Linux host from the same
+commit):
+
+| | |
+|---|---|
+| Host | MacBook Pro, Apple M1 Max, macOS 26.6.2, Hypervisor.framework (`kern.hv_support` 1) |
+| Source | branch `macos-m3` at `68ec38f`: the macOS work rebased onto `main` after the admission refactor (#1) merged, built on the Mac; tree clean before and after. The packages were set up from a fresh clone of the same commit. |
+| runner, helper | `63d369bb…` (darwin-arm64), `hull-vm-vz` `75fd3237…` |
+| Guest images | the arm64 set qualified at `044ccab`, byte-identical (`vmlinux` `b634dace…`, `rootfs.ext4` `49564d1a…`, `build-rootfs.ext4` `f68ac3bb…`) |
+| Result | **60 passed, 0 failed, 4 not applicable** (2026-12-14), the same as at `1ce95b5` before the admission change was integrated. Earlier, without the duplicate-label test: 52/0/3 |
+
+Every user-visible check of the Linux suite passed:
+- signed launch, loopback only, input and host isolation;
+- the broker, including cross-run isolation and cutting live streams;
+- signature failures and development Hull;
+- approval binding;
+- the source build in the build guest;
+- failed startup;
+- stop through the control port;
+- restart;
+- guest exit;
+- crash recovery: the restarted runner kills the stale VMM itself;
+- duplicate-label refusal: with two drives labelled `data`, the guest init refuses to boot
+  (`EEXIST`), and the run is recorded as failed and torn down.
+
+Backend-specific checks were recorded as such (VM work directories removed). Four checks do not
+apply, and are logged as N/A with the reason:
+- per-VM cgroups: a Linux jailer feature;
+- caller identity through the socket group: system mode only;
+- the systemd crash variants;
+- the jail and cgroup removal after the duplicate-label refusal: a Linux jailer feature.
+
+Found and fixed during this work:
+- **Shutdown left a VM behind.** It killed one VMM at a time, waiting for each. A second SIGTERM
+  during shutdown left later VMs running on macOS; systemd's cgroup hid this on Linux. Every
+  VMM is now killed before any is waited for.
+- **The suite's live-stream test hung.** It waited for every background job, which hangs when
+  the suite itself starts a dev runner.
+
+**Linux regression for the shared runtime changes.** The macOS work changes runner code that
+Linux runs too:
+- `disk_ext4.c`, split out of the Firecracker driver;
+- the shutdown order;
+- host and backend selection.
+
+So the merge candidate `68ec38f` ran the full Linux suite on both qualification hosts:
+`RESTART=1 CRASH=1 REAPER=1 GUEST_EXIT=1 DUP_LABEL=1`, from fresh clones, under the default umask.
+
+| | x86-64 (core-1) | ARM64 (spark-3eb0) |
+|---|---|---|
+| runner | `cf1c1c26…` | `20135815…` |
+| Images | the 044ccab baseline (`rootfs.ext4` `de2e32d9…`) | the 044ccab baseline (`rootfs.ext4` `49564d1a…`) |
+| KVM suite | **77 passed, 0 failed** | **77 passed, 0 failed** |
+| `e2e_process.sh` | 40/40 | 40/40 |
+
+The installed files and the qualification helper matched the clones byte-for-byte, and both trees
+were clean after the runs.
+
+**Remaining before Milestone 3 can be qualified:**
+1. A confinement provider for the helper: a macOS sandbox profile, its own uid, limits.
+2. A system-mode install through launchd, with the socket group and peer-credential checks.
+3. Building the images on macOS. Today they come from an aarch64 Linux host.
+4. A qualification run on the system install.
+
+The runner changes of this work (`disk_ext4.c` moved out of the Firecracker driver, the shutdown
+order, host and backend selection) need the Linux x86-64 and ARM64 hosts re-qualified before the
+branch is merged.
 

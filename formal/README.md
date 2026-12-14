@@ -19,7 +19,7 @@ areas, if added, belong in this tree and get pinned here.
 
 | Area | Source | Property | Bound |
 |---|---|---|---|
-| `parse-worker` | `runner/src/parse_worker.c` | The summary the sealed worker hands to the root runner:<br>• `plain` accepts exactly NUL-terminated strings within their limit;<br>• `names_ok` accepts exactly non-empty, bounded, NUL-free keys;<br>• `count_nodes` returns exactly the node budget left, or 0 for too many nodes (one check per root kind);<br>• `kv_scalar` writes a string only for a checked JSON string.<br>Memory safety throughout. | Strings of 4 bytes. Trees of depth ≤ 1 with ≤ 2 children. 5 mutants. |
+| `parse-worker` | `runner/src/parse_worker.c` | The summary the sealed worker hands to the root runner:<br>• `plain` accepts exactly NUL-terminated strings within their limit;<br>• `names_ok` accepts exactly non-empty, bounded, NUL-free keys;<br>• `count_nodes` returns exactly the node budget left, or 0 for too many nodes (one check per root kind; **provisional**, see "Known tool issues");<br>• `kv_scalar` writes a string only for a checked JSON string.<br>Memory safety throughout. | Strings of 4 bytes. Trees of depth ≤ 1 with ≤ 2 children. 5 mutants. |
 | `guest-args` | `guest/init/hull-vm-init.c` (`num`, `parse_cmdline`) | How PID 1 of every guest parses the `hullvm.*` boot arguments:<br>• `num` takes only a whole decimal string, and only within its range;<br>• for any line, every setting stays in its domain (port 1–65535, input 0–1, exit reboot or power-off, mode terminated, …);<br>• real values are taken and bad ones refused.<br>Memory safety throughout. Not covered: `read_cmdline` (its 4 KiB buffer is beyond CBMC); review and every KVM boot cover it. | `num`: any 6-byte string. Any 8-byte line. `hullvm.<key>=` plus any 4 bytes, for each of the 8 keys. 5 mutants. |
 | `drive-label` | `guest/init/hull-vm-init.c` (`find_label`) | How every guest finds its drives by ext4 label:<br>• the result, `errno` and `/dev/<name>` are exactly as specified for any name, open or read outcome, magic and volume name;<br>• `.*`, `loop*` and `ram*` are skipped;<br>• every fd and the directory are closed.<br>Memory safety throughout. **Not covered: two or more devices, where uniqueness (`EEXIST`) lives.** See "Known tool issues". | 0 or 1 devices, names of 4 bytes, any 16-byte volume name. 4 mutants. |
 
@@ -128,7 +128,11 @@ at `df49d430` (2026-12-14). Each report gives the command, the versions and the 
 maintainer notes that parts of CBMC assume the simplifier's normal form, so `--no-simplify` is not
 necessarily a supported mode, and #9777 shows it can give a wrong verdict. For the `count_nodes`
 checks, the native replay of every case in the bound agrees with the `--no-simplify` result. Each
-`count_nodes` mutant is also rejected under the same settings. Treat these three checks as weaker
-evidence than the others until #9776 is fixed. When CBMC is next pinned to a newer version, rerun
-them without `--no-simplify`.
+`count_nodes` mutant is also rejected under the same settings.
+
+**The three `count_nodes` checks are provisional evidence**
+(`check_count_nodes_leaf`, `_array`, `_object`), because they depend on `--no-simplify`, whose
+support status is unclear. They stay provisional until #9776 is fixed and they pass without
+`--no-simplify` on a pinned CBMC. Rerun them that way whenever the pin moves. The other 16
+checks do not use `--no-simplify`.
 

@@ -2995,22 +2995,27 @@ int hv_manager_recover(HvManager *m, int *reaped)
 
 void hv_manager_shutdown(HvManager *m)
 {
+    /* Every VMM is killed first, then all are waited for: a runner stopped
+     * again during its shutdown (a second SIGTERM) must not leave VMs that
+     * were still waiting their turn. (Under systemd the unit's cgroup ends
+     * them anyway; a dev runner has no such net.) */
     for (Run *r = m->runs; r; r = r->next) {
         if (!r->finalized) {
             snprintf(r->status, sizeof r->status, "stopping");
             snprintf(r->reason, sizeof r->reason, "runner_shutdown");
             teardown(m, r, "runner_shutdown");
-            if (r->vm_started && !r->vm_gone) {
-                /* Give the kill a moment, then finalize regardless. */
-                for (int i = 0; i < 50; i++) {
-                    int st;
-                    if (waitpid(r->vm.pid, &st, WNOHANG) == r->vm.pid) break;
-                    usleep(100000);
-                }
-                r->vm_gone = 1;
-            }
-            finalize(m, r);
         }
+    }
+    uint64_t deadline = hv_now_ms() + 5000;
+    for (Run *r = m->runs; r; r = r->next) {
+        if (r->finalized) continue;
+        if (r->vm_started && !r->vm_gone) {
+            int st;
+            while (waitpid(r->vm.pid, &st, WNOHANG) != r->vm.pid && hv_now_ms() < deadline)
+                usleep(50000);
+            r->vm_gone = 1;
+        }
+        finalize(m, r);
     }
     /* Builds: their VMMs end with the runner too (and their slots). */
     while (m->live_builds) {

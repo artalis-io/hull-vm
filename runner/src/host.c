@@ -13,6 +13,9 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/utsname.h>
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#endif
 #include <unistd.h>
 
 const char *hv_host_arch(void)
@@ -31,6 +34,23 @@ int hv_hypervisor_probe(const char *hv, int system, char *detail, size_t n, HvEr
     if (!hv) {
         snprintf(detail, n, "none (no VM: test backend)");
         return 0;
+    }
+    if (!strcmp(hv, "hvf")) {
+#if defined(__APPLE__)
+        int sup = 0;
+        size_t len = sizeof sup;
+        if (sysctlbyname("kern.hv_support", &sup, &len, NULL, 0) != 0 || !sup) {
+            hv_err_set(e, HV_DEPENDENCY, "no_hypervisor",
+                       "Hypervisor.framework is not available on this Mac (kern.hv_support)");
+            return -1;
+        }
+        snprintf(detail, n, "hvf (%s)", hv_host_arch());
+        return 0;
+#else
+        (void)system;
+        hv_err_set(e, HV_DEPENDENCY, "no_hypervisor", "hvf exists only on macOS");
+        return -1;
+#endif
     }
     if (!strcmp(hv, "kvm")) {
         struct stat st;
@@ -87,6 +107,7 @@ const HvBackend *hv_backend_named(const char *name, int system)
     if (!name) return NULL;
     if (!strcmp(name, "firecracker")) return hv_backend_firecracker();
     if (!strcmp(name, "process")) return system ? NULL : hv_backend_process();  /* test-only */
+    if (!strcmp(name, "vz")) return system ? NULL : hv_backend_vz();            /* dev-only, for now */
     return NULL;
 }
 
@@ -95,6 +116,7 @@ const HvBackend *hv_backend_select(HvConfig *c, HvErr *e)
     const HvBackend *be = NULL;
     if (!strcmp(c->vm.backend, "firecracker")) be = hv_backend_firecracker();
     else if (!strcmp(c->vm.backend, "process")) be = hv_backend_process();
+    else if (!strcmp(c->vm.backend, "vz")) be = hv_backend_vz();
     if (!be) {
         hv_err_set(e, HV_USAGE, "bad_backend", "unknown vm.backend %s", c->vm.backend);
         return NULL;
@@ -102,6 +124,13 @@ const HvBackend *hv_backend_select(HvConfig *c, HvErr *e)
     if (!be->hypervisor && c->system) {
         hv_err_set(e, HV_USAGE, "bad_backend", "vm.backend %s is test-only (no isolation): dev mode only",
                    be->name);
+        return NULL;
+    }
+    /* vz: no confinement provider wraps its helper yet (a macOS sandbox is
+     * planned), so it runs only as a dev runner, with isolation "none". */
+    if (!strcmp(be->name, "vz") && (c->system || strcmp(c->vm.isolation, "none"))) {
+        hv_err_set(e, HV_USAGE, "bad_backend", "vm.backend \"vz\" is development-only for now: "
+                   "mode \"dev\" and vm.isolation \"none\"");
         return NULL;
     }
     if (!strcmp(c->vm.isolation, "jailer")) {

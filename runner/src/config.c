@@ -135,6 +135,7 @@ static void defaults(HvConfig *c)
     CPY(c->helper_user, "nobody");
     CPY(c->vm.backend, "firecracker");
     CPY(c->vm.firecracker, "/usr/local/lib/hull-vm/firecracker");
+    CPY(c->vm.vz, "/usr/local/lib/hull-vm/hull-vm-vz");
     CPY(c->vm.jailer, "/usr/local/lib/hull-vm/jailer");
     CPY(c->vm.kernel, "/var/lib/hull-vm/images/vmlinux");
     CPY(c->vm.rootfs, "/var/lib/hull-vm/images/rootfs.ext4");
@@ -228,7 +229,7 @@ int hv_config_load(HvConfig *c, const char *path, HvErr *e)
     int rc = -1;
     static const char *const top[] = {"mode", "state_dir", "socket", "socket_group", "trust_file",
         "policy_file", "hull", "hull_sha256", "helper_user", "vm", "broker", "limits", NULL};
-    static const char *const vmk[] = {"backend", "firecracker", "jailer", "ext4", "kernel",
+    static const char *const vmk[] = {"backend", "firecracker", "jailer", "ext4", "vz", "kernel",
         "rootfs", "build_rootfs", "isolation", "max_log_mib", "vcpus", "mem_mib", "build_vcpus",
         "build_mem_mib", "data_mib", "boot_timeout_s", "build_timeout_s", "stop_grace_s",
         /* deprecated flat keys, still read */
@@ -306,6 +307,13 @@ int hv_config_load(HvConfig *c, const char *path, HvErr *e)
         } else if (jl) {
             if (get_str(vm, "jailer", c->vm.jailer, sizeof c->vm.jailer, e)) goto out;
             deprecated(c, "vm.jailer (a path): use vm.jailer.binary");
+        }
+        const ShJsonValue *vzo = sh_json_get(vm, "vz");
+        static const char *const vzk[] = {"binary", NULL};
+        if (vzo && (sh_json_type(vzo) != SH_JSON_OBJECT || known(vzo, vzk, "vm.vz", e) ||
+                    get_str(vzo, "binary", c->vm.vz, sizeof c->vm.vz, e))) {
+            if (!e->code) hv_err_set(e, HV_USAGE, "bad_value", "vm.vz must be an object");
+            goto out;
         }
         if (x4) {
             if (sh_json_type(x4) != SH_JSON_OBJECT || known(x4, x4k, "vm.ext4", e) ||
@@ -458,12 +466,13 @@ int hv_config_preflight(HvConfig *c, HvErr *e)
         c->helper_uid = getuid();
         c->helper_gid = getgid();
     }
-    int fc = !strcmp(c->vm.backend, "firecracker");
-    const char *need[] = {fc ? c->vm.kernel : NULL, fc ? c->vm.rootfs : NULL,
-                          fc ? c->vm.firecracker : NULL,
+    int fc = !strcmp(c->vm.backend, "firecracker"), vz = !strcmp(c->vm.backend, "vz");
+    int vmb = fc || vz;                       /* a real VM, with images and ext4 drives */
+    const char *need[] = {vmb ? c->vm.kernel : NULL, vmb ? c->vm.rootfs : NULL,
+                          fc ? c->vm.firecracker : NULL, vz ? c->vm.vz : NULL,
                           fc && !strcmp(c->vm.isolation, "jailer") ? c->vm.jailer : NULL,
-                          fc ? c->vm.mkfs : NULL, fc ? c->vm.debugfs : NULL,
-                          fc ? c->vm.build_rootfs : NULL, c->hull};
+                          vmb ? c->vm.mkfs : NULL, vmb ? c->vm.debugfs : NULL,
+                          vmb ? c->vm.build_rootfs : NULL, c->hull};
     for (size_t i = 0; i < sizeof need / sizeof need[0]; i++) {
         if (need[i] && access(need[i], F_OK) != 0) {
             hv_err_set(e, HV_DEPENDENCY, "missing_dependency", "not found: %s", need[i]);
