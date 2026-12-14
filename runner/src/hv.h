@@ -273,6 +273,12 @@ int hv_mkfs_ext4(const HvConfig *c, const char *tree, const char *img, const cha
 
 /* ── backend ────────────────────────────────────────────────────────────── */
 
+/* slots.c: the VM slot table (n entries, 0 free, 1 in use). hv_slot_alloc
+ * takes the lowest free slot, or returns -1 when none is free (nothing
+ * changes). hv_slot_free of a free or out-of-range slot changes nothing. */
+int hv_slot_alloc(unsigned char *slots, int n);
+void hv_slot_free(unsigned char *slots, int n, int s);
+
 typedef struct { char name[16]; char host_path[512]; int read_only; } HvDrive;
 
 typedef struct {
