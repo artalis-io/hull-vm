@@ -1174,7 +1174,7 @@ typedef struct {
     HvSigReport sig;
     HvReview review;
     char digest[72];
-    HvDrive drives[3];
+    HvDrive drives[4];
     int ndrives;
     HvErr err;
     int prepare_failed;        /* set by launch_prepare_work */
@@ -1298,6 +1298,16 @@ static void launch_work(void *ud)
         j->ndrives = 3;
         hv_rmtree(itree);
     }
+    if (m->c->test_dup_label) {
+        /* Qualification hook: a second drive labelled "data" (hv.h). */
+        snprintf(base, sizeof base, "%s/dup", ddir);
+        HvDrive *d = &j->drives[j->ndrives];
+        *d = (HvDrive){"dup", "", 0};
+        if (m->be->drive_from_tree(m->c, NULL, base, "data", 0, m->c->vm.data_mib, 1000,
+                                   d->host_path, sizeof d->host_path, e) != 0)
+            return;
+        j->ndrives++;
+    }
     hv_rmtree(tree);
 }
 
@@ -1344,7 +1354,11 @@ static void launch_done(void *ud)
     snprintf(sp->kind, sizeof sp->kind, "run");
     snprintf(sp->kernel, sizeof sp->kernel, "%s", m->c->vm.kernel);
     snprintf(sp->rootfs, sizeof sp->rootfs, "%s", m->c->vm.rootfs);
-    for (int i = 0; i < j->ndrives; i++) sp->drives[i] = j->drives[i];
+    int has_input = 0;
+    for (int i = 0; i < j->ndrives; i++) {
+        sp->drives[i] = j->drives[i];
+        if (!strcmp(j->drives[i].name, "input")) has_input = 1;
+    }
     sp->ndrives = j->ndrives;
     sp->vcpus = m->c->vm.vcpus;
     sp->mem_mib = m->c->vm.mem_mib;
@@ -1353,7 +1367,7 @@ static void launch_done(void *ud)
     snprintf(sp->guest_args, sizeof sp->guest_args,
              "init=/sbin/hull-vm-init hullvm.mode=run hullvm.port=8080 hullvm.ingress=80 "
              "hullvm.egress=%d hullvm.control=%d hullvm.input=%d",
-             EGRESS_PORT, CONTROL_PORT, j->ndrives == 3 ? 1 : 0);
+             EGRESS_PORT, CONTROL_PORT, has_input);
     if (m->c->test_guest_exit_s > 0) {
         size_t used = strlen(sp->guest_args);
         snprintf(sp->guest_args + used, sizeof sp->guest_args - used, " hullvm.test_exit_s=%d",

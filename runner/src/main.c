@@ -111,6 +111,14 @@ int main(int argc, char **argv)
         }
         cfg.test_guest_exit_s = (int)v;
     }
+    const char *tdl = getenv("HULL_VM_TEST_DUP_LABEL");
+    if (tdl && *tdl) {
+        if (strcmp(tdl, "1")) {
+            hv_err_set(&e, HV_USAGE, "bad_value", "HULL_VM_TEST_DUP_LABEL must be 1");
+            return fail(&e);
+        }
+        cfg.test_dup_label = 1;
+    }
     const HvBackend *be = hv_backend_select(&cfg, &e);
     if (!be) return fail(&e);
     if (strcmp(cmd, "check-config") && hv_confiner_select(&cfg)->setup(&cfg, &e) != 0) return fail(&e);
@@ -199,6 +207,9 @@ int main(int argc, char **argv)
     if (cfg.test_guest_exit_s)
         hv_log("TEST HOOK: run guests kill their app after a fixed time (qualification only)",
                "\"seconds\":%d", cfg.test_guest_exit_s);
+    if (cfg.test_dup_label)
+        hv_log("TEST HOOK: run guests get two drives labelled data and must refuse to boot "
+               "(qualification only)", "\"label\":\"data\"");
     hv_log("serving", "\"socket\":\"%s\",\"mode\":\"%s\",\"backend\":\"%s\",\"isolation\":\"%s\","
                       "\"hypervisor\":\"%s\",\"version\":\"%s\"",
            act > 0 ? "(socket activation)" : cfg.socket, cfg.system ? "system" : "dev", be->name,

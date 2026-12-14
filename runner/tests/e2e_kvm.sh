@@ -20,7 +20,9 @@
 #     restarted runner itself must kill the stale VMM;
 #     GUEST_EXIT=1: the app exits on its own after the run is ready (the guest
 #     init kills it after GUEST_EXIT_S seconds, default 20: Hull gives an app no
-#     way to exit). REAPER and GUEST_EXIT need runner/tests/qual-dropin.sh
+#     way to exit). DUP_LABEL=1: a run gets two drives labelled "data"; the
+#     guest init must refuse to boot (EEXIST). REAPER, GUEST_EXIT and DUP_LABEL
+#     need runner/tests/qual-dropin.sh
 #     installed root-owned (QUAL_DROPIN, default /usr/local/lib/hull-vm-qual/)
 #     and allowed by `sudo -n`; its drop-ins are removed when the script ends;
 #     HULL_DEV=<hull source tree after `make && make platform`>: also check a
@@ -274,6 +276,36 @@ if [ -n "${GUEST_EXIT:-}" ]; then
         systemctl show hull-vm-runner -p Environment | grep -q HULL_VM_TEST && bad "test hook still set" || ok "test hook removed again"
     else
         bad "guest-exit drop-in: sudo -n $QD not allowed (docs/runbook.md \"Qualify\")"
+    fi
+fi
+
+if [ -n "${DUP_LABEL:-}" ]; then
+    sec "two drives claim one label: the guest init refuses to boot (test hook)"
+    if sudo -n "$QD" dup-label >> "$LOG" 2>&1; then
+        DROPINS=1; sudo -n /usr/bin/systemctl restart hull-vm-runner; sleep 2
+        journalctl -u hull-vm-runner -n 20 --no-pager 2>/dev/null | grep -q 'TEST HOOK: run guests get two drives' \
+            && ok "the runner announces the hook at startup" || bad "hook not announced"
+        failed_ids() { hv status --json | python3 -c 'import json,sys; print(" ".join(sorted(r["run_id"] for r in json.load(sys.stdin) if r.get("status")=="failed")))'; }
+        before=$(failed_ids)
+        hvy run "$W/pkg" > "$W/dup.out" 2>"$W/dup.err"; rc=$?
+        cat "$W/dup.err" >> "$LOG"
+        [ $rc = 12 ] && ok "launch refused (rc 12)" || bad "launch with a duplicate label" "rc=$rc"
+        grep -q 'no single drive labelled data: File exists' "$W/dup.err" \
+            && ok "in the guest: no single drive labelled data: File exists (EEXIST)" \
+            || bad "guest log" "$(tail -3 "$W/dup.err")"
+        grep -q 'fatal: run volumes' "$W/dup.err" && ok "the init powered off before mounting /data" \
+            || bad "init fatal line" "$(tail -3 "$W/dup.err")"
+        sleep 2
+        [ "$(pgrep -c -x firecracker)" = 0 ] && ok "after the refusal: VMM gone" || bad "VMM left after the refusal"
+        RD=$(comm -13 <(tr ' ' '\n' <<<"$before" | sort) <(failed_ids | tr ' ' '\n' | sort) | head -1)
+        [ -n "$RD" ] && ok "the runner recorded the run as failed ($RD)" || bad "no failed run recorded"
+        [ -n "$RD" ] && [ ! -e "/srv/hull-vm/jail/firecracker/$RD" ] && ok "after the refusal: jail removed" || bad "jail left" "$RD"
+        [ -n "$RD" ] && ! ls -d "/sys/fs/cgroup/system.slice/hull-vm-runner.service/vms/$RD" >/dev/null 2>&1 \
+            && ok "after the refusal: per-VM cgroup removed" || bad "cgroup left" "$RD"
+        undrop
+        systemctl show hull-vm-runner -p Environment | grep -q HULL_VM_TEST && bad "test hook still set" || ok "test hook removed again"
+    else
+        bad "dup-label drop-in: sudo -n $QD not allowed (docs/runbook.md \"Qualify\")"
     fi
 fi
 

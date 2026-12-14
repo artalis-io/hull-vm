@@ -162,6 +162,12 @@ typedef struct {
      * on its own after it is ready" can be tested (Hull gives an app no way to
      * exit; docs/qualification.md H8). 0 = off. */
     int test_guest_exit_s;
+    /* Qualification only: HULL_VM_TEST_DUP_LABEL=1 in the runner's environment
+     * (the same root-owned drop-in route). Every run gets a second drive
+     * carrying the ext4 label "data", so the guest init must refuse to boot
+     * (find_label: EEXIST). The regression test for duplicate-label refusal,
+     * which the bounded proof (formal/drive-label) does not cover. 0 = off. */
+    int test_dup_label;
     char hypervisor[64];              /* probed at startup, for reporting ("kvm (x86_64)") */
     char deprecated[512];             /* deprecated config keys seen, for a startup warning */
 } HvConfig;

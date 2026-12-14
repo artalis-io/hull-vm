@@ -138,7 +138,7 @@ sudo packaging/install-system.sh runner/build/linux-x86_64/hull-vm-runner OUT "$
 RESTART=1 runner/tests/e2e_kvm.sh WORK        # needs `sudo -n systemctl restart hull-vm-runner`
 ```
 
-The full run adds `CRASH=1 REAPER=1 GUEST_EXIT=1 HULL_DEV=<hull source tree>`:
+The full run adds `CRASH=1 REAPER=1 GUEST_EXIT=1 DUP_LABEL=1 HULL_DEV=<hull source tree>`:
 
 - `CRASH=1` SIGKILLs the runner with a run live. It needs `sudo -n systemctl kill
   --kill-whom=main --signal=SIGKILL hull-vm-runner`, or an operator at the prompt.
@@ -146,8 +146,11 @@ The full run adds `CRASH=1 REAPER=1 GUEST_EXIT=1 HULL_DEV=<hull source tree>`:
   the stale VMM.
 - `GUEST_EXIT=1` has the guest init kill the app after the run is ready (the "app exits on
   its own" path).
+- `DUP_LABEL=1` gives a run a second drive labelled `data`. The guest init must refuse to boot
+  with `EEXIST`. This is the regression test for duplicate-label refusal, which the bounded
+  proof (`formal/drive-label`) does not cover.
 
-The last two need the qualification helper `runner/tests/qual-dropin.sh`. It adds runtime
+The last three need the qualification helper `runner/tests/qual-dropin.sh`. It adds runtime
 systemd drop-ins under `/run`, which the script removes again when it ends. Install it
 root-owned, and only on a host being qualified:
 
