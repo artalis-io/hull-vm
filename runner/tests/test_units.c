@@ -399,4 +399,33 @@ UTEST(config, unknown_nested_key_and_bad_jailer_flag_refused)
     cfg_free(&c);
 }
 
+/* ── slots.c ── */
+
+UTEST(slots, lowest_free_slot_and_exhaustion)
+{
+    unsigned char t[4] = {0};
+    ASSERT_EQ(0, hv_slot_alloc(t, 4));
+    ASSERT_EQ(1, hv_slot_alloc(t, 4));
+    ASSERT_EQ(2, hv_slot_alloc(t, 4));
+    ASSERT_EQ(3, hv_slot_alloc(t, 4));
+    ASSERT_EQ(-1, hv_slot_alloc(t, 4));               /* none free: refused */
+    for (int i = 0; i < 4; i++) ASSERT_EQ(1, t[i]);   /* and nothing changed */
+    hv_slot_free(t, 4, 1);
+    ASSERT_EQ(1, hv_slot_alloc(t, 4));                /* the lowest free one again */
+    ASSERT_EQ(-1, hv_slot_alloc(t, 0));               /* an empty table admits nothing */
+}
+
+UTEST(slots, free_is_bounded_and_idempotent)
+{
+    unsigned char t[4] = {1, 1, 0, 1};
+    hv_slot_free(t, 4, -1);                           /* out of range: nothing */
+    hv_slot_free(t, 4, 4);
+    hv_slot_free(t, 4, 2);                            /* already free: nothing */
+    ASSERT_EQ(1, t[0]); ASSERT_EQ(1, t[1]); ASSERT_EQ(0, t[2]); ASSERT_EQ(1, t[3]);
+    hv_slot_free(t, 4, 3);
+    hv_slot_free(t, 4, 3);                            /* twice: same as once */
+    ASSERT_EQ(0, t[3]);
+    ASSERT_EQ(2, hv_slot_alloc(t, 4));
+}
+
 UTEST_MAIN();

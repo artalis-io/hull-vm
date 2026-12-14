@@ -235,18 +235,12 @@ static HvManager *g_m;
 
 static int alloc_slot(HvManager *m)
 {
-    for (int i = 0; i < m->c->vm.jail_uid_count; i++) {
-        if (!m->slots[i]) {
-            m->slots[i] = 1;
-            return i;
-        }
-    }
-    return -1;
+    return hv_slot_alloc(m->slots, m->c->vm.jail_uid_count);
 }
 
 static void free_slot(HvManager *m, int s)
 {
-    if (s >= 0 && s < m->c->vm.jail_uid_count) m->slots[s] = 0;
+    hv_slot_free(m->slots, m->c->vm.jail_uid_count, s);
 }
 
 static Stage *find_stage(HvManager *m, const char *id, uid_t uid)
