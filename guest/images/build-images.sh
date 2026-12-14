@@ -46,6 +46,10 @@ for t in curl sha256sum ar zstd tar readelf mkfs.ext4 debugfs docker; do
         || { echo "build-images: needs $t" >&2; exit 1; }
 done
 export PATH=$PATH:/sbin:/usr/sbin
+# The staging trees inherit the umask, and mkfs.ext4 -d copies their modes into
+# the images: fix it, or the image bytes (and the guest's directory modes)
+# depend on who builds them.
+umask 022
 tmp=$(mktemp -d); trap 'chmod -R u+w "$tmp" 2>/dev/null; rm -rf "$tmp"' EXIT
 # Fixed times and identifiers, so the same inputs give the same image bytes.
 EPOCH=${SOURCE_DATE_EPOCH:-1767225600}   # 2026-01-01T00:00:00Z
