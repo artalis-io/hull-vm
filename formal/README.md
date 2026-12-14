@@ -26,6 +26,38 @@ areas, if added, belong in this tree and get pinned here.
 The planned areas are all in place. The admission and slot-accounting refactors come next. They
 land first, on their own, so their behaviour can be reviewed before proofs are added for them.
 
+## Bounds
+
+Each proof holds only within these bounds.
+
+| Area | Strings | Structures | Loops |
+|---|---|---|---|
+| `parse-worker` | 4 bytes (`plain`, `names_ok`, `kv_scalar`); 2 bytes (`count_nodes`) | JSON trees of depth ≤ 1, each node with ≤ 2 children | unwind length + 2; `count_nodes` recursion depth 2, proven enough |
+| `guest-args` | `num`: any 6-byte string, any range within `int`. Lines: any 8 bytes; `hullvm.<key>=` plus any 4 bytes (not NUL), for each of the 8 keys; one fixed line | ≤ 4 tokens per line, proven enough | unwind 8 to 28 per check |
+| `drive-label` | names of 4 bytes; volume names of 16 bytes (any) | 0 or 1 devices | unwind 18 |
+
+## Outside the bounded proofs
+
+These are covered by tests instead:
+
+| What | Why it is outside | Covered by |
+|---|---|---|
+| `read_cmdline` (open `/proc/cmdline`, one read of ≤ 4095 bytes, the terminator, then `parse_cmdline`) | Its 4 KiB buffer exhausts CBMC (103 GB) even on a fixed line | Every boot in the KVM acceptance suite |
+| Duplicate-label refusal (`find_label` with two or more devices: `EEXIST`) | CBMC 6.11.0 is unsound there (see below) | The KVM regression test `DUP_LABEL=1` (`runner/tests/e2e_kvm.sh`): a run with two drives labelled `data` must be refused with `EEXIST` |
+
+## Evidence: manual runs, not CI
+
+CI does not run these checks. They take minutes and up to 9 GB per check, and the pinned CBMC is
+a Linux x86-64 build. A run is manual, and its record names:
+- the exact tree;
+- the CBMC version;
+- the host;
+- every check's property count;
+- every mutant's result.
+
+Records are kept apart from CI results in `docs/qualification.md`, and are only valid for the
+tree they name.
+
 ## Running
 
 ```sh
@@ -36,15 +68,24 @@ HV_CBMC=~/formal-tools/cbmc/usr/bin/cbmc make -C runner formal-check
 The pinned build is for Linux x86-64. The report goes to `runner/build/<platform>/formal/report.json`,
 with one log per CBMC command.
 
-## Stubs that replace CBMC's library models
+## Assumptions: stubs
 
-The harness header states each stub's contract.
-- `guest-args` uses `strtol`, `strtok` and `snprintf` stubs: glibc's
-  `__isoc23_strtol` has no CBMC model, and CBMC's `strtok` and `vsnprintf` models make the formula
-  too large. The `snprintf` stub covers only the `"%s"` format, and asserts that the format is
-  `"%s"`.
-- A function with no model at all fails its check (CBMC reports `no-body`), so a missing stub
-  cannot pass unnoticed.
+Every stub is an assumption. A wrong stub proves the wrong thing. The harness header states each
+stub's contract, and these are all of them:
+
+| Area | Stub | Contract | Why not CBMC's own |
+|---|---|---|---|
+| `parse-worker` | `sh_json_type` | `v->type`; NULL gives `SH_JSON_NULL` | libhull's accessor, outside the area |
+| `parse-worker` | `sh_json_write_kv_string`, `_null` | record the write, nothing else | the JSON writer is outside the area |
+| `guest-args` | `strtol` (glibc's `__isoc23_strtol`) | C standard, base 10 (asserted): leading space, one sign, digits; `ERANGE` with `LONG_MAX`/`LONG_MIN` on overflow; `*end` is the first byte not used, or `s` when there are no digits | glibc renames `strtol` under `_GNU_SOURCE`; CBMC has no model of the new name |
+| `guest-args` | `strtok` | C standard: skip leading delimiters, end the token with a NUL, remember the rest | CBMC's model makes the formula too large |
+| `guest-args` | `snprintf` | the format `"%s"` only (asserted): at most size − 1 bytes, always terminated | CBMC's `vsnprintf` model makes the formula too large |
+| `drive-label` | `opendir`, `readdir`, `closedir`, `open`, `pread`, `close` | the devices the check describes (`pread` at offset 1024 for 136 bytes, asserted); `close` and `closedir` counted | the filesystem |
+| `drive-label` | `snprintf` | literal text plus exactly one `%s` (asserted): at most size − 1 bytes, always terminated | as above |
+| `drive-label` | `strncmp` | C standard | CBMC 6.11.0's gives wrong results there (see below) |
+
+A function with no model at all fails its check, because CBMC reports `no-body`. So a missing stub
+cannot pass unnoticed.
 
 ## Known tool issues
 
@@ -69,5 +110,5 @@ The same CBMC fault blocks `drive-label` for two or more devices:
   standard.
 
 `check_find_label_2` and `check_find_label_3` stay in the harness but out of `checks.json` until
-a CBMC release checks them soundly. Uniqueness is therefore not proven. The KVM suite covers it
-in practice, since every guest mounts several labelled drives.
+a CBMC release checks them soundly. Uniqueness is therefore not proven. The `DUP_LABEL=1` KVM test
+covers it instead.

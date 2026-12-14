@@ -1,6 +1,6 @@
 {
   "scope": "find_label in guest/init/hull-vm-init.c: how every guest finds its drives by ext4 label.",
   "files": {
-    "guest/init/hull-vm-init.c": "bc5c26bd07a666031966b75e3b18389ecbb807abbcbee79f9f1239621b80259c"
+    "guest/init/hull-vm-init.c": "8c1d2d45e86adf3712d2d2e9965bac58a6965ae0cd07a5adf2270d15976b6479"
   }
 }
