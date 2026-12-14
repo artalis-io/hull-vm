@@ -2,8 +2,8 @@
 
 | Milestone | Status | Commit |
 |---|---|---|
-| 1. Linux x86-64, KVM, Firecracker | **qualified**; regression-qualified again at `f23f697` | `0896ca9`, `f23f697` |
-| 2. Linux ARM64, KVM, Firecracker | **qualified** on DGX Spark GB10 with the vendor 7.0 kernel (see "Milestone 2" at the end) | `f23f697` |
+| 1. Linux x86-64, KVM, Firecracker | **qualified**; regression-qualified again at `f23f697` and `044ccab` | `0896ca9`, `f23f697`, `044ccab` |
+| 2. Linux ARM64, KVM, Firecracker | **qualified** on DGX Spark GB10 with the vendor 7.0 kernel (see "Milestone 2"); re-qualified at `044ccab` | `f23f697`, `044ccab` |
 | 3. macOS ARM64 | not started | |
 | 4. Windows 11 x86-64 | not started | |
 
@@ -477,4 +477,94 @@ unit and process-backend results, not VM qualification.
     the rest of that path);
   - systemd older than 254;
   - any VMM other than Firecracker. Separating the interface is not qualifying another VMM.
+
+## Re-qualification at 044ccab, both architectures
+
+**Status: QUALIFIED on 2026-12-14, at commit `044ccab70ab599d13ec01a4112a861d47a7d8c6e`**
+(branch `cbmc`), on both qualification hosts. That commit was the branch head, and CI was green
+on it.
+
+### Why
+
+The CBMC follow-up changed runtime, image and test inputs:
+- **The init.** `parse_cmdline` was split from `read_cmdline` (`cc0f9a1`), and `logf_` got a
+  format attribute (`c685d54`). On both architectures the compiled `/sbin/hull-vm-init` is
+  byte-identical to the previous one: gcc inlines `parse_cmdline` back, and an attribute
+  generates no code.
+- **A test hook in the runner** (`HULL_VM_TEST_DUP_LABEL`), the qualification helper's
+  `dup-label` mode, and the `DUP_LABEL=1` test (`cc21682`).
+- **The image builder** sets `umask 022` (`044ccab`). Image bytes had depended on the builder's
+  umask:
+  - Under umask 0002, the x86-64 root image's top-level directories were `0775`. Every earlier
+    x86-64 qualification had used such images (the init and every file were the same).
+  - Under 0022 they are `0755`. Both hosts now build `0755` under their default umask of 0002.
+  - The ARM64 images were always built under 0022, so they are unchanged.
+
+### What was tested
+
+| | x86-64 | ARM64 |
+|---|---|---|
+| Host | rtx-85b4 (core-1), kernel 7.2.15, KVM | spark-3eb0 (DGX Spark GB10), kernel 7.0.0-1024-nvidia, KVM |
+| Source | fresh clone at `044ccab`, Keel `bedc7c63`; nothing edited; tree clean before and after | same |
+| Builder's umask | 0002 | 0002 |
+| runner | `a4217609…` (`make test` 14/14, 6/6, 2/2) | `ab15e806…` (14/14, 6/6, 2/2) |
+| CLI | `c39e13a5…` | `070bae2f…` |
+| `vmlinux` | `8c29c59b…` (unchanged) | `b634dace…` (unchanged) |
+| `rootfs.ext4` | `de2e32d9…` (new: `0755` directories) | `49564d1a…` (unchanged) |
+| `build-rootfs.ext4` | `ba035607…` (new: `0755` directories) | `f68ac3bb…` (unchanged) |
+| Firecracker | v1.18.0 | v1.18.0 |
+
+**Reproducible:** the x86-64 images were byte-identical to a build of `f3d2926` made under umask
+0022.
+
+**Install:**
+- The installer, unit and qualification helper were root-owned copies identical to the clone's.
+- Every installed file was checked byte-for-byte.
+- The live unit had `DelegateSubgroup=runner` and `KillMode=mixed`, with no drop-ins.
+
+**Run:** `RESTART=1 CRASH=1 REAPER=1 GUEST_EXIT=1 DUP_LABEL=1 HULL_DEV=<Hull v0.30.3 built from
+source> runner/tests/e2e_kvm.sh`, once per host. **77 passed, 0 failed on each.** These are the
+68 checks of the previous runs, plus the 9 of the new duplicate-label test:
+
+| Duplicate-label check | x86-64 | ARM64 |
+|---|---|---|
+| The runner announces the hook at startup | pass | pass |
+| Launch refused (rc 12) | pass | pass |
+| Guest: `no single drive labelled data: File exists` (`EEXIST`) | pass | pass |
+| Guest: `fatal: run volumes`, powered off before mounting `/data` | pass | pass |
+| VMM gone | pass | pass |
+| Run recorded as failed | pass | pass |
+| Jail removed | pass | pass |
+| Per-VM cgroup removed | pass | pass |
+| Hook removed again | pass | pass |
+
+`runner/tests/e2e_process.sh` passed 40/40 on both hosts.
+
+### Formal checks (manual, not CI)
+
+CI does not run `tools/formal.py` (`formal/README.md`, "Evidence"). This run was separate:
+- tree: the same `044ccab` clone, untouched;
+- tool: CBMC 6.11.0, pinned in `formal/tools.json`;
+- host: core-1, 2026-12-14 16:54 to 18:15 UTC.
+
+| Area | Checks (properties) | Mutants |
+|---|---|---|
+| `parse-worker` | 6 (66, 177, 79, 79, 79, 134) | 5 of 5 rejected |
+| `guest-args` | 11 (149, 405, 8 × 435, 388) | 5 of 5 rejected |
+| `drive-label` | 2 (391, 393) | 4 of 4 rejected |
+
+The bounds, the stubs and what is outside the proofs are in `formal/README.md`. The two parts
+outside the bounded proofs have test coverage at this commit:
+- `read_cmdline`, by every boot above;
+- duplicate-label refusal, by the `DUP_LABEL=1` test above.
+
+### CI
+
+At `044ccab`, all 10 jobs passed. GitHub left the macOS job without a runner twice; its third
+attempt passed.
+
+### Not verified at 044ccab
+
+- **The `macos` branch** (Virtualization.framework, development only). It is not part of this
+  tree and needs a rebase onto it.
 
