@@ -572,6 +572,27 @@ attempt passed.
 - **The `macos` branch** (Virtualization.framework, development only). It is not part of this
   tree and needs a rebase onto it.
 
+## Merge candidates after 044ccab
+
+Each runtime change after `044ccab` was qualified against its exact merge candidate before
+`main` fast-forwarded to it. Every run used fresh clones under the default umask 0002, and the
+full Linux suite (`RESTART=1 CRASH=1 REAPER=1 GUEST_EXIT=1 DUP_LABEL=1`). The images were
+byte-identical to the 044ccab baseline throughout, and trees were clean before and after.
+
+| Merge | Candidate | x86-64 (core-1) | ARM64 (spark-3eb0) | macOS VZ (dev mode) |
+|---|---|---|---|---|
+| #1: admission accounting moved to `admission.c` | `afd13e7` | **77/77**; runner `047f4d63…` | **77/77**; runner `6b12d220…` | (before the macOS merge) |
+| macOS backend (development only), rebased after #1 | `68ec38f` (record `c3f8801`) | **77/77**; runner `cf1c1c26…` | **77/77**; runner `20135815…` | **60/0/4**; runner `63d369bb…` |
+| #3: slot accounting moved to `slots.c` (replaces #2) | `2355648` (`main` merged into the branch) | **77/77**; runner `3d992aa3…` | **77/77**; runner `bdf91ed4…` | **60/0/4**; runner `daf2f83a…` |
+
+In every run `e2e_process.sh` passed 40/40 on both Linux hosts, and `make test` passed on every
+host (17 tests at #1, 19 at #3). CI was green at each candidate before the fast-forward. GitHub
+left the macOS CI job without a runner on several attempts; each merge waited for a fully green
+run.
+
+The two refactors were reviewed as behaviour-preserving before these runs (#1, #3); neither has a
+proof harness yet (CBMC target 5).
+
 ## Milestone 3: macOS ARM64, Virtualization.framework (in progress, not qualified)
 
 **Status: not qualified.** The backend runs only as a development runner (`mode: "dev"`,
