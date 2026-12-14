@@ -85,7 +85,7 @@ static int g_control = 0;              /* vsock port for the host's stop request
 static int g_exit_cmd = RB_AUTOBOOT;   /* how this guest ends its VM: hullvm.exit */
 static volatile sig_atomic_t g_stop = 0;
 
-static void logf_(const char *fmt, ...)
+__attribute__((format(printf, 1, 2))) static void logf_(const char *fmt, ...)
 {
     char buf[1024];
     va_list ap;
