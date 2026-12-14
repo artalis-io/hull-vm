@@ -20,10 +20,9 @@ areas, if added, belong in this tree and get pinned here.
 | Area | Source | Property | Bound |
 |---|---|---|---|
 | `parse-worker` | `runner/src/parse_worker.c` | The summary the sealed worker hands to the root runner:<br>• `plain` accepts exactly NUL-terminated strings within their limit;<br>• `names_ok` accepts exactly non-empty, bounded, NUL-free keys;<br>• `count_nodes` returns exactly the node budget left, or 0 for too many nodes (one check per root kind);<br>• `kv_scalar` writes a string only for a checked JSON string.<br>Memory safety throughout. | Strings of 4 bytes. Trees of depth ≤ 1 with ≤ 2 children. 5 mutants. |
+| `guest-args` | `guest/init/hull-vm-init.c` (`num`, `parse_cmdline`) | How PID 1 of every guest parses the `hullvm.*` boot arguments:<br>• `num` takes only a whole decimal string, and only within its range;<br>• for any line, every setting stays in its domain (port 1–65535, input 0–1, exit reboot or power-off, mode terminated, …);<br>• real values are taken and bad ones refused.<br>Memory safety throughout. Not covered: `read_cmdline` (its 4 KiB buffer is beyond CBMC); review and every KVM boot cover it. | `num`: any 6-byte string. Any 8-byte line. `hullvm.<key>=` plus any 4 bytes, for each of the 8 keys. 5 mutants. |
 
-Planned next, in this order:
-- guest boot-argument parsing (`hull-vm-init.c`);
-- drive-label lookup.
+Planned next: drive-label lookup (`find_label`).
 
 The admission and slot-accounting refactors land first, on their own, so their behaviour can be
 reviewed before proofs are added for them.
@@ -37,6 +36,16 @@ HV_CBMC=~/formal-tools/cbmc/usr/bin/cbmc make -C runner formal-check
 
 The pinned build is for Linux x86-64. The report goes to `runner/build/<platform>/formal/report.json`,
 with one log per CBMC command.
+
+## Stubs that replace CBMC's library models
+
+The harness header states each stub's contract.
+- `guest-args` uses `strtol`, `strtok` and `snprintf` stubs: glibc's
+  `__isoc23_strtol` has no CBMC model, and CBMC's `strtok` and `vsnprintf` models make the formula
+  too large. The `snprintf` stub covers only the `"%s"` format, and asserts that the format is
+  `"%s"`.
+- A function with no model at all fails its check (CBMC reports `no-body`), so a missing stub
+  cannot pass unnoticed.
 
 ## Known tool issue
 

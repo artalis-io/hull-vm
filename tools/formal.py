@@ -40,7 +40,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 FORMAL = ROOT / 'formal'
 # Include roots, relative to a source tree (the repository, or a mutant's copy).
-INCLUDES = ['runner/src', 'runner/third_party/hull/include', 'runner/vendor/keel/include']
+INCLUDES = ['runner/src', 'runner/third_party/hull/include', 'runner/vendor/keel/include',
+            'guest/init', 'guest/build']
 
 
 def sha256(path):

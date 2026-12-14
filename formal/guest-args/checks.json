@@ -1,0 +1,121 @@
+{
+  "cbmc": {
+    "harness": "harness.c",
+    "sources": {},
+    "flags": [
+      "--bounds-check",
+      "--pointer-check",
+      "--pointer-overflow-check",
+      "--unsigned-overflow-check",
+      "--signed-overflow-check",
+      "--pointer-primitive-check",
+      "--memory-leak-check",
+      "--unwinding-assertions",
+      "--no-standard-checks",
+      "--drop-unused-functions"
+    ],
+    "checks": [
+      {
+        "function": "check_num",
+        "length": 6
+      },
+      {
+        "function": "check_parse_cmdline_bytes",
+        "length": 8,
+        "unwind": 10,
+        "unwindset": "parse_cmdline.0:6,domains.0:17"
+      },
+      {
+        "function": "check_key_mode",
+        "length": 4,
+        "unwind": 25,
+        "unwindset": "parse_cmdline.0:5,domains.0:17"
+      },
+      {
+        "function": "check_key_port",
+        "length": 4,
+        "unwind": 25,
+        "unwindset": "parse_cmdline.0:5,domains.0:17"
+      },
+      {
+        "function": "check_key_ingress",
+        "length": 4,
+        "unwind": 25,
+        "unwindset": "parse_cmdline.0:5,domains.0:17"
+      },
+      {
+        "function": "check_key_egress",
+        "length": 4,
+        "unwind": 25,
+        "unwindset": "parse_cmdline.0:5,domains.0:17"
+      },
+      {
+        "function": "check_key_control",
+        "length": 4,
+        "unwind": 25,
+        "unwindset": "parse_cmdline.0:5,domains.0:17"
+      },
+      {
+        "function": "check_key_input",
+        "length": 4,
+        "unwind": 25,
+        "unwindset": "parse_cmdline.0:5,domains.0:17"
+      },
+      {
+        "function": "check_key_test_exit_s",
+        "length": 4,
+        "unwind": 25,
+        "unwindset": "parse_cmdline.0:5,domains.0:17"
+      },
+      {
+        "function": "check_key_exit",
+        "length": 4,
+        "unwind": 25,
+        "unwindset": "parse_cmdline.0:5,domains.0:17"
+      },
+      {
+        "function": "check_parse_cmdline_values",
+        "length": 4,
+        "unwind": 90,
+        "unwindset": "domains.0:17"
+      }
+    ],
+    "mutants": [
+      {
+        "name": "num-no-end-check",
+        "file": "guest/init/hull-vm-init.c",
+        "from": "if (!errno && end != v && *end == 0 && n >= lo",
+        "to": "if (!errno && end != v && n >= lo",
+        "check": "check_num"
+      },
+      {
+        "name": "num-no-lower-bound",
+        "file": "guest/init/hull-vm-init.c",
+        "from": "*end == 0 && n >= lo && n <= hi",
+        "to": "*end == 0 && n <= hi",
+        "check": "check_num"
+      },
+      {
+        "name": "port-lower-bound",
+        "file": "guest/init/hull-vm-init.c",
+        "from": "num(v, 1, 65535, &g_port)",
+        "to": "num(v, 0, 65535, &g_port)",
+        "check": "check_key_port"
+      },
+      {
+        "name": "input-range",
+        "file": "guest/init/hull-vm-init.c",
+        "from": "num(v, 0, 1, &g_input)",
+        "to": "num(v, 0, 9, &g_input)",
+        "check": "check_key_input"
+      },
+      {
+        "name": "port-ignored",
+        "file": "guest/init/hull-vm-init.c",
+        "from": "else if (!strcmp(k, \"port\")) num(v, 1, 65535, &g_port);",
+        "to": "else if (!strcmp(k, \"port\")) (void)0;",
+        "check": "check_parse_cmdline_values"
+      }
+    ]
+  }
+}
