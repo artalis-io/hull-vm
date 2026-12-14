@@ -211,8 +211,6 @@ typedef struct Build {
     struct Build *next;
 } Build;
 
-typedef struct { uid_t uid; int n; } InFlight;
-
 struct HvManager {
     HvConfig *c;
     const HvBackend *be;
@@ -225,8 +223,8 @@ struct HvManager {
     unsigned char *slots;
     int64_t log_tick;
     int64_t gc_timer;
-    InFlight building[64];     /* builds in flight, per owner */
-    InFlight staging[64];      /* stage jobs in flight, per owner */
+    HvInFlight building[HV_INFLIGHT_SLOTS];   /* builds in flight, per owner */
+    HvInFlight staging[HV_INFLIGHT_SLOTS];    /* stage jobs in flight, per owner */
     KlThreadPool *dns_pool;    /* the brokers' resolver, apart from staging and launches */
     struct BuildJob *live_builds;   /* builds whose VMM was started and not cleaned up */
 };
@@ -412,32 +410,8 @@ static void request_stop_async(HvManager *m, const HvVm *vm)
 
 static int quota_run(HvManager *m, uid_t uid, HvErr *e);
 
-static int inflight_count(const InFlight *a, uid_t uid)
-{
-    for (int i = 0; i < 64; i++)
-        if (a[i].n && a[i].uid == uid) return a[i].n;
-    return 0;
-}
-
-static int inflight_add(InFlight *a, uid_t uid, int d)
-{
-    for (int i = 0; i < 64; i++)
-        if (a[i].n && a[i].uid == uid) {
-            a[i].n += d;
-            return 0;
-        }
-    if (d <= 0) return 0;
-    for (int i = 0; i < 64; i++)
-        if (!a[i].n) {
-            a[i].uid = uid;
-            a[i].n = d;
-            return 0;
-        }
-    return -1;
-}
-
-#define building_count(m, uid) inflight_count((m)->building, uid)
-#define building_add(m, uid, d) inflight_add((m)->building, uid, d)
+#define building_count(m, uid) hv_inflight_count((m)->building, uid)
+#define building_add(m, uid, d) hv_inflight_add((m)->building, uid, d)
 #define MAX_STAGING_PER_USER 2
 
 /* ── JSON views ─────────────────────────────────────────────────────────── */
@@ -968,7 +942,7 @@ static void stage_done(void *ud)
 {
     StageJob *j = ud;
     HvManager *m = j->m;
-    inflight_add(m->staging, j->uid, -1);
+    hv_inflight_add(m->staging, j->uid, -1);
     if (!j->err.code) {
         int mib = stage_bytes(j->st);
         for (Stage *s = m->stages; s; s = s->next)
@@ -1443,8 +1417,7 @@ static int vms_total(HvManager *m)
     int all = 0;
     for (Run *r = m->runs; r; r = r->next)
         if (active(r->status)) all++;
-    for (int i = 0; i < 64; i++) all += m->building[i].n;
-    return all;
+    return all + hv_inflight_total(m->building);
 }
 
 static int quota_run(HvManager *m, uid_t uid, HvErr *e)
@@ -1454,15 +1427,17 @@ static int quota_run(HvManager *m, uid_t uid, HvErr *e)
         if (!active(r->status)) continue;
         if (r->owner == uid) mine++;
     }
-    if (mine >= m->c->limits.max_runs_per_user) {
+    switch (hv_admit_run(mine, all, m->c->limits.max_runs_per_user, m->c->limits.max_runs)) {
+    case HV_ADMIT_USER_LIMIT:
         hv_err_set(e, HV_BUSY, "quota_runs", "you have %d active runs (limit %d)", mine,
                    m->c->limits.max_runs_per_user);
         return -1;
-    }
-    if (all >= m->c->limits.max_runs) {
+    case HV_ADMIT_HOST_LIMIT:
         hv_err_set(e, HV_BUSY, "quota_runs_total", "the host runs %d VMs (limit %d)", all,
                    m->c->limits.max_runs);
         return -1;
+    case HV_ADMIT_OK:
+        break;
     }
     return 0;
 }
@@ -2326,10 +2301,10 @@ static void h_stage(KlHttpRequest *req, KlHttpResponse *res, void *ud)
     }
     gc_stages(m);
     gc_builds(m);
-    if (!e.code && inflight_count(m->staging, c.uid) >= MAX_STAGING_PER_USER)
+    if (!e.code && hv_inflight_count(m->staging, c.uid) >= MAX_STAGING_PER_USER)
         hv_err_set(&e, HV_BUSY, "quota_staging", "you have %d reviews being staged; wait for them",
                    MAX_STAGING_PER_USER);
-    if (e.code || quota_stage(m, c.uid, &e) != 0 || inflight_add(m->staging, c.uid, 1) != 0) {
+    if (e.code || quota_stage(m, c.uid, &e) != 0 || hv_inflight_add(m->staging, c.uid, 1) != 0) {
         if (!e.code) hv_err_set(&e, HV_BUSY, "busy", "the runner is busy; retry");
         if (a) sh_arena_free(a);
         return respond_err(res, &e);
@@ -2345,14 +2320,14 @@ static void h_stage(KlHttpRequest *req, KlHttpResponse *res, void *ud)
     j->reply = reply_suspend(m->srv, req);
     if (!j->reply) {
         free(j);
-        inflight_add(m->staging, c.uid, -1);
+        hv_inflight_add(m->staging, c.uid, -1);
         hv_err_set(&e, HV_FAILED, "suspend", "cannot suspend the request");
         return respond_err(res, &e);
     }
     if (submit(m, stage_work, stage_done, j) != 0) {
         hv_err_set(&j->err, HV_BUSY, "busy", "the runner is busy; retry");
         reply_err(j->reply, &j->err);
-        inflight_add(m->staging, c.uid, -1);
+        hv_inflight_add(m->staging, c.uid, -1);
         free(j);
     }
 }

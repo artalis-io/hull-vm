@@ -399,4 +399,50 @@ UTEST(config, unknown_nested_key_and_bad_jailer_flag_refused)
     cfg_free(&c);
 }
 
+/* ── admission.c ── */
+
+UTEST(admission, inflight_counts_per_owner)
+{
+    static HvInFlight a[HV_INFLIGHT_SLOTS];
+    memset(a, 0, sizeof a);
+    ASSERT_EQ(0, hv_inflight_count(a, 1000));
+    ASSERT_EQ(0, hv_inflight_add(a, 1000, 1));
+    ASSERT_EQ(0, hv_inflight_add(a, 1000, 1));
+    ASSERT_EQ(0, hv_inflight_add(a, 1001, 1));
+    ASSERT_EQ(2, hv_inflight_count(a, 1000));
+    ASSERT_EQ(1, hv_inflight_count(a, 1001));
+    ASSERT_EQ(3, hv_inflight_total(a));
+    ASSERT_EQ(0, hv_inflight_add(a, 1000, -2));       /* back to 0: the entry is free again */
+    ASSERT_EQ(0, hv_inflight_count(a, 1000));
+    ASSERT_EQ(1, hv_inflight_total(a));
+}
+
+UTEST(admission, inflight_absent_owner_and_full_table)
+{
+    static HvInFlight a[HV_INFLIGHT_SLOTS];
+    memset(a, 0, sizeof a);
+    ASSERT_EQ(0, hv_inflight_add(a, 7, -1));          /* absent owner, d <= 0: nothing */
+    ASSERT_EQ(0, hv_inflight_add(a, 7, 0));
+    ASSERT_EQ(0, hv_inflight_total(a));
+    for (int i = 0; i < HV_INFLIGHT_SLOTS; i++) ASSERT_EQ(0, hv_inflight_add(a, (uid_t)(2000 + i), 1));
+    ASSERT_EQ(-1, hv_inflight_add(a, 9999, 1));       /* 64 owners present: refused */
+    ASSERT_EQ(0, hv_inflight_count(a, 9999));         /* and nothing changed */
+    ASSERT_EQ(HV_INFLIGHT_SLOTS, hv_inflight_total(a));
+    ASSERT_EQ(0, hv_inflight_add(a, 2000, 1));        /* a present owner still counts */
+    ASSERT_EQ(2, hv_inflight_count(a, 2000));
+    ASSERT_EQ(0, hv_inflight_add(a, 2001, -1));       /* one leaves: a new owner fits */
+    ASSERT_EQ(0, hv_inflight_add(a, 9999, 1));
+    ASSERT_EQ(1, hv_inflight_count(a, 9999));
+}
+
+UTEST(admission, run_limits_owner_first)
+{
+    ASSERT_EQ(HV_ADMIT_OK, hv_admit_run(0, 0, 4, 32));
+    ASSERT_EQ(HV_ADMIT_OK, hv_admit_run(3, 31, 4, 32));
+    ASSERT_EQ(HV_ADMIT_USER_LIMIT, hv_admit_run(4, 0, 4, 32));
+    ASSERT_EQ(HV_ADMIT_HOST_LIMIT, hv_admit_run(0, 32, 4, 32));
+    ASSERT_EQ(HV_ADMIT_USER_LIMIT, hv_admit_run(4, 32, 4, 32));   /* both: the owner's limit is reported */
+    ASSERT_EQ(HV_ADMIT_USER_LIMIT, hv_admit_run(0, 0, 0, 32));    /* a limit of 0 admits nothing */
+}
+
 UTEST_MAIN();

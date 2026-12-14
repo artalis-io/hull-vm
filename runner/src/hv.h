@@ -452,6 +452,20 @@ void hv_logsink_free(HvLogSink *s);
 
 /* ── manager & api ──────────────────────────────────────────────────────── */
 
+/* admission.c: per-owner counters of work in flight, and run admission. */
+#define HV_INFLIGHT_SLOTS 64
+typedef struct { uid_t uid; int n; } HvInFlight;
+int hv_inflight_count(const HvInFlight *a, uid_t uid);   /* 0 if none */
+/* Add d to uid's count. A new owner takes a free entry; -1 when all
+ * HV_INFLIGHT_SLOTS are taken (nothing changes). d <= 0 for an absent owner
+ * changes nothing. */
+int hv_inflight_add(HvInFlight *a, uid_t uid, int d);
+int hv_inflight_total(const HvInFlight *a);
+typedef enum { HV_ADMIT_OK, HV_ADMIT_USER_LIMIT, HV_ADMIT_HOST_LIMIT } HvAdmit;
+/* A new run, for an owner with `mine` active runs on a host with `all` VMs:
+ * the per-owner limit is checked first, then the host's. */
+HvAdmit hv_admit_run(int mine, int all, int max_per_user, int max_total);
+
 typedef struct HvManager HvManager;
 HvManager *hv_manager_new(HvConfig *c, const HvBackend *be, KlHttpServer *srv,
                           KlThreadPool *pool);
