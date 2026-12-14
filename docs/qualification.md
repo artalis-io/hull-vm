@@ -4,7 +4,7 @@
 |---|---|---|
 | 1. Linux x86-64, KVM, Firecracker | **qualified**; regression-qualified again at `f23f697` and `044ccab` | `0896ca9`, `f23f697`, `044ccab` |
 | 2. Linux ARM64, KVM, Firecracker | **qualified** on DGX Spark GB10 with the vendor 7.0 kernel (see "Milestone 2"); re-qualified at `044ccab` | `f23f697`, `044ccab` |
-| 3. macOS ARM64, Virtualization.framework | **in progress**: development-mode acceptance only (60/0/4 at `1ce95b5`), not qualified (see "Milestone 3") | |
+| 3. macOS ARM64, Virtualization.framework | **in progress**: development-mode acceptance only (60/0/4 at `68ec38f`), not qualified (see "Milestone 3") | |
 | 4. Windows 11 x86-64 | not started | |
 
 VM qualification means `runner/tests/e2e_kvm.sh` on real KVM hardware, against a system install.
@@ -599,10 +599,10 @@ commit):
 | | |
 |---|---|
 | Host | MacBook Pro, Apple M1 Max, macOS 26.6.2, Hypervisor.framework (`kern.hv_support` 1) |
-| Source | branch `macos` at `1ce95b5`, rebased onto `main` at `9498013` (after the 044ccab re-qualification), built on the Mac; tree clean before and after |
-| runner, helper | `f2f34d66…` (darwin-arm64), `hull-vm-vz` `75fd3237…` |
+| Source | branch `macos-m3` at `68ec38f`: the macOS work rebased onto `main` after the admission refactor (#1) merged, built on the Mac; tree clean before and after. The packages were set up from a fresh clone of the same commit. |
+| runner, helper | `63d369bb…` (darwin-arm64), `hull-vm-vz` `75fd3237…` |
 | Guest images | the arm64 set qualified at `044ccab`, byte-identical (`vmlinux` `b634dace…`, `rootfs.ext4` `49564d1a…`, `build-rootfs.ext4` `f68ac3bb…`) |
-| Result | **60 passed, 0 failed, 4 not applicable** (2026-12-14). Before the rebase: 52/0/3, without the duplicate-label test |
+| Result | **60 passed, 0 failed, 4 not applicable** (2026-12-14), the same as at `1ce95b5` before the admission change was integrated. Earlier, without the duplicate-label test: 52/0/3 |
 
 Every user-visible check of the Linux suite passed:
 - signed launch, loopback only, input and host isolation;
@@ -631,6 +631,25 @@ Found and fixed during this work:
   VMM is now killed before any is waited for.
 - **The suite's live-stream test hung.** It waited for every background job, which hangs when
   the suite itself starts a dev runner.
+
+**Linux regression for the shared runtime changes.** The macOS work changes runner code that
+Linux runs too:
+- `disk_ext4.c`, split out of the Firecracker driver;
+- the shutdown order;
+- host and backend selection.
+
+So the merge candidate `68ec38f` ran the full Linux suite on both qualification hosts:
+`RESTART=1 CRASH=1 REAPER=1 GUEST_EXIT=1 DUP_LABEL=1`, from fresh clones, under the default umask.
+
+| | x86-64 (core-1) | ARM64 (spark-3eb0) |
+|---|---|---|
+| runner | `cf1c1c26…` | `20135815…` |
+| Images | the 044ccab baseline (`rootfs.ext4` `de2e32d9…`) | the 044ccab baseline (`rootfs.ext4` `49564d1a…`) |
+| KVM suite | **77 passed, 0 failed** | **77 passed, 0 failed** |
+| `e2e_process.sh` | 40/40 | 40/40 |
+
+The installed files and the qualification helper matched the clones byte-for-byte, and both trees
+were clean after the runs.
 
 **Remaining before Milestone 3 can be qualified:**
 1. A confinement provider for the helper: a macOS sandbox profile, its own uid, limits.
