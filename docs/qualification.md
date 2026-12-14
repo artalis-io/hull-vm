@@ -480,6 +480,10 @@ unit and process-backend results, not VM qualification.
 
 ## Re-qualification at 044ccab, both architectures
 
+**`044ccab` is the Linux qualification baseline for the corrected guest image permissions.** Both
+architectures passed 77/77 from that tree, including duplicate-label refusal. Earlier x86-64
+qualifications used images with group-writable (`0775`) top-level directories (see "Why").
+
 **Status: QUALIFIED on 2026-12-14, at commit `044ccab70ab599d13ec01a4112a861d47a7d8c6e`**
 (branch `cbmc`), on both qualification hosts. That commit was the branch head, and CI was green
 on it.
@@ -549,7 +553,7 @@ CI does not run `tools/formal.py` (`formal/README.md`, "Evidence"). This run was
 
 | Area | Checks (properties) | Mutants |
 |---|---|---|
-| `parse-worker` | 6 (66, 177, 79, 79, 79, 134) | 5 of 5 rejected |
+| `parse-worker` | 6 (66, 177, 79, 79, 79, 134); the three 79s are the `count_nodes` checks, provisional (they depend on `--no-simplify`; `formal/README.md`) | 5 of 5 rejected |
 | `guest-args` | 11 (149, 405, 8 × 435, 388) | 5 of 5 rejected |
 | `drive-label` | 2 (391, 393) | 4 of 4 rejected |
 
