@@ -4,7 +4,7 @@
 |---|---|---|
 | 1. Linux x86-64, KVM, Firecracker | **qualified**; regression-qualified again at `f23f697` and `044ccab` | `0896ca9`, `f23f697`, `044ccab` |
 | 2. Linux ARM64, KVM, Firecracker | **qualified** on DGX Spark GB10 with the vendor 7.0 kernel (see "Milestone 2"); re-qualified at `044ccab` | `f23f697`, `044ccab` |
-| 3. macOS ARM64, Virtualization.framework | **in progress**: development-mode acceptance only, not qualified (see "Milestone 3") | |
+| 3. macOS ARM64, Virtualization.framework | **in progress**: development-mode acceptance only (60/0/4 at `1ce95b5`), not qualified (see "Milestone 3") | |
 | 4. Windows 11 x86-64 | not started | |
 
 VM qualification means `runner/tests/e2e_kvm.sh` on real KVM hardware, against a system install.
@@ -593,14 +593,16 @@ establish isolation.
 | Recovery | pid + `/proc` start time | pid + `sysctl` start time |
 
 **Acceptance run** (`HV_TARGET=macos-dev runner/tests/e2e_kvm.sh`, `RESTART=1 CRASH=1
-GUEST_EXIT=1`, packages built and signed on the aarch64 Linux host):
+GUEST_EXIT=1 DUP_LABEL=1`, packages built and signed on the aarch64 Linux host from the same
+commit):
 
 | | |
 |---|---|
 | Host | MacBook Pro, Apple M1 Max, macOS 26.6.2, Hypervisor.framework (`kern.hv_support` 1) |
-| Source | branch `macos` at the commit that adds the backend, built on the Mac |
-| Guest images | the Milestone 2 arm64 set, byte-identical (`vmlinux` `b634dace…`, `rootfs.ext4` `49564d1a…`, `build-rootfs.ext4` `f68ac3bb…`) |
-| Result | **52 passed, 0 failed, 3 not applicable** |
+| Source | branch `macos` at `1ce95b5`, rebased onto `main` at `9498013` (after the 044ccab re-qualification), built on the Mac; tree clean before and after |
+| runner, helper | `f2f34d66…` (darwin-arm64), `hull-vm-vz` `75fd3237…` |
+| Guest images | the arm64 set qualified at `044ccab`, byte-identical (`vmlinux` `b634dace…`, `rootfs.ext4` `49564d1a…`, `build-rootfs.ext4` `f68ac3bb…`) |
+| Result | **60 passed, 0 failed, 4 not applicable** (2026-12-14). Before the rebase: 52/0/3, without the duplicate-label test |
 
 Every user-visible check of the Linux suite passed:
 - signed launch, loopback only, input and host isolation;
@@ -612,13 +614,16 @@ Every user-visible check of the Linux suite passed:
 - stop through the control port;
 - restart;
 - guest exit;
-- crash recovery: the restarted runner kills the stale VMM itself.
+- crash recovery: the restarted runner kills the stale VMM itself;
+- duplicate-label refusal: with two drives labelled `data`, the guest init refuses to boot
+  (`EEXIST`), and the run is recorded as failed and torn down.
 
-Backend-specific checks were recorded as such (VM work directories removed). Three areas do not
+Backend-specific checks were recorded as such (VM work directories removed). Four checks do not
 apply, and are logged as N/A with the reason:
 - per-VM cgroups: a Linux jailer feature;
 - caller identity through the socket group: system mode only;
-- the systemd crash variants.
+- the systemd crash variants;
+- the jail and cgroup removal after the duplicate-label refusal: a Linux jailer feature.
 
 Found and fixed during this work:
 - **Shutdown left a VM behind.** It killed one VMM at a time, waiting for each. A second SIGTERM
