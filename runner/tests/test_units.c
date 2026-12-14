@@ -474,4 +474,13 @@ UTEST(slots, free_is_bounded_and_idempotent)
     ASSERT_EQ(2, hv_slot_alloc(t, 4));
 }
 
+UTEST(admission, build_limits_host_first)
+{
+    ASSERT_EQ(HV_ADMIT_OK, hv_admit_build(0, 0, 32, 2));
+    ASSERT_EQ(HV_ADMIT_OK, hv_admit_build(31, 1, 32, 2));
+    ASSERT_EQ(HV_ADMIT_HOST_LIMIT, hv_admit_build(32, 0, 32, 2));
+    ASSERT_EQ(HV_ADMIT_USER_LIMIT, hv_admit_build(0, 2, 32, 2));
+    ASSERT_EQ(HV_ADMIT_HOST_LIMIT, hv_admit_build(32, 2, 32, 2));   /* both: the host's limit is reported */
+}
+
 UTEST_MAIN();

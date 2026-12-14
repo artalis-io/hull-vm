@@ -2360,12 +2360,21 @@ static void h_build(KlHttpRequest *req, KlHttpResponse *res, void *ud)
         hv_err_set(&e, HV_USAGE, "not_source", "stage %s is a package, not a source tree", sid);
     if (!e.code && strcmp(rd, st->review_digest))
         hv_err_set(&e, HV_REFUSED, "review_stale", "the build review changed; review it again");
-    if (!e.code && vms_total(m) >= m->c->limits.max_runs)
-        hv_err_set(&e, HV_BUSY, "quota_runs_total", "the host runs %d VMs (limit %d)", vms_total(m),
-                   m->c->limits.max_runs);
-    if (!e.code && building_count(m, c.uid) >= m->c->limits.max_builds_per_user)
-        hv_err_set(&e, HV_BUSY, "quota_builds", "you have %d builds running (limit %d)",
-                   building_count(m, c.uid), m->c->limits.max_builds_per_user);
+    if (!e.code) {
+        int all = vms_total(m), mine = building_count(m, c.uid);
+        switch (hv_admit_build(all, mine, m->c->limits.max_runs, m->c->limits.max_builds_per_user)) {
+        case HV_ADMIT_HOST_LIMIT:
+            hv_err_set(&e, HV_BUSY, "quota_runs_total", "the host runs %d VMs (limit %d)", all,
+                       m->c->limits.max_runs);
+            break;
+        case HV_ADMIT_USER_LIMIT:
+            hv_err_set(&e, HV_BUSY, "quota_builds", "you have %d builds running (limit %d)", mine,
+                       m->c->limits.max_builds_per_user);
+            break;
+        case HV_ADMIT_OK:
+            break;
+        }
+    }
     /* The per-user count must be recorded, or the quota is not enforced. */
     if (!e.code && building_add(m, c.uid, 1) != 0)
         hv_err_set(&e, HV_BUSY, "busy", "too many users are building; retry");

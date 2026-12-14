@@ -481,6 +481,10 @@ typedef enum { HV_ADMIT_OK, HV_ADMIT_USER_LIMIT, HV_ADMIT_HOST_LIMIT } HvAdmit;
 /* A new run, for an owner with `mine` active runs on a host with `all` VMs:
  * the per-owner limit is checked first, then the host's. */
 HvAdmit hv_admit_run(int mine, int all, int max_per_user, int max_total);
+/* A new build (it boots a VM), on a host with `all` VMs, for an owner with
+ * `mine_builds` builds in flight: the host's limit is checked first, then the
+ * owner's build limit (the opposite order to runs; kept as it was). */
+HvAdmit hv_admit_build(int all, int mine_builds, int max_total, int max_builds_per_user);
 
 typedef struct HvManager HvManager;
 HvManager *hv_manager_new(HvConfig *c, const HvBackend *be, KlHttpServer *srv,

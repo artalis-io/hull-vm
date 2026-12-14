@@ -47,3 +47,10 @@ HvAdmit hv_admit_run(int mine, int all, int max_per_user, int max_total)
     if (all >= max_total) return HV_ADMIT_HOST_LIMIT;
     return HV_ADMIT_OK;
 }
+
+HvAdmit hv_admit_build(int all, int mine_builds, int max_total, int max_builds_per_user)
+{
+    if (all >= max_total) return HV_ADMIT_HOST_LIMIT;
+    if (mine_builds >= max_builds_per_user) return HV_ADMIT_USER_LIMIT;
+    return HV_ADMIT_OK;
+}
