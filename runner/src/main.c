@@ -33,6 +33,7 @@ const char *__asan_default_options(void) { return "detect_leaks=0:abort_on_error
 #endif
 
 #include <errno.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -165,6 +166,23 @@ int main(int argc, char **argv)
         if (sl) {
             *sl = 0;
             hv_mkdirs(dir, 0755);
+            /* A system runner's socket directory must be searchable by the
+             * socket group whatever the umask: launchd's Umask 0077 would
+             * leave it 0700 (systemd creates it 0755 itself). Only a
+             * directory this runner owns is changed, by descriptor. */
+            if (cfg.system) {
+                int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                struct stat dst;
+                const char *why = NULL;
+                if (dfd < 0 || fstat(dfd, &dst) != 0) why = strerror(errno);
+                else if (dst.st_uid != geteuid()) why = "not owned by the runner";
+                else if (fchmod(dfd, 0755) != 0) why = strerror(errno);
+                if (dfd >= 0) close(dfd);
+                if (why) {
+                    hv_err_set(&e, HV_FAILED, "listen", "socket directory %s: %s", dir, why);
+                    return fail(&e);
+                }
+            }
         }
         sc.transport = KL_HTTP_SERVER_TRANSPORT_UNIX;
         sc.unix_socket_path = cfg.socket;
