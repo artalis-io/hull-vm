@@ -1,14 +1,17 @@
 # Proposal: Milestone 3, confining the macOS VMM and a system install
 
-Status: **proposal, for review. Nothing here is implemented.** It covers the four items that
-`docs/qualification.md` ("Milestone 3") lists as remaining before macOS ARM64 can be qualified.
+Status: **approved 2026-12-15**, as revised after the step 0 spike (next section). Steps 0 to 2
+are done: the spike (branch `spike-macos-sandbox`), and the `sandbox` provider with its
+confinement checks, merged at `143b239` (record in `docs/qualification.md`). Steps 3 to 5 (the
+launchd install, the `macos-system` target, qualification) are not implemented. It covers the
+four items that `docs/qualification.md` ("Milestone 3") lists as remaining before macOS ARM64
+can be qualified.
 
 ## Revision after the step 0 spike (2026-12-15)
 
 The spike's code and full results are on branch `spike-macos-sandbox`, in `runner/vz/spike/`
-(`RESULTS.md`, tested at `b4df971`). It changes the design in three places, which need your
-review. The sections after this one are the original proposal; where they differ, this section
-applies.
+(`RESULTS.md`, tested at `b4df971`). It changes the design in three places. The sections after
+this one are the original proposal; where they differ, this section applies.
 
 **Decisions already made:**
 - `sandbox_init` is acceptable for this milestone; the wrapper fails closed.
