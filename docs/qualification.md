@@ -4,7 +4,7 @@
 |---|---|---|
 | 1. Linux x86-64, KVM, Firecracker | **qualified**; regression-qualified again at `f23f697` and `044ccab` | `0896ca9`, `f23f697`, `044ccab` |
 | 2. Linux ARM64, KVM, Firecracker | **qualified** on DGX Spark GB10 with the vendor 7.0 kernel (see "Milestone 2"); re-qualified at `044ccab` | `f23f697`, `044ccab` |
-| 3. macOS ARM64, Virtualization.framework | **in progress**: development-mode acceptance only (60/0/4 at `68ec38f`), not qualified (see "Milestone 3") | |
+| 3. macOS ARM64, Virtualization.framework | **in progress**: acceptance with the `sandbox` provider under a root dev runner (63/0/4 at `dfa3ebe`); no system install yet, so not qualified (see "Milestone 3") | |
 | 4. Windows 11 x86-64 | not started | |
 
 VM qualification means `runner/tests/e2e_kvm.sh` on real KVM hardware, against a system install.
@@ -769,13 +769,79 @@ So the merge candidate `68ec38f` ran the full Linux suite on both qualification 
 The installed files and the qualification helper matched the clones byte-for-byte, and both trees
 were clean after the runs.
 
-**Remaining before Milestone 3 can be qualified:**
-1. A confinement provider for the helper: a macOS sandbox profile, its own uid, limits.
-2. A system-mode install through launchd, with the socket group and peer-credential checks.
-3. Building the images on macOS. Today they come from an aarch64 Linux host.
+**Remaining before Milestone 3 can be qualified** (revised in the Milestone 3 proposal, #6):
+1. ~~A confinement provider for the helper~~: done, the `sandbox` provider (below).
+2. A system-mode install through launchd: the pool accounts, the socket group and peer-credential
+   checks.
+3. The images: the Linux-built arm64 set, verified against pinned digests. They are not built on
+   macOS (decided in #6).
 4. A qualification run on the system install.
 
 The runner changes of this work (`disk_ext4.c` moved out of the Firecracker driver, the shutdown
 order, host and backend selection) need the Linux x86-64 and ARM64 hosts re-qualified before the
 branch is merged.
+
+### The `sandbox` confinement provider
+
+Each VM's `hull-vm-vz` helper runs as one of a pool of hidden role accounts (`_hullvm*`). It runs
+under a deny-by-default sandbox profile, applied by the exec wrapper `hull-vm-sandbox`, in a root
+of its own. `docs/backends.md` has the design. The step 0 spike is on branch
+`spike-macos-sandbox`. It found:
+- Virtualization.framework refuses accountless uids;
+- the profile must allow the disk-image service;
+- a pool account's launchd user domain must be ended before the account is reused.
+
+**macOS acceptance under the provider** (`HV_TARGET=macos-sandbox runner/tests/e2e_kvm.sh`,
+`RESTART=1 CRASH=1 GUEST_EXIT=1 DUP_LABEL=1`, packages from the #5 candidate's setup):
+
+| | |
+|---|---|
+| Host | MacBook Pro, Apple M1 Max, macOS 26.6.2 |
+| Source | branch `sandbox-provider` at `dfa3ebe`, built on the Mac. `b39a1e4` and `824a384` change only a unit test and an N/A message, so the binaries are the same. |
+| runner, helper, wrapper | `b3dc5f56…`, `hull-vm-vz` `75fd3237…`, `hull-vm-sandbox` `91da5a0a…` (the helper and wrapper root-owned) |
+| Runner | dev mode as root, `vm.isolation: "sandbox"`, a pool of 4 hidden accounts (uids 7100–7103, created for the run and deleted after) |
+| Guest images | the arm64 set qualified at `044ccab` (`rootfs.ext4` `49564d1a…`) |
+| Result | **63 passed, 0 failed, 4 not applicable** (2026-12-15) |
+
+**What the result covers:**
+- Every check of the dev-mode run (60) passed with the VMM confined.
+- There are 3 checks of the provider itself:
+  - the VMM runs as a pool account (`_hullvm00`);
+  - its root is owned by that account with mode 0700;
+  - two live runs run as two accounts (7100, 7101).
+- The source build ran confined; its output was extracted as the pool account.
+- The crash recovery's startup sweep removed the stale VM's root.
+
+**The 4 not applicable:**
+- per-VM cgroups: on macOS the VMM caps guest memory and vCPUs, and the helper itself has no hard
+  cap;
+- caller identity through the socket group (system mode only);
+- the jail and cgroup removal after the duplicate-label refusal (Linux jailer);
+- the systemd crash variants.
+
+**The same branch in dev mode** (`vm.isolation: "none"`, as the user): **60/0/4** at `dfa3ebe`, the
+same as before the change.
+
+**Not established:** a system install (launchd), the socket group, and qualification itself. The
+negative probes (what a confined helper cannot reach) ran in the spike, not in this suite.
+
+**Linux regression for the shared runner changes.** This change touches runner code that Linux
+runs:
+- the slot table is sized by the confinement provider's pool;
+- backend selection checks the provider supports the VMM;
+- config validation accepts `sandbox`.
+
+So the candidate `824a384` ran the full Linux suite on both qualification hosts:
+`RESTART=1 CRASH=1 REAPER=1 GUEST_EXIT=1 DUP_LABEL=1`, from fresh clones, under the default umask.
+
+| | x86-64 (core-1) | ARM64 (spark-3eb0) |
+|---|---|---|
+| runner | `712b3f84…` | `7d70224e…` |
+| Images | the 044ccab baseline (`rootfs.ext4` `de2e32d9…`) | the 044ccab baseline (`rootfs.ext4` `49564d1a…`) |
+| KVM suite | **77 passed, 0 failed** | **77 passed, 0 failed** |
+| `e2e_process.sh` | 40/40 | 40/40 |
+
+The installed files and the qualification helper matched the clones byte for byte, and both trees
+were clean after the runs. `make test` passed 23 tests on every host. CI was green at `824a384`. GitHub left the macOS job
+without a runner twice; it passed on the third attempt.
 
