@@ -18,6 +18,15 @@
 #                 socket paths are short). HULL is the host's hull (the
 #                 verifier). Restart and crash act on that runner process; the
 #                 guest-exit hook is set in its environment.
+#   macos-sandbox the same DEV runner, run as ROOT with vm.isolation "sandbox":
+#                 each VMM runs as one of a pool of hidden role accounts
+#                 (_hullvm*, created beforehand) under the sandbox profile
+#                 (hull-vm-sandbox). Also needs SANDBOX_BIN (hull-vm-sandbox),
+#                 POOL_UID (the first pool uid), POOL_COUNT, and RUNNER,
+#                 VZ_HELPER and SANDBOX_BIN root-owned (the wrapper execs only
+#                 a root-owned helper). VM roots go under SBX_BASE (default
+#                 /private/tmp/hull-vm-sbx; must not exist, or be root's). Run
+#                 it with sudo -H, on a WORK_DIR copied as root.
 # A check that does not apply to the target is logged as "N/A (why)" and
 # counted apart: it is not a pass.
 #
@@ -70,10 +79,19 @@ case "$TARGET" in
         nonloop() { ss -ltn | awk '{print $4}' | grep ":$1\$" | grep -v '^127.0.0.1:'; }
         runner_restart() { sudo -n /usr/bin/systemctl restart hull-vm-runner; sleep 2; }
         ;;
-    macos-dev)
-        VMM=hull-vm-vz; STATE=$W/state; SOCK=$W/cli-state/runner.sock
+    macos-dev|macos-sandbox)
+        VMM=hull-vm-vz; STATE=$W/state; SOCK=$W/cli-state/runner.sock; VMROOTS=$STATE/vms
         RUNNER=${RUNNER:?set RUNNER}; VZ_HELPER=${VZ_HELPER:?set VZ_HELPER}
         IMAGES=${IMAGES:?set IMAGES}; E2FS=${E2FS:?set E2FS}
+        ISO=none; SBX_JSON=""
+        if [ "$TARGET" = macos-sandbox ]; then
+            [ "$(id -u)" = 0 ] || { echo "macos-sandbox runs as root (sudo -H)"; exit 2; }
+            SANDBOX_BIN=${SANDBOX_BIN:?set SANDBOX_BIN}; POOL_UID=${POOL_UID:?set POOL_UID}; POOL_COUNT=${POOL_COUNT:?set POOL_COUNT}
+            # The VM roots: a root-owned base the pool accounts can traverse
+            # (WORK_DIR is 0700), created by the runner (0711).
+            ISO=sandbox; VMROOTS=${SBX_BASE:-/private/tmp/hull-vm-sbx}
+            SBX_JSON=",\"sandbox\":{\"binary\":\"$SANDBOX_BIN\",\"base\":\"$VMROOTS\",\"uid_base\":$POOL_UID,\"uid_count\":$POOL_COUNT}"
+        fi
         export HULL_VM_RUNNER=dev
         clix() { "$CLI" "$@"; }
         apix() { curl -s --unix-socket "$SOCK" "$@"; }
@@ -155,12 +173,17 @@ else
     cat > "$W/runner.json" <<CFG
 {"mode":"dev","state_dir":"$STATE","socket":"$SOCK","trust_file":"$W/trust.json",
  "policy_file":"$W/policy.json","hull":"$HULL",
- "vm":{"backend":"vz","isolation":"none","kernel":"$IMAGES/vmlinux","rootfs":"$IMAGES/rootfs.ext4",
+ "vm":{"backend":"vz","isolation":"$ISO","kernel":"$IMAGES/vmlinux","rootfs":"$IMAGES/rootfs.ext4",
        "build_rootfs":"$IMAGES/build-rootfs.ext4","boot_timeout_s":60,"vz":{"binary":"$VZ_HELPER"},
-       "ext4":{"mkfs":"$E2FS/mkfs.ext4","debugfs":"$E2FS/debugfs"}}}
+       "ext4":{"mkfs":"$E2FS/mkfs.ext4","debugfs":"$E2FS/debugfs"}$SBX_JSON}}
 CFG
     { echo "# hull-vm VM acceptance $(date -u +%FT%TZ) on $(hostname) ($(uname -m), macOS $(sw_vers -productVersion))"
-      echo "# target macos-dev (vz, isolation none: development, not an isolation boundary)"
+      if [ "$TARGET" = macos-sandbox ]; then
+          echo "# target macos-sandbox (vz, isolation sandbox: pool uids $POOL_UID+$POOL_COUNT, a root dev runner)"
+          echo "# sandbox $(shasum -a 256 "$SANDBOX_BIN" | cut -c1-64)"
+      else
+          echo "# target macos-dev (vz, isolation none: development, not an isolation boundary)"
+      fi
       echo "# runner $(shasum -a 256 "$RUNNER" | cut -c1-64)"
       echo "# vz     $(shasum -a 256 "$VZ_HELPER" | cut -c1-64)"
       echo "# cli    $(shasum -a 256 "$CLI" | cut -c1-64)"
@@ -183,8 +206,16 @@ P1=${U1##*:}; P1=${P1%/}
 [ -z "$(nonloop "$P1")" ] && ok "published on 127.0.0.1 only" || bad "loopback only"
 
 sec "per-VM cgroup with limits"
-if [ "$TARGET" != linux-system ]; then
-    na "per-VM cgroup with limits" "backend-specific: Linux jailer cgroups; the vz backend has no confinement provider yet"
+if [ "$TARGET" = macos-sandbox ]; then
+    sec "sandbox confinement: the VMM runs as a pool account, in its own root"
+    VP=$(pgrep -x "$VMM" | head -1); VU=$(ps -o uid= -p "$VP" | tr -d ' ')
+    [ -n "$VU" ] && [ "$VU" -ge "$POOL_UID" ] && [ "$VU" -lt $((POOL_UID + POOL_COUNT)) ] \
+        && ok "VMM runs as pool uid $VU ($(id -nu "$VU" 2>/dev/null))" || bad "VMM uid" "$VU"
+    [ "$(stat -f '%u %Lp' "$VMROOTS/$R1")" = "$VU 700" ] && ok "its root $VMROOTS/$R1 is owned by it, mode 0700" \
+        || bad "VM root ownership" "$(stat -f '%u %Lp' "$VMROOTS/$R1" 2>&1)"
+    na "per-VM cgroup with limits" "Linux jailer cgroups; on macOS the VMM caps guest memory and vCPUs, the helper itself has no hard cap"
+elif [ "$TARGET" != linux-system ]; then
+    na "per-VM cgroup with limits" "backend-specific: Linux jailer cgroups; the vz backend in dev mode has no confinement"
 else
 FCP=$(pgrep -f "firecracker --id $R1" | head -1)
 CG=$(sed -n 's/^0:://p' /proc/$FCP/cgroup 2>/dev/null)
@@ -211,6 +242,10 @@ hvy run "$W/pkg" > "$W/run2.out" 2>/dev/null; R2=$(field run "$W/run2.out"); U2=
 hv allow "$R1" https://example.com --ttl 5m >/dev/null
 fetch "${U1}fetch?url=https://example.com/" | grep -q '"status":200' && fetch "${U2}fetch?url=https://example.com/" | grep -q '"ok":false' \
     && ok "run $R1 granted, run $R2 denied for the same origin" || bad "cross-run"
+if [ "$TARGET" = macos-sandbox ]; then
+    u1=$(stat -f %u "$VMROOTS/$R1" 2>/dev/null); u2=$(stat -f %u "$VMROOTS/$R2" 2>/dev/null)
+    [ -n "$u1" ] && [ -n "$u2" ] && [ "$u1" != "$u2" ] && ok "two live runs, two pool accounts ($u1, $u2)" || bad "pool accounts" "$u1 / $u2"
+fi
 
 sec "grants cut live streams (revoke and expiry)"
 hvy run "$W/pkg-stream" > "$W/run3.out" 2>/dev/null; R3=$(field run "$W/run3.out"); U3=$(field url "$W/run3.out")
@@ -284,7 +319,7 @@ if [ "$TARGET" = linux-system ]; then
     cgl=0; for r in $R1 $R2 $R3 $R4; do ls -d /sys/fs/cgroup/system.slice/hull-vm-runner.service/vms/$r >/dev/null 2>&1 && cgl=1; done
     [ $cgl = 0 ] && ok "per-VM cgroups removed" || bad "cgroups left"
 else
-    left=0; for r in $R1 $R2 $R3 $R4; do [ -e "$STATE/vms/$r" ] && left=1; done
+    left=0; for r in $R1 $R2 $R3 $R4; do [ -e "$VMROOTS/$r" ] && left=1; done
     [ $left = 0 ] && ok "VM work directories removed (backend-specific: vz)" || bad "VM work directories left"
 fi
 hv status "$R1" | grep -q 'run_ended\|revoked\|expired' && ok "grants ended with the run" || bad "grants ended"
@@ -338,7 +373,7 @@ gone_checks() { # run url vmm-pids what
         [ ! -e "/srv/hull-vm/jail/firecracker/$1" ] && ok "$4: jail removed" || bad "$4: jail left"
         ls -d "/sys/fs/cgroup/system.slice/hull-vm-runner.service/vms/$1" >/dev/null 2>&1 && bad "$4: cgroup left" || ok "$4: per-VM cgroup removed"
     else
-        [ ! -e "$STATE/vms/$1" ] && ok "$4: VM work directory removed (backend-specific: vz)" || bad "$4: VM work directory left"
+        [ ! -e "$VMROOTS/$1" ] && ok "$4: VM work directory removed (backend-specific: vz)" || bad "$4: VM work directory left"
     fi
 }
 
@@ -418,7 +453,7 @@ if [ -n "${DUP_LABEL:-}" ]; then
             undrop
             systemctl show hull-vm-runner -p Environment | grep -q HULL_VM_TEST && bad "test hook still set" || ok "test hook removed again"
         else
-            [ -n "$RD" ] && [ ! -e "$STATE/vms/$RD" ] && ok "after the refusal: VM work directory removed (backend-specific: vz)" \
+            [ -n "$RD" ] && [ ! -e "$VMROOTS/$RD" ] && ok "after the refusal: VM work directory removed (backend-specific: vz)" \
                 || bad "VM work directory left" "$RD"
             na "after the refusal: jail and per-VM cgroup removed" "backend-specific: Linux jailer; the vz backend has no confinement provider yet"
             runner_restart

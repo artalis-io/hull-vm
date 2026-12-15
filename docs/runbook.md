@@ -92,7 +92,8 @@ Resource keys and their defaults:
 | `limits.max_ended_runs_per_user` | 50 | ended runs kept in memory per user |
 
 Per-VM memory, CPU and pids limits are enforced only with `"isolation": "jailer"` and cgroups.
-Otherwise the runner says so at startup.
+Otherwise the runner says so at startup. With `"isolation": "sandbox"` (macOS), the VMM caps each
+guest's memory and vCPUs, but the helper process itself has no hard cap.
 
 Refusals carry `code` 8 (`busy`) and a `reason` starting with `quota_`. Expired stages, builds
 and runs are collected every minute.
@@ -166,6 +167,21 @@ your home. The user needs read/write on `/dev/kvm`. Point the `socket` at the CL
 directory: `$HULL_STATE_DIR/runner.sock`, by default `~/.local/state/hull-vm/runner.sock`. Run the
 CLI with `HULL_VM_RUNNER=dev`. For runs without a VM (test-only, no isolation) use
 `"backend": "process"` (see `runner/tests/e2e_process.sh`).
+
+## macOS: the `sandbox` provider (not qualified yet)
+
+On macOS the `vz` backend runs under `"isolation": "sandbox"`
+(docs/backends.md):
+- a root runner (system mode, or dev mode as root);
+- `vm.sandbox`: `binary` (`hull-vm-sandbox`), `base` (VM roots, at most 60 bytes, default
+  `/var/lib/hull-vm/sandbox`), `uid_base` (default 7100) and `uid_count` (default 16: the
+  most VMs at once);
+- a pool of hidden role accounts, one per uid in that range: name `_hullvm*`, shell
+  `/usr/bin/false`, primary gid = uid. The runner refuses to start without them;
+- `hull-vm-vz` and `hull-vm-sandbox` root-owned, and not group- or world-writable.
+
+The launchd install that creates the pool is not written yet. Until then the provider is tested
+with `HV_TARGET=macos-sandbox runner/tests/e2e_kvm.sh`.
 
 ## Troubleshooting
 

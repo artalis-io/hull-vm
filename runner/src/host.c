@@ -100,14 +100,15 @@ int hv_host_can_boot(const HvBackend *be, const char *path, char *why, size_t n)
 
 /* The backend x isolation combination, checked once at startup (never left to
  * fail per launch), and the hypervisor the backend needs, probed. Valid:
- * firecracker x {jailer (system or dev as root), none (dev)}; process x none
- * (dev only: no isolation, refused in system mode). */
+ * firecracker x {jailer (system or dev as root), none (dev)}; vz x {sandbox
+ * (system or dev as root, macOS), none (dev)}; process x none (dev only: no
+ * isolation, refused in system mode). */
 const HvBackend *hv_backend_named(const char *name, int system)
 {
     if (!name) return NULL;
     if (!strcmp(name, "firecracker")) return hv_backend_firecracker();
     if (!strcmp(name, "process")) return system ? NULL : hv_backend_process();  /* test-only */
-    if (!strcmp(name, "vz")) return system ? NULL : hv_backend_vz();            /* dev-only, for now */
+    if (!strcmp(name, "vz")) return hv_backend_vz();
     return NULL;
 }
 
@@ -126,13 +127,6 @@ const HvBackend *hv_backend_select(HvConfig *c, HvErr *e)
                    be->name);
         return NULL;
     }
-    /* vz: no confinement provider wraps its helper yet (a macOS sandbox is
-     * planned), so it runs only as a dev runner, with isolation "none". */
-    if (!strcmp(be->name, "vz") && (c->system || strcmp(c->vm.isolation, "none"))) {
-        hv_err_set(e, HV_USAGE, "bad_backend", "vm.backend \"vz\" is development-only for now: "
-                   "mode \"dev\" and vm.isolation \"none\"");
-        return NULL;
-    }
     if (!strcmp(c->vm.isolation, "jailer")) {
         if (strcmp(be->name, "firecracker")) {
             hv_err_set(e, HV_USAGE, "bad_isolation", "vm.isolation \"jailer\" works only with "
@@ -144,6 +138,19 @@ const HvBackend *hv_backend_select(HvConfig *c, HvErr *e)
                        "(system mode, or vm.isolation \"none\" for a dev runner)");
             return NULL;
         }
+    }
+    /* Each confinement provider wraps only the VMMs it declares; "none" wraps
+     * anything, in dev mode only (config.c refuses it in system mode). */
+    const HvConfiner *cf = hv_confiner_select(c);
+    if (strcmp(cf->name, "none") && !cf->supports(be->name)) {
+        hv_err_set(e, HV_USAGE, "bad_isolation", "vm.isolation \"%s\" does not work with "
+                   "vm.backend \"%s\"", cf->name, be->name);
+        return NULL;
+    }
+    if (!strcmp(cf->name, "sandbox") && geteuid() != 0) {
+        hv_err_set(e, HV_PRIV, "bad_isolation", "vm.isolation \"sandbox\" needs root "
+                   "(system mode, or vm.isolation \"none\" for a dev runner)");
+        return NULL;
     }
     if (hv_hypervisor_probe(be->hypervisor, c->system, c->hypervisor, sizeof c->hypervisor, e) != 0)
         return NULL;

@@ -387,6 +387,61 @@ UTEST(config, flat_keys_still_read_and_named)
     cfg_free(&c);
 }
 
+UTEST(config, sandbox_keys_isolation_and_slots)
+{
+    static HvConfig c;
+    HvErr e = {0};
+#if defined(__APPLE__)
+    ASSERT_EQ(0, load_cfg("{\"mode\":\"dev\",\"vm\":{\"backend\":\"vz\",\"isolation\":\"sandbox\","
+                          "\"sandbox\":{\"binary\":\"/opt/sbx\",\"base\":\"/var/sbx\",\"uid_base\":7200,"
+                          "\"uid_count\":4}}}", &c, &e));
+    ASSERT_STREQ("/opt/sbx", c.vm.sandbox_wrapper);
+    ASSERT_STREQ("/var/sbx", c.vm.sandbox_base);
+    ASSERT_EQ(7200, c.vm.sandbox_uid_base);
+    ASSERT_EQ(4, c.vm.slots);                    /* the pool size, not vm.jailer.uid_count */
+    ASSERT_NE(0, load_cfg("{\"mode\":\"dev\",\"vm\":{\"sandbox\":{\"uid_bse\":1}}}", &c, &e));
+    hv_err_clear(&e);
+    ASSERT_NE(0, load_cfg("{\"mode\":\"dev\",\"vm\":{\"isolation\":\"sandbox\",\"sandbox\":"
+                          "{\"base\":\"/var/a-base-path-long-enough-to-push-unix-socket-paths-past-the-limit\"}}}",
+                          &c, &e));
+    ASSERT_STREQ("path_too_long", e.reason);
+    hv_err_clear(&e);
+#else
+    ASSERT_NE(0, load_cfg("{\"mode\":\"dev\",\"vm\":{\"isolation\":\"sandbox\"}}", &c, &e));
+    ASSERT_TRUE(strstr(e.detail, "macOS only") != NULL);
+    hv_err_clear(&e);
+#endif
+    ASSERT_EQ(0, load_cfg("{\"mode\":\"dev\",\"vm\":{\"isolation\":\"none\",\"jailer\":{\"uid_count\":9}}}", &c, &e));
+    ASSERT_EQ(9, c.vm.slots);                    /* jailer and none: vm.jailer.uid_count, as before */
+    ASSERT_NE(0, load_cfg("{\"mode\":\"dev\",\"vm\":{\"isolation\":\"chroot\"}}", &c, &e));
+    hv_err_clear(&e);
+    cfg_free(&c);
+}
+
+UTEST(host, confinement_must_support_the_backend)
+{
+    static HvConfig c;
+    HvErr e = {0};
+    memset(&c, 0, sizeof c);
+    snprintf(c.vm.backend, sizeof c.vm.backend, "firecracker");
+    snprintf(c.vm.isolation, sizeof c.vm.isolation, "sandbox");
+    ASSERT_TRUE(hv_backend_select(&c, &e) == NULL);
+    ASSERT_STREQ("bad_isolation", e.reason);
+    hv_err_clear(&e);
+    snprintf(c.vm.backend, sizeof c.vm.backend, "vz");
+    snprintf(c.vm.isolation, sizeof c.vm.isolation, "jailer");
+    ASSERT_TRUE(hv_backend_select(&c, &e) == NULL);
+    ASSERT_STREQ("bad_isolation", e.reason);
+    hv_err_clear(&e);
+    if (geteuid() != 0) {                        /* sandbox drops to pool accounts: root only */
+        snprintf(c.vm.isolation, sizeof c.vm.isolation, "sandbox");
+        ASSERT_TRUE(hv_backend_select(&c, &e) == NULL);
+        ASSERT_STREQ("bad_isolation", e.reason);
+        ASSERT_EQ(HV_PRIV, e.code);
+        hv_err_clear(&e);
+    }
+}
+
 UTEST(config, unknown_nested_key_and_bad_jailer_flag_refused)
 {
     static HvConfig c;

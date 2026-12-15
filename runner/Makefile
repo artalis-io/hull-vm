@@ -69,10 +69,14 @@ $(BUILD)/hull-vm-build: ../guest/build/hull-vm-build.c | $(BUILD)
 # macOS: the Virtualization.framework VMM helper (backend_vz.c execs it), signed
 # ad hoc with the virtualization entitlement it needs.
 ifeq ($(UNAME_S),Darwin)
-all: $(BUILD)/hull-vm-vz
+all: $(BUILD)/hull-vm-vz $(BUILD)/hull-vm-sandbox
 $(BUILD)/hull-vm-vz: vz/hull-vm-vz.swift vz/vz.entitlements | $(BUILD)
 	swiftc -O -swift-version 5 -o $@ vz/hull-vm-vz.swift
 	codesign -s - --force --entitlements vz/vz.entitlements $@
+# The "sandbox" confinement provider's exec wrapper (confine.c): run by the
+# root runner, it drops to the VM's pool account and applies the profile.
+$(BUILD)/hull-vm-sandbox: vz/hull-vm-sandbox.c | $(BUILD)
+	$(CC) $(OPT) $(SANFLAGS) $(PREFIX_MAP) -std=c11 $(WARN) -o $@ $<
 endif
 
 $(BUILD)/hull-vm-runner: $(MAIN_OBJS) $(GLUE) $(LIBHULL) $(LIBKEEL)

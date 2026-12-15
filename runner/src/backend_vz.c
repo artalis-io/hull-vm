@@ -3,7 +3,8 @@
  * hull-vm-vz helper (runner/vz/hull-vm-vz.swift), one process per VM: it is to
  * this driver what Firecracker is to backend_fc.c.
  *
- * Files in the VM's root (confine.c "none": <state>/vms/<run>):
+ * Files in the VM's root (confine.c: "sandbox" <vm.sandbox.base>/<run>, owned
+ * by the VM's pool account; "none" <state>/vms/<run>):
  *   vmlinux, rootfs.ext4         copies (or links) of the shared images
  *   pkg.ext4, data.ext4, ...     the run's drives (disk_ext4.c), raw images
  *   vz.json                      the helper's configuration
@@ -11,9 +12,10 @@
  *                                same handshake as Firecracker's hybrid vsock)
  *   v.sock_<port>                guest-initiated streams (the runner listens)
  *
- * Status: development only. No confinement provider wraps the helper yet (a
- * macOS sandbox is the planned one), so backend selection allows it only in
- * dev mode with vm.isolation "none" (host.c).
+ * Confinement: "sandbox" (hull-vm-sandbox: a pool account and a sandbox
+ * profile; system mode or dev as root) or "none" (dev only). The helper is
+ * started through the provider's exec wrapper, and every file it needs is
+ * handed to the VM's identity (own).
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
@@ -88,7 +90,11 @@ static int vz_prepare(const HvConfig *c, HvVm *vm, HvErr *e)
             hv_err_set(e, HV_FAILED, "vmm_start", "cannot place %s: %s", p, strerror(errno));
             return -1;
         }
-        chmod(p, 0600);
+        if (chmod(p, 0600) != 0 || cf->own(vm, p) != 0) {
+            hv_json_free(&j);
+            hv_err_set(e, HV_FAILED, "confine", "cannot hand %s to the VM: %s", p, strerror(errno));
+            return -1;
+        }
         snprintf(vm->spec.drives[i].host_path, sizeof vm->spec.drives[i].host_path, "%s", p);
         sh_json_write_object_start(w);
         sh_json_write_kv_string(w, "path", p);
@@ -109,6 +115,7 @@ static int vz_prepare(const HvConfig *c, HvVm *vm, HvErr *e)
     snprintf(p, sizeof p, "%s/vz.json", vm->be.root);
     int rc = cfg ? hv_write_file(p, cfg, strlen(cfg), 0400) : -1;
     free(cfg);
+    if (rc == 0) rc = cf->own(vm, p);
     if (rc != 0) {
         hv_err_set(e, HV_FAILED, "vmm_start", "cannot write %s", p);
         return -1;
@@ -126,6 +133,18 @@ static int vz_start(const HvConfig *c, HvVm *vm, HvErr *e)
     hv_set_cloexec(cp[0]);
     char cfgp[700];
     snprintf(cfgp, sizeof cfgp, "%s/vz.json", vm->be.root);
+    const HvConfiner *cf = hv_confiner_select(c);
+    const char *argv[24];
+    char store[8][96];
+    int k = cf->wrap(c, vm, c->vm.vz, argv, 20, store);
+    if (k < 0) {
+        close(cp[0]);
+        close(cp[1]);
+        hv_err_set(e, HV_FAILED, "confine", "cannot build the confined command");
+        return -1;
+    }
+    argv[k++] = cfgp;
+    argv[k] = NULL;
     pid_t pid = fork();
     if (pid < 0) {
         close(cp[0]);
@@ -145,7 +164,6 @@ static int vz_start(const HvConfig *c, HvVm *vm, HvErr *e)
         sigemptyset(&none);
         sigprocmask(SIG_SETMASK, &none, NULL);
         signal(SIGPIPE, SIG_DFL);
-        const char *argv[] = {c->vm.vz, cfgp, NULL};
         const char *envp[] = {"PATH=/usr/bin:/bin", NULL};
         execve(argv[0], (char *const *)argv, (char *const *)envp);
         _exit(127);
@@ -180,10 +198,15 @@ static int vz_stream_connect(KlEventCtx *ev, HvVm *vm, uint32_t port, int timeou
 
 static int vz_stream_listen(const HvConfig *c, HvVm *vm, uint32_t port, HvErr *e)
 {
-    (void)c;
     char path[700];
     snprintf(path, sizeof path, "%s/v.sock_%u", vm->be.root, port);
-    return hv_listen_unix(path, 0, 0, 0, e);
+    int fd = hv_listen_unix(path, 0, 0, 0, e);
+    if (fd >= 0 && hv_confiner_select(c)->own(vm, path) != 0) {   /* the helper connects to it */
+        close(fd);
+        hv_err_set(e, HV_FAILED, "transport", "cannot hand %s to the VM", path);
+        return -1;
+    }
+    return fd;
 }
 
 /* The VMM's own stop: the helper asks the guest (requestStop). The guest
@@ -214,8 +237,16 @@ static int vz_reap_stale(const HvConfig *c, const ShJsonValue *meta)
         for (int i = 0; i < 50 && (double)hv_proc_starttime(pid) == st; i++) usleep(100000);
     }
     const char *root = hv_json_str(meta, "root"), *id = hv_json_str(meta, "run_id");
-    if (id) hv_confiner_named("none")->remove(c, "vz", root, id);
+    const char *conf = hv_json_str(meta, "confinement");
+    if (id) hv_confiner_named(conf && !strcmp(conf, "sandbox") ? "sandbox" : "none")->remove(c, "vz", root, id);
     return killed;
+}
+
+/* Startup, nothing live: what the confinement provider could have left (for
+ * "sandbox": the pool accounts' launchd user domains and the VM roots). */
+static int vz_sweep(const HvConfig *c)
+{
+    return hv_confiner_select(c)->sweep(c, "vz");
 }
 
 static int vz_meta_json(HvVm *vm, ShJsonWriter *w)
@@ -224,7 +255,7 @@ static int vz_meta_json(HvVm *vm, ShJsonWriter *w)
     sh_json_write_kv_string(w, "backend", "vz");
     sh_json_write_kv_string(w, "run_id", vm->spec.run_id);
     sh_json_write_kv_string(w, "root", vm->be.root);
-    sh_json_write_kv_string(w, "confinement", "none");
+    sh_json_write_kv_string(w, "confinement", vm->be.jailed ? "sandbox" : "none");
     sh_json_write_kv_int(w, "pid", vm->pid);
     sh_json_write_kv_int(w, "starttime", (int64_t)vm->be.starttime);
     return sh_json_write_object_end(w);
@@ -243,6 +274,7 @@ static const HvBackend VZ = {
     .kill = vz_kill,
     .cleanup = vz_cleanup,
     .reap_stale = vz_reap_stale,
+    .sweep = vz_sweep,
     .meta_json = vz_meta_json,
 };
 

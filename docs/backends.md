@@ -21,7 +21,8 @@ The VM interface (`runner/src/hv.h`, `HvBackend`):
 | `meta_json` / `reap_stale` | What to persist, and reaping after a runner restart. |
 | `sweep` | At startup: remove everything the backend could have left. |
 
-Confinement (`HvConfiner`, `confine.c`): `jailer` or `none`.
+Confinement (`HvConfiner`, `confine.c`): `jailer` (Firecracker, Linux), `sandbox` (vz, macOS)
+or `none` (dev only).
 - It owns the identity, the root and paths in it, file ownership, the exec wrapper, limits,
   removal and the sweep.
 - It declares the VMMs it can wrap.
@@ -40,8 +41,24 @@ These stay above the interface, unchanged for every backend:
 - logs and lifecycle.
 
 Implemented:
-- `firecracker` (Linux x86-64, qualified).
+- `firecracker` (Linux x86-64 and ARM64, qualified), confined by `jailer`.
+- `vz` (macOS ARM64, not qualified), confined by `sandbox`, or `none` in dev mode.
 - `process`: test-only, no isolation, refused in system mode.
+
+The `sandbox` provider (macOS):
+- **Identity:** each VM's helper runs as one of a pool of hidden role accounts (`_hullvm*`, uids
+  `vm.sandbox.uid_base` onwards, one per concurrent VM). An accountless uid does not work:
+  launchd starts Virtualization.framework's VM service only for a uid with a user record.
+- **The wrapper:** `hull-vm-sandbox` drops to the account and applies a deny-by-default sandbox
+  profile (compiled in), then execs the helper. It fails closed.
+- **The profile allows** the VM service, the disk-image service, the system libraries, the VM's
+  root at `<vm.sandbox.base>/<run>` (owned by the account, mode 0700), and its two vsock relay
+  sockets. Nothing else: no network, no other files.
+- **Reuse:** a pool account's launchd user domain outlives the helper. It is ended (`launchctl
+  bootout`) before the account is given to another VM, and at startup. The VM fails closed if
+  anything still runs as the account.
+- **Limits:** the VMM caps guest memory and vCPUs. The helper process itself has no hard memory or
+  CPU cap (macOS has no cgroups).
 
 ## Linux / Firecracker assumptions a new backend must revisit
 
@@ -99,9 +116,9 @@ Implemented:
 
    Qualified on a DGX Spark (docs/qualification.md).
 3. **macOS ARM64 (in progress).** The `vz` backend and the `hull-vm-vz` helper (Swift):
-   - development mode only;
-   - the full acceptance suite passes;
-   - not qualified: there is no confinement provider or launchd install yet
+   - the `sandbox` confinement provider (above);
+   - the full acceptance suite passes in dev mode;
+   - not qualified: there is no launchd install yet
      (docs/qualification.md, "Milestone 3").
 4. **Windows 11 x86-64:** Hyper-V / Windows Hypervisor Platform. Keel's IOCP backend for the
    runner, and hvsock for the transport.

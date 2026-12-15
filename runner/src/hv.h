@@ -142,6 +142,14 @@ typedef struct {
     struct {
         char backend[32], firecracker[512], jailer[512], vz[512], kernel[512], rootfs[512],
              build_rootfs[512], isolation[16], jail_base[512], mkfs[512], debugfs[512];
+        /* vm.sandbox (macOS): the exec wrapper, the per-VM roots, the pool of
+         * role accounts (one per concurrent VM). */
+        char sandbox_wrapper[512], sandbox_base[512];
+        int sandbox_uid_base, sandbox_uid_count;
+        /* How many VMs can be live at once: the confinement provider's
+         * identity pool (vm.jailer.uid_count, vm.sandbox.uid_count). The
+         * manager's slot table has this many entries. */
+        int slots;
         int jail_uid_base, jail_uid_count, vcpus, mem_mib, build_vcpus, build_mem_mib,
             data_mib, boot_timeout_s, build_timeout_s, stop_grace_s, max_log_mib,
             mem_overhead_mib, pids_max;
@@ -315,7 +323,7 @@ typedef struct HvVm {
 
 /* Confinement of the VMM process (confine.c; docs/architecture.md §2.3). */
 typedef struct HvConfiner {
-    const char *name;                                       /* "jailer" | "none" */
+    const char *name;                                       /* "jailer" | "sandbox" | "none" */
     int  (*supports)(const char *vmm);                      /* valid VMM pairs */
     int  (*setup)(HvConfig *c, HvErr *e);                   /* startup (cgroups) */
     /* The VM's identity and the root its VMM sees: vm->be.{uid,gid,root,jailed}. */
@@ -334,7 +342,7 @@ typedef struct HvConfiner {
     int  (*limits_enforced)(const HvConfig *c);             /* per-VM memory/CPU/pids */
 } HvConfiner;
 const HvConfiner *hv_confiner_select(const HvConfig *c);   /* by vm.isolation */
-const HvConfiner *hv_confiner_named(const char *name);     /* "jailer" | "none" */
+const HvConfiner *hv_confiner_named(const char *name);     /* "jailer" | "sandbox" | "none" */
 
 typedef void (*HvDialCb)(int fd, void *ud);      /* fd < 0 on failure */
 /* Host plumbing (dial.c): finish connecting fd (owned) under a deadline; if

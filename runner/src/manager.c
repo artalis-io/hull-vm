@@ -233,12 +233,12 @@ static HvManager *g_m;
 
 static int alloc_slot(HvManager *m)
 {
-    return hv_slot_alloc(m->slots, m->c->vm.jail_uid_count);
+    return hv_slot_alloc(m->slots, m->c->vm.slots);
 }
 
 static void free_slot(HvManager *m, int s)
 {
-    hv_slot_free(m->slots, m->c->vm.jail_uid_count, s);
+    hv_slot_free(m->slots, m->c->vm.slots, s);
 }
 
 static Stage *find_stage(HvManager *m, const char *id, uid_t uid)
@@ -988,7 +988,7 @@ static void finalize(HvManager *m, Run *r)
     /* A VMM that has not reported its exit (killed, but not yet reaped) keeps
      * its uid slot: a new VM must never get the uid of a live VMM. on_vm_exit
      * releases it. */
-    hv_slot_release_at_finalize(m->slots, m->c->vm.jail_uid_count, &r->slot, r->vm_started, r->vm_gone);
+    hv_slot_release_at_finalize(m->slots, m->c->vm.slots, &r->slot, r->vm_started, r->vm_gone);
     if (!strcmp(r->status, "starting") || !strcmp(r->status, "ready")) {
         snprintf(r->status, sizeof r->status, "%s", r->ready_at > 0 ? "exited" : "failed");
         if (!r->reason[0]) snprintf(r->reason, sizeof r->reason, "guest_exited");
@@ -1072,7 +1072,7 @@ static void on_vm_exit(pid_t pid, int status, void *ud)
     }
     if (!r->torn_down) teardown(m, r, "guest_exited");
     /* finalized after a kill timeout */
-    hv_slot_release_at_exit(m->slots, m->c->vm.jail_uid_count, &r->slot, r->finalized);
+    hv_slot_release_at_exit(m->slots, m->c->vm.slots, &r->slot, r->finalized);
     finalize(m, r);
 }
 
@@ -2862,7 +2862,7 @@ HvManager *hv_manager_new(HvConfig *c, const HvBackend *be, KlHttpServer *srv, K
     m->srv = srv;
     m->ev = kl_http_server_event_ctx(srv);
     m->pool = pool;
-    m->slots = hv_xcalloc((size_t)c->vm.jail_uid_count, 1);
+    m->slots = hv_xcalloc((size_t)c->vm.slots, 1);
     m->log_tick = -1;
     m->gc_timer = kl_timer_add(m->ev, 60000, gc_tick, m);
     KlThreadPoolConfig tpc;

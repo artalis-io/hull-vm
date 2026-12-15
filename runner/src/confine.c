@@ -6,6 +6,11 @@
  *   jailer  Firecracker's jailer (it can exec only Firecracker): a chroot at
  *           <jail_base>/<vmm>/<run>/root, the slot's uid/gid, a per-VM
  *           cgroup v2 with limits (cgroup.c). System mode, or dev as root.
+ *   sandbox macOS (vz only): the helper runs as one of a pool of hidden role
+ *           accounts (one per slot), under a deny-by-default sandbox profile
+ *           applied by an exec wrapper (hull-vm-sandbox), in a root of its own
+ *           at <vm.sandbox.base>/<run>. No per-VM memory/CPU cap on the helper
+ *           itself (the VMM caps the guest's). System mode, or dev as root.
  *   none    dev only, not an isolation boundary: a work directory under the
  *           state dir, the runner's own uid, no limits.
  *
@@ -18,11 +23,15 @@
 
 #include <dirent.h>
 #include <errno.h>
+#include <pwd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#if defined(__APPLE__)
+#include <libproc.h>
+#endif
 
 /* ── jailer ─────────────────────────────────────────────────────────────── */
 
@@ -160,6 +169,232 @@ static const HvConfiner JAILER = {
     .limits_enforced = j_limits,
 };
 
+/* ── sandbox (macOS) ────────────────────────────────────────────────────── */
+
+/* The pool: uid_base + slot, each a hidden role account the installer made
+ * (name _hullvm*, shell /usr/bin/false, primary gid = uid). Virtualization.framework
+ * needs a user record (launchd starts its VM service only for a uid getpwuid
+ * knows), so an accountless uid cannot be used. */
+#define SB_PREFIX "_hullvm"
+
+static int sb_pool_account(uid_t uid, char *why, size_t n)
+{
+    struct passwd *pw = getpwuid(uid);
+    if (!pw) return snprintf(why, n, "uid %u has no account (the installer creates the pool)", uid), -1;
+    if (strncmp(pw->pw_name, SB_PREFIX, strlen(SB_PREFIX)) != 0 || strcmp(pw->pw_shell, "/usr/bin/false") ||
+        pw->pw_gid != (gid_t)uid || uid == 0)
+        return snprintf(why, n, "uid %u is %s (shell %s, gid %u): not a " SB_PREFIX "* pool account",
+                        uid, pw->pw_name, pw->pw_shell, (unsigned)pw->pw_gid), -1;
+    return 0;
+}
+
+/* Number of processes running as uid, or -1. */
+static int sb_uid_procs(uid_t uid)
+{
+#if defined(__APPLE__)
+    int n = proc_listpids(PROC_UID_ONLY, uid, NULL, 0);
+    if (n <= 0) return n < 0 ? -1 : 0;
+    pid_t *pids = calloc((size_t)n, 1);
+    if (!pids) return -1;
+    n = proc_listpids(PROC_UID_ONLY, uid, pids, n);
+    int count = 0;
+    for (int i = 0; i < n / (int)sizeof(pid_t); i++) count += pids[i] > 0;
+    free(pids);
+    return count;
+#else
+    (void)uid;
+    return -1;
+#endif
+}
+
+/* End the account's launchd user domain: the per-user agents (distnoted, lsd,
+ * trustd, ...) launchd starts for it outlive the helper, and a later VM on the
+ * same account must not share them. Blocking: workers and startup only.
+ * Returns the processes still running as uid afterwards (0 = clean), or -1. */
+static int sb_bootout(uid_t uid)
+{
+    char dom[32];
+    snprintf(dom, sizeof dom, "user/%u", (unsigned)uid);
+    const char *argv[] = {"/bin/launchctl", "bootout", dom, NULL};
+    const char *envp[] = {"PATH=/usr/bin:/bin", NULL};
+    HvSpawn sp = {.argv = argv, .envp = envp, .timeout_s = 20, .out_max = 4096, .stdout_fd = -1};
+    int st = 0;
+    (void)hv_run(&sp, &st, NULL, NULL);       /* "no such domain" is fine: checked below */
+    for (int i = 0; i < 40; i++) {            /* up to 4 s for its processes to go */
+        int left = sb_uid_procs(uid);
+        if (left <= 0) return left;
+        usleep(100000);
+    }
+    return sb_uid_procs(uid);
+}
+
+static int sb_setup(HvConfig *c, HvErr *e)
+{
+#if !defined(__APPLE__)
+    (void)c;
+    hv_err_set(e, HV_USAGE, "bad_isolation", "vm.isolation \"sandbox\" is macOS only");
+    return -1;
+#else
+    if (geteuid() != 0) {
+        hv_err_set(e, HV_PRIV, "bad_isolation", "vm.isolation \"sandbox\" needs root "
+                   "(system mode, or vm.isolation \"none\" for a dev runner)");
+        return -1;
+    }
+    char why[200];
+    for (int i = 0; i < c->vm.sandbox_uid_count; i++) {
+        if (sb_pool_account((uid_t)(c->vm.sandbox_uid_base + i), why, sizeof why) != 0) {
+            hv_err_set(e, HV_DEPENDENCY, "confine", "vm.sandbox pool: %s", why);
+            return -1;
+        }
+    }
+    if (hv_mkdirs(c->vm.sandbox_base, 0711) != 0 || chmod(c->vm.sandbox_base, 0711) != 0) {
+        hv_err_set(e, HV_FAILED, "confine", "cannot create %s: %s", c->vm.sandbox_base, strerror(errno));
+        return -1;
+    }
+    struct stat st;
+    if (lstat(c->vm.sandbox_base, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != 0) {
+        hv_err_set(e, HV_REFUSED, "confine", "%s must be a root-owned directory", c->vm.sandbox_base);
+        return -1;
+    }
+    return 0;
+#endif
+}
+
+static int sb_place(const HvConfig *c, HvVm *vm, const char *vmm, HvErr *e)
+{
+    (void)vmm;
+    vm->be.jailed = 1;                        /* an identity of its own: files are handed over */
+    vm->be.uid = (uid_t)(c->vm.sandbox_uid_base + vm->spec.slot);
+    vm->be.gid = (gid_t)vm->be.uid;
+    char why[200];
+    if (vm->spec.slot < 0 || vm->spec.slot >= c->vm.sandbox_uid_count ||
+        sb_pool_account(vm->be.uid, why, sizeof why) != 0) {
+        hv_err_set(e, HV_FAILED, "confine", "slot %d: %s", vm->spec.slot,
+                   vm->spec.slot < 0 || vm->spec.slot >= c->vm.sandbox_uid_count ? "out of range" : why);
+        return -1;
+    }
+    /* The slot is free (the manager's table), so no VMM runs as this uid; what
+     * may remain is the last VM's launchd user domain. Fail closed if anything
+     * still runs as the uid after ending it. */
+    int left = sb_bootout(vm->be.uid);
+    if (left != 0) {
+        hv_err_set(e, HV_FAILED, "confine", "uid %u: %d process(es) still running as it after "
+                   "launchctl bootout", (unsigned)vm->be.uid, left);
+        return -1;
+    }
+    if (snprintf(vm->be.root, sizeof vm->be.root, "%s/%s", c->vm.sandbox_base, vm->spec.run_id) >=
+        (int)sizeof vm->be.root) {
+        hv_err_set(e, HV_FAILED, "confine", "sandbox path too long");
+        return -1;
+    }
+    hv_rmtree(vm->be.root);                   /* a stale root of this run id, if any */
+    if (mkdir(vm->be.root, 0700) != 0 || chown(vm->be.root, vm->be.uid, vm->be.gid) != 0) {
+        hv_err_set(e, HV_FAILED, "confine", "cannot create %s: %s", vm->be.root, strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
+static void sb_vmm_path(const HvVm *vm, const char *name, char *out, size_t n)
+{
+    snprintf(out, n, "%s/%s", vm->be.root, name);
+}
+
+static int sb_own(const HvVm *vm, const char *path)
+{
+    return lchown(path, vm->be.uid, vm->be.gid);
+}
+
+/* hull-vm-sandbox --uid U --gid G --root ROOT -- EXEC [the driver's args]:
+ * it drops to the pool account, applies the profile and execs EXEC, failing
+ * closed (runner/vz/hull-vm-sandbox.c). */
+static int sb_wrap(const HvConfig *c, HvVm *vm, const char *exec, const char **argv, int max,
+                   char store[][96])
+{
+    if (max < 12) return -1;
+    snprintf(store[0], 96, "%u", (unsigned)vm->be.uid);
+    snprintf(store[1], 96, "%u", (unsigned)vm->be.gid);
+    int k = 0;
+    argv[k++] = c->vm.sandbox_wrapper;
+    argv[k++] = "--uid";
+    argv[k++] = store[0];
+    argv[k++] = "--gid";
+    argv[k++] = store[1];
+    argv[k++] = "--root";
+    argv[k++] = vm->be.root;
+    argv[k++] = "--";
+    argv[k++] = exec;
+    return k;
+}
+
+static void sb_ready(const HvConfig *c, const HvVm *vm)
+{
+    (void)c;
+    (void)vm;
+}
+
+/* Remove the VM's root (only under the configured base). The account's
+ * launchd user domain is ended when the slot is next placed, and at startup:
+ * that waits on launchctl, which teardown (on the event loop) must not. */
+static void sb_remove(const HvConfig *c, const char *vmm, const char *root, const char *run_id)
+{
+    (void)vmm;
+    char p[700];
+    size_t bl = strlen(c->vm.sandbox_base);
+    if (root && root[0] && !strncmp(root, c->vm.sandbox_base, bl) && root[bl] == '/' && !strstr(root, ".."))
+        snprintf(p, sizeof p, "%s", root);
+    else if (run_id && run_id[0])
+        snprintf(p, sizeof p, "%s/%s", c->vm.sandbox_base, run_id);
+    else
+        return;
+    hv_rmtree(p);
+}
+
+/* Startup, nothing live: end every pool account's user domain and remove
+ * every root under the base. Returns the accounts that still had processes. */
+static int sb_sweep(const HvConfig *c, const char *vmm)
+{
+    (void)vmm;
+    int dirty = 0;
+    for (int i = 0; i < c->vm.sandbox_uid_count; i++)
+        if (sb_bootout((uid_t)(c->vm.sandbox_uid_base + i)) != 0) dirty++;
+    DIR *d = opendir(c->vm.sandbox_base);
+    struct dirent *de;
+    while (d && (de = readdir(d))) {
+        if (de->d_name[0] == '.') continue;
+        char p[1000];
+        snprintf(p, sizeof p, "%s/%s", c->vm.sandbox_base, de->d_name);
+        hv_rmtree(p);
+    }
+    if (d) closedir(d);
+    return dirty;
+}
+
+static int sb_supports(const char *vmm) { return !strcmp(vmm, "vz"); }
+
+/* The guest's memory and vCPUs are capped by the VMM; the helper process
+ * itself has no hard memory or CPU cap on macOS (no cgroups). */
+static int sb_limits(const HvConfig *c)
+{
+    (void)c;
+    return 0;
+}
+
+static const HvConfiner SANDBOX = {
+    .name = "sandbox",
+    .supports = sb_supports,
+    .setup = sb_setup,
+    .place = sb_place,
+    .vmm_path = sb_vmm_path,
+    .own = sb_own,
+    .wrap = sb_wrap,
+    .ready = sb_ready,
+    .remove = sb_remove,
+    .sweep = sb_sweep,
+    .extract_identity = j_extract_identity,   /* the pool account: owns nothing else */
+    .limits_enforced = sb_limits,
+};
+
 /* ── none (dev: not an isolation boundary) ─────────────────────────────── */
 
 static int n_setup(HvConfig *c, HvErr *e)
@@ -263,7 +498,9 @@ static const HvConfiner NONE = {
 
 const HvConfiner *hv_confiner_named(const char *name)
 {
-    return name && !strcmp(name, "jailer") ? &JAILER : &NONE;
+    if (name && !strcmp(name, "jailer")) return &JAILER;
+    if (name && !strcmp(name, "sandbox")) return &SANDBOX;
+    return &NONE;
 }
 
 const HvConfiner *hv_confiner_select(const HvConfig *c)

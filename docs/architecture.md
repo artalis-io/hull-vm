@@ -186,7 +186,7 @@ The axis audit of 2026-12-13 (`docs/audits/2026-12-13-axis-audit.md`) found gaps
 | G1 | The core extracted build output itself (backend names, jail paths, `debugfs`) | `disk_extract`: the backend reads three named files back, each under a cap |
 | G2 | Guest listeners were filesystem paths the core bound | `stream_listen` returns a listening fd; the broker takes the fd |
 | G3 | The core sent Firecracker's preamble and parsed its reply | `stream_connect`: the driver completes its own handshake (`dial.c`) |
-| G4 | Confinement lived in the Firecracker driver and the core | `confine.c` (`jailer`, `none`): identity, root, paths, ownership, wrapper, limits, removal, sweep |
+| G4 | Confinement lived in the Firecracker driver and the core | `confine.c` (`jailer`, `sandbox`, `none`): identity, root, paths, ownership, wrapper, limits, removal, sweep. The slot table is sized by the provider's identity pool (`vm.slots`), not by a jailer key |
 | G5 | `HvVm` exposed backend state | `HvVm.be`, which the core never reads |
 | G6 | Flat backend keys in the config; the KVM check was Firecracker-specific | per-axis config objects (flat keys still read, with a warning); `host.c` probes the hypervisor a backend declares |
 | G7 | Process identity was in the Firecracker driver | `hv_proc_starttime` (Linux and macOS); the process backend checks it too |

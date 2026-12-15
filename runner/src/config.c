@@ -6,21 +6,24 @@
  *
  *   { "mode": "system" | "dev", "state_dir", "socket", "socket_group",
  *     "trust_file", "policy_file", "hull", "hull_sha256", "helper_user",
- *     "vm": { "backend": "firecracker" | "process", "isolation": "jailer" | "none",
+ *     "vm": { "backend": "firecracker" | "vz" | "process",
+ *             "isolation": "jailer" | "sandbox" | "none",
  *             "kernel", "rootfs", "build_rootfs", "vcpus", "mem_mib", "build_vcpus",
  *             "build_mem_mib", "data_mib", "boot_timeout_s", "build_timeout_s",
  *             "stop_grace_s", "max_log_mib",
  *             "firecracker": { "binary" },
  *             "jailer": { "binary", "base", "uid_base", "uid_count", "args": [..],
  *                         "cgroups", "mem_overhead_mib", "pids_max" },
- *             "ext4": { "mkfs", "debugfs" } },
+ *             "ext4": { "mkfs", "debugfs" },
+ *             "vz": { "binary" },
+ *             "sandbox": { "binary", "base", "uid_base", "uid_count" } },
  *     (the flat keys of earlier releases are still read: see docs/runbook.md)
  *     "broker": { "resolve_overrides": { "name": "addr:port" },
  *                 "allow_private_destinations": false, "max_connections_per_run": 64,
  *                 "client_hello_timeout_s": 10, "connect_timeout_s": 10 } }
  *
- * system mode requires root, vm.isolation "jailer" and a backend other than
- * "process"; every host-controlled file must be root-owned and not group- or
+ * system mode requires root, vm.isolation "jailer" (firecracker) or "sandbox"
+ * (vz, macOS) and a backend other than "process"; every host-controlled file must be root-owned and not group- or
  * world-writable. Unknown keys are refused, so a typo cannot silently weaken
  * a setting.
  *
@@ -146,6 +149,11 @@ static void defaults(HvConfig *c)
     CPY(c->vm.debugfs, "/usr/sbin/debugfs");
     c->vm.jail_uid_base = 64000;
     c->vm.jail_uid_count = 1000;
+    CPY(c->vm.sandbox_wrapper, "/usr/local/lib/hull-vm/hull-vm-sandbox");
+    CPY(c->vm.sandbox_base, "/var/lib/hull-vm/sandbox");
+    c->vm.sandbox_uid_base = 7100;      /* the installer's pool: _hullvm00.., one per VM */
+    c->vm.sandbox_uid_count = 16;
+    c->vm.slots = c->vm.jail_uid_count;     /* set again from vm.isolation after loading */
     c->vm.vcpus = 1;
     c->vm.mem_mib = 512;
     c->vm.build_vcpus = 2;
@@ -229,7 +237,7 @@ int hv_config_load(HvConfig *c, const char *path, HvErr *e)
     int rc = -1;
     static const char *const top[] = {"mode", "state_dir", "socket", "socket_group", "trust_file",
         "policy_file", "hull", "hull_sha256", "helper_user", "vm", "broker", "limits", NULL};
-    static const char *const vmk[] = {"backend", "firecracker", "jailer", "ext4", "vz", "kernel",
+    static const char *const vmk[] = {"backend", "firecracker", "jailer", "ext4", "vz", "sandbox", "kernel",
         "rootfs", "build_rootfs", "isolation", "max_log_mib", "vcpus", "mem_mib", "build_vcpus",
         "build_mem_mib", "data_mib", "boot_timeout_s", "build_timeout_s", "stop_grace_s",
         /* deprecated flat keys, still read */
@@ -313,6 +321,16 @@ int hv_config_load(HvConfig *c, const char *path, HvErr *e)
         if (vzo && (sh_json_type(vzo) != SH_JSON_OBJECT || known(vzo, vzk, "vm.vz", e) ||
                     get_str(vzo, "binary", c->vm.vz, sizeof c->vm.vz, e))) {
             if (!e->code) hv_err_set(e, HV_USAGE, "bad_value", "vm.vz must be an object");
+            goto out;
+        }
+        const ShJsonValue *sbo = sh_json_get(vm, "sandbox");
+        static const char *const sbk[] = {"binary", "base", "uid_base", "uid_count", NULL};
+        if (sbo && (sh_json_type(sbo) != SH_JSON_OBJECT || known(sbo, sbk, "vm.sandbox", e) ||
+                    get_str(sbo, "binary", c->vm.sandbox_wrapper, sizeof c->vm.sandbox_wrapper, e) ||
+                    get_str(sbo, "base", c->vm.sandbox_base, sizeof c->vm.sandbox_base, e) ||
+                    get_int(sbo, "uid_base", &c->vm.sandbox_uid_base, 500, 2000000000, e) ||
+                    get_int(sbo, "uid_count", &c->vm.sandbox_uid_count, 1, 1000, e))) {
+            if (!e->code) hv_err_set(e, HV_USAGE, "bad_value", "vm.sandbox must be an object");
             goto out;
         }
         if (x4) {
@@ -406,26 +424,42 @@ int hv_config_load(HvConfig *c, const char *path, HvErr *e)
         hv_err_set(e, HV_USAGE, "bad_value", "vm.cgroups must be \"auto\" or \"off\"");
         goto out;
     }
-    if (strcmp(c->vm.isolation, "jailer") && strcmp(c->vm.isolation, "none")) {
-        hv_err_set(e, HV_USAGE, "bad_value", "vm.isolation must be \"jailer\" or \"none\"");
+    if (strcmp(c->vm.isolation, "jailer") && strcmp(c->vm.isolation, "sandbox") &&
+        strcmp(c->vm.isolation, "none")) {
+        hv_err_set(e, HV_USAGE, "bad_value", "vm.isolation must be \"jailer\", \"sandbox\" or \"none\"");
         goto out;
     }
-    if (c->system && strcmp(c->vm.isolation, "jailer")) {
-        hv_err_set(e, HV_USAGE, "bad_isolation", "system mode requires vm.isolation \"jailer\"");
+#if !defined(__APPLE__)
+    if (!strcmp(c->vm.isolation, "sandbox")) {
+        hv_err_set(e, HV_USAGE, "bad_isolation", "vm.isolation \"sandbox\" is macOS only");
         goto out;
     }
+#endif
+    if (c->system && !strcmp(c->vm.isolation, "none")) {
+        hv_err_set(e, HV_USAGE, "bad_isolation",
+                   "system mode requires vm.isolation \"jailer\" (firecracker) or \"sandbox\" (vz)");
+        goto out;
+    }
+    if ((long)c->vm.sandbox_uid_base + c->vm.sandbox_uid_count > 2000000000L) {
+        hv_err_set(e, HV_USAGE, "bad_value", "vm.sandbox.uid_base + uid_count is out of range");
+        goto out;
+    }
+    /* The slot table: one entry per identity the confinement provider can
+     * give a live VM. */
+    c->vm.slots = !strcmp(c->vm.isolation, "sandbox") ? c->vm.sandbox_uid_count : c->vm.jail_uid_count;
     if (c->system && !strcmp(c->vm.backend, "process")) {
         hv_err_set(e, HV_USAGE, "bad_backend", "the process backend is test-only (dev mode)");
         goto out;
     }
     /* Base paths are capped so every path derived from them fits its buffer. */
-    if (strlen(c->state_dir) > 200 || strlen(c->vm.jail_base) > 200 || strlen(c->socket) > 100) {
-        hv_err_set(e, HV_USAGE, "path_too_long",
-                   "state_dir and vm.jail_base must be <= 200 bytes, socket <= 100");
+    if (strlen(c->state_dir) > 200 || strlen(c->vm.jail_base) > 200 || strlen(c->socket) > 100 ||
+        strlen(c->vm.sandbox_base) > 60) {
+        hv_err_set(e, HV_USAGE, "path_too_long", "state_dir and vm.jail_base must be <= 200 bytes, "
+                   "socket <= 100, vm.sandbox.base <= 60 (Unix socket paths under it)");
         goto out;
     }
     const char *paths[] = {c->state_dir, c->socket, c->trust_file, c->policy_file, c->hull,
-                           c->vm.jail_base, NULL};
+                           c->vm.jail_base, c->vm.sandbox_base, c->vm.sandbox_wrapper, NULL};
     for (const char *const *p = paths; *p; p++) {
         if (!hv_is_abs_clean(*p)) {
             hv_err_set(e, HV_USAGE, "bad_path", "configured paths must be absolute: %s", *p);
@@ -471,6 +505,7 @@ int hv_config_preflight(HvConfig *c, HvErr *e)
     const char *need[] = {vmb ? c->vm.kernel : NULL, vmb ? c->vm.rootfs : NULL,
                           fc ? c->vm.firecracker : NULL, vz ? c->vm.vz : NULL,
                           fc && !strcmp(c->vm.isolation, "jailer") ? c->vm.jailer : NULL,
+                          !strcmp(c->vm.isolation, "sandbox") ? c->vm.sandbox_wrapper : NULL,
                           vmb ? c->vm.mkfs : NULL, vmb ? c->vm.debugfs : NULL,
                           vmb ? c->vm.build_rootfs : NULL, c->hull};
     for (size_t i = 0; i < sizeof need / sizeof need[0]; i++) {
