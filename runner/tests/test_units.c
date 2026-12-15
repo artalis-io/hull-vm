@@ -428,6 +428,7 @@ UTEST(host, confinement_must_support_the_backend)
     ASSERT_TRUE(hv_backend_select(&c, &e) == NULL);
     ASSERT_STREQ("bad_isolation", e.reason);
     hv_err_clear(&e);
+#if defined(__APPLE__)                           /* vz is built on macOS only */
     snprintf(c.vm.backend, sizeof c.vm.backend, "vz");
     snprintf(c.vm.isolation, sizeof c.vm.isolation, "jailer");
     ASSERT_TRUE(hv_backend_select(&c, &e) == NULL);
@@ -440,6 +441,7 @@ UTEST(host, confinement_must_support_the_backend)
         ASSERT_EQ(HV_PRIV, e.code);
         hv_err_clear(&e);
     }
+#endif
 }
 
 UTEST(config, unknown_nested_key_and_bad_jailer_flag_refused)
