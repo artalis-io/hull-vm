@@ -3,6 +3,79 @@
 Status: **proposal, for review. Nothing here is implemented.** It covers the four items that
 `docs/qualification.md` ("Milestone 3") lists as remaining before macOS ARM64 can be qualified.
 
+## Revision after the step 0 spike (2026-12-15)
+
+The spike's code and full results are on branch `spike-macos-sandbox`, in `runner/vz/spike/`
+(`RESULTS.md`, tested at `b4df971`). It changes the design in three places, which need your
+review. The sections after this one are the original proposal; where they differ, this section
+applies.
+
+**Decisions already made:**
+- `sandbox_init` is acceptable for this milestone; the wrapper fails closed.
+- The helper's own memory and CPU are a documented gap. Qualification would be for a
+  single-operator install, with guest RAM and vCPU caps and a host cap on concurrent VMs. That
+  is not resource isolation between mutually untrusted tenants.
+- The Linux-built arm64 images are used, verified against pinned digests.
+
+**1. Per-run identity: a pool of hidden role accounts, not accountless uids.**
+Virtualization.framework will not run a VM for a uid without a user record. launchd refuses to
+start its VM service: `getpwuid(7100) … The specified username does not exist`.
+
+A hidden role account works, with or without the profile. It has no shell (`/usr/bin/false`),
+home `/var/empty`, no password, and no group record. So:
+- the installer creates a pool `_hullvm00`…`_hullvmNN`, one per concurrent VM (the host cap),
+  in a uid range checked free at install time;
+- the uninstaller deletes it;
+- the provider uses only pool accounts, and refuses any other account in the range.
+
+Per-run uid separation is kept. The fallback of one shared account is not needed.
+
+**2. The profile needs more than assumed: the disk-image service.**
+
+| | |
+|---|---|
+| **Assumed** | the Virtualization XPC service only |
+| **Needed** | that service, and `com.apple.diskimagescontroller` (behind `VZDiskImageStorageDeviceAttachment`) |
+| **Also needed** | Apple's dyld bootstrap rules, `syscall*`, `sysctl-read`, `/dev/null`, read and map of `/System/Library` and `/usr/lib`, ICU data, path metadata |
+| **Not needed** | any network, IOKit, fork, exec, logging, directory lookups or any other daemon. All stay denied. |
+
+The full table is in `RESULTS.md`. Apple's `system.sb` is not used as a base: it would grant every
+XPC service and about 20 daemons.
+
+**3. Teardown must end the account's launchd user domain.**
+After a VM runs as a role account, launchd's per-user agents (`distnoted`, `lsd`, `trustd`) keep
+running as it after the helper exits. A run that reused the account would share them.
+
+`launchctl bootout user/<uid>` left nothing running as the uid, in both account phases. So on
+macOS, "the VMM is gone", the condition for releasing a slot (CBMC target 5), includes the
+account's user domain:
+- teardown boots the domain out and confirms no process remains before releasing the slot;
+- startup recovery boots out every pool account.
+
+**Results:**
+- With a pool account and the profile, one VM passed:
+  - boot, and ingress (host-initiated vsock);
+  - the broker: denied, granted with HTTPS, revoked (guest-initiated vsock);
+  - stop.
+- All 14 probes held, run as a second pool account against the live run.
+- The layers are complementary:
+  - **the account** separates runs: another run's files and sockets, the runner's API socket;
+  - **the profile** keeps the helper off host files and the network. A world-readable file, a
+    world-writable directory, the app's loopback port and outbound TCP were all reachable with
+    the account alone.
+
+**Step 0 questions:**
+- **1** (accountless uid): no. Use a role-account pool.
+- **2** (VZ under the profile): yes, with the rules above.
+- **3** (drives opened by path inside the sandbox): yes.
+- **4** (ad hoc signature under a LaunchDaemon): **still open.** The spike ran a root dev runner,
+  not launchd. It is tested with the installer.
+
+**Not tested:**
+- two concurrent VMs (the cross-run check was the probe, as a second account against a live VM);
+- system mode;
+- the launchd install.
+
 ## Where it stands
 
 - `vm.backend: "vz"` runs guests in Virtualization.framework through `hull-vm-vz`, a Swift
