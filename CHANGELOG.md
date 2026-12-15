@@ -1,5 +1,77 @@
 # Changelog
 
+## 0.3.0 (2026-12-15)
+
+- Linux x86-64 and Linux ARM64 (KVM, Firecracker) re-qualified at `044ccab`, and every runtime
+  change since was qualified at its merge commit. The last, `3791207`, passed 77/77 on both
+  architectures. This release changes only version strings and documentation since then.
+- macOS ARM64 (Virtualization.framework) is added as a **development runner only**. It is not
+  qualified (see Limitations).
+- Bounded proofs (CBMC) cover the parse worker's summary validation, the guest init's boot
+  arguments and drive lookup, and the runner's admission and slot accounting. They are manual
+  evidence, not CI, and never a build or runtime dependency (`formal/README.md`).
+
+See `docs/qualification.md`.
+
+### Changed
+
+- **Guest images** are built with umask 022, so their bytes no longer depend on the builder's
+  umask. Before, a builder with umask 0002 gave the x86-64 root image group-writable (`0775`)
+  top-level directories. The ARM64 images were always built under 0022. Rebuild the images with
+  `guest/images/build-images.sh`.
+- **Shutdown** kills every VMM before waiting for any. Before, it waited for each in turn, and a
+  second SIGTERM during shutdown could leave later VMs running. systemd's cgroup hid this on
+  Linux.
+- **Guest init.** The kernel command line is parsed apart from reading it (`parse_cmdline`), and
+  its log format strings are checked by the compiler. Its behaviour is unchanged.
+- **Runner.** Admission accounting (`admission.c`) and the slot table and its release decisions
+  (`slots.c`) moved out of the manager, behaviour unchanged:
+  - runs check the owner's limit first, then the host's;
+  - builds check the host's limit first, then the owner's build limit;
+  - a VM slot is released only once its VMM is gone.
+- **Configuration.** `vm.vz{binary}` names the macOS VMM helper (default
+  `/usr/local/lib/hull-vm/hull-vm-vz`). Nothing else changed: a 0.2 `runner.json` loads
+  unchanged.
+- **Qualification.**
+  - `e2e_kvm.sh` gains `DUP_LABEL=1`: two drives claim the same label, and the guest must refuse
+    to boot.
+  - The runner hook `HULL_VM_TEST_DUP_LABEL` serves it, like the other test hooks (logged at
+    startup).
+- `make -C runner formal-check` runs the formal checks with a pinned CBMC (`HV_CBMC`).
+
+### Upgrading from 0.2
+
+1. Build the 0.3 runner, CLI and images (`docs/runbook.md` "Build").
+2. Install with `packaging/install-system.sh`.
+
+The runner API, the configuration and the guest contract are unchanged. Upgrade the runner and
+images together all the same: only matched builds are qualified. Runs in flight are not carried
+across the upgrade.
+
+### macOS ARM64 (development only)
+
+- `vm.backend: "vz"` runs guests in Virtualization.framework through a signed helper
+  (`hull-vm-vz`, built on macOS by `make -C runner`).
+- The runner refuses it in system mode, and with any `vm.isolation` other than `none`: no
+  confinement provider wraps the helper yet (a macOS sandbox is planned).
+- Dev-mode acceptance passed 60/0/4 at each merge candidate. The 4 N/A checks need the Linux
+  jailer (per-VM cgroups, jail removal), system mode or systemd. That is acceptance, not
+  qualification.
+
+### Limitations
+
+- Qualified only on Linux x86-64 and Linux ARM64 with KVM and Firecracker. ARM64 only on DGX
+  Spark GB10 with the vendor 7.0 kernel. Other ARM64 hosts and kernels are not qualified.
+- macOS ARM64 is a development runner without isolation. It is not qualified, and is not to be
+  used for untrusted packages. Windows is not started.
+- The formal results hold within stated bounds and assumptions (`formal/README.md`):
+  - the three `count_nodes` checks are provisional, pending an upstream CBMC fix;
+  - the duplicate-label refusal and `read_cmdline` are covered by tests, not proofs;
+  - the slot proof does not cover runner shutdown or whether a VMM eventually exits.
+- An app ending its own process is not qualified through a Hull API (Hull v0.30.3 has none).
+- systemd older than 254 is not qualified (`DelegateSubgroup`).
+- The `process` backend and `isolation: "none"` are development tools without isolation.
+
 ## 0.2.0 (2026-12-13)
 
 - Milestone 1: Linux x86-64 (KVM, Firecracker) qualified at `0896ca9`, and again at `f23f697`.

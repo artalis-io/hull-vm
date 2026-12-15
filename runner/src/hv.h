@@ -23,7 +23,7 @@
 #include <keel/keel.h>
 #include <sh_json.h>
 
-#define HV_VERSION "0.2.0"
+#define HV_VERSION "0.3.0"
 
 /* ── errors (errors table shared with the CLI, docs/design.md §2) ───────── */
 

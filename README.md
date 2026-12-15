@@ -26,12 +26,13 @@ $ hull-vm allow r-9e61a0b01748 https://api.example.com --ttl 5m
 - **Source trees.** `hull-vm run ./app-source` builds in a disposable build guest with no network,
   signs on the host with your local developer identity, and then reviews the result as a package.
 
-Status: version 0.2.0, with KVM and Firecracker:
+Status: version 0.3.0, with KVM and Firecracker:
 - Linux x86-64 is qualified.
 - Linux ARM64 is qualified on DGX Spark GB10 with the vendor 7.0 kernel.
 
-See docs/qualification.md. macOS ARM64 and Windows 11 are on the roadmap
-(docs/backends.md). Changes, the upgrade from 0.1 and the current limitations are in
+macOS ARM64 (Virtualization.framework) runs as a development runner only, without confinement,
+and is not qualified. Windows 11 is on the roadmap (docs/backends.md). See
+docs/qualification.md. Changes, upgrades and the current limitations are in
 [CHANGELOG.md](CHANGELOG.md).
 
 | | |
