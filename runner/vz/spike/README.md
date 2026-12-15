@@ -38,16 +38,18 @@ sudo install -o root -g wheel -m 0644 $T/stage/hvsbx.sb $T/sbin/
 dscl . -list /Users UniqueID | awk '$2>=7100 && $2<7116'
 dscl . -list /Groups PrimaryGroupID | awk '$2>=7100 && $2<7116'
 # 3. Phase root-uid, then root-sbx (about 2 minutes each).
-E="T=$T RUNNER=<runner> HELPER=$T/sbin/hull-vm-vz CLI=<cli> HULL=<hull> IMAGES=<images> E2FS=<e2fs sbin>"
-sudo env $E $T/sbin/smoke.sh root-uid
-sudo env $E $T/sbin/smoke.sh root-sbx
+# (each variable written out: zsh does not word-split an unquoted $E)
+for p in root-uid root-sbx; do
+  sudo env T=$T RUNNER=<runner> HELPER=$T/sbin/hull-vm-vz CLI=<cli> HULL=<hull> \
+      IMAGES=<images> E2FS=<e2fs sbin> $T/sbin/smoke.sh $p
+done
 ```
 
 Afterwards, clean up (once the logs have been read):
 
 ```sh
 for u in $(seq 7100 7115); do sudo pkill -9 -U $u; done
-sudo rm -rf /private/tmp/hvs
+sudo rm -rf /private/tmp/hvs /private/tmp/hvs-cli-*
 ```
 
 Results go to `$T/smoke-<phase>.log`, `$T/probe-<phase>.out`, `$T/denials-<phase>.log` and

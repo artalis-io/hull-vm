@@ -10,7 +10,9 @@
  *   1. The run root must be under SPIKE_TOP; its ancestors below SPIKE_TOP get
  *      o+x (traverse only), as the provider's own base directory would have.
  *   2. Picks the lowest uid in [UID_BASE, UID_BASE + UID_COUNT) with no account
- *      (getpwuid NULL, getgrgid NULL) and no process. gid = uid.
+ *      (getpwuid NULL, getgrgid NULL) and no process. gid = uid. ACCOUNTS=1
+ *      builds pick instead from a pool of hidden _hvspike* role accounts in
+ *      that range (shell /usr/bin/false), refusing any other account there.
  *   3. Hands the run's files to that uid (lchown): the run root (0700),
  *      vz.json, the drives, and the runner's v.sock_* listeners. The images
  *      (vmlinux, rootfs.ext4: links to the shared set) stay root's.
@@ -50,6 +52,10 @@
 #ifndef UID_COUNT
 #define UID_COUNT 16
 #endif
+#ifndef ACCOUNTS
+#define ACCOUNTS 0                /* 1: a pool of hidden role accounts, not accountless uids */
+#endif
+#define ACCOUNT_PREFIX "_hvspike"
 #ifndef NOFILE
 #define NOFILE 256
 #endif
@@ -91,6 +97,11 @@ static void die(const char *fmt, ...)
     _exit(125);
 }
 
+/* Is uid in use by a spike helper or probe? Only those count: a role
+ * account's launchd user domain leaves per-user agents (distnoted, lsd,
+ * trustd, secd, ...) running as it after the helper exits, so "any process"
+ * is not a free test. (In production the runner's slot table decides, and
+ * teardown ends the user domain.) */
 static int uid_has_process(uid_t uid)
 {
     int n = proc_listpids(PROC_UID_ONLY, uid, NULL, 0);
@@ -99,11 +110,17 @@ static int uid_has_process(uid_t uid)
     pid_t *pids = calloc((size_t)n, 1);
     if (!pids) return -1;
     n = proc_listpids(PROC_UID_ONLY, uid, pids, n);
-    int any = 0;
-    for (int i = 0; i < n / (int)sizeof(pid_t); i++)
-        if (pids[i] > 0) any = 1;
+    int busy = 0, other = 0;
+    char path[PROC_PIDPATHINFO_MAXSIZE];
+    for (int i = 0; i < n / (int)sizeof(pid_t); i++) {
+        if (pids[i] <= 0) continue;
+        if (proc_pidpath(pids[i], path, sizeof path) <= 0) continue;
+        if (!strcmp(path, SPIKE_TOP "/sbin/hull-vm-vz") || !strcmp(path, SPIKE_TOP "/sbin/probe")) busy = 1;
+        else other++;
+    }
     free(pids);
-    return any;
+    if (other && !busy) logf_("uid %u: %d other process(es) still running as it (launchd user agents)", uid, other);
+    return busy;
 }
 
 static void own(const char *path, uid_t uid, gid_t gid, int required)
@@ -148,14 +165,29 @@ int main(int argc, char **argv)
     /* 2. An accountless uid with no process. */
     uid_t uid = (uid_t)-1;
     for (uid_t u = UID_BASE; u < UID_BASE + UID_COUNT; u++) {
+#if ACCOUNTS
+        /* Pool accounts only: Virtualization.framework's XPC service needs a
+         * user record (launchd: getpwuid). Uids in the range without one are
+         * not part of the pool; any other account there is refused. */
+        struct passwd *pw = getpwuid(u);
+        if (!pw) continue;
+        if (strncmp(pw->pw_name, ACCOUNT_PREFIX, strlen(ACCOUNT_PREFIX)) != 0 ||
+            strcmp(pw->pw_shell, "/usr/bin/false") != 0)
+            die("uid %u is %s (shell %s): not a %s* pool account", u, pw->pw_name, pw->pw_shell, ACCOUNT_PREFIX);
+#else
         if (getpwuid(u) || getgrgid((gid_t)u)) die("uid/gid %u has an account: the range must be unused", u);
+#endif
         int busy = uid_has_process(u);
         if (busy < 0) die("cannot list processes of uid %u", u);
         if (!busy) { uid = u; break; }
     }
     if (uid == (uid_t)-1) die("no free uid in [%d, %d)", UID_BASE, UID_BASE + UID_COUNT);
     gid_t gid = (gid_t)uid;
+#if ACCOUNTS
+    logf_("run root %s: uid %u (%s) gid %u", root, uid, getpwuid(uid)->pw_name, gid);
+#else
     logf_("run root %s: uid %u gid %u (no account)", root, uid, gid);
+#endif
 
     /* 3. Hand the run's files to it. */
     own(root, uid, gid, 1);
