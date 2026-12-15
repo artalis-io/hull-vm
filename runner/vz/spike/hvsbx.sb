@@ -1,0 +1,32 @@
+;; hvsbx.sb - SPIKE (Milestone 3, step 0): the minimal profile for one
+;; VM's hull-vm-vz helper, found by denials (no system.sb). Parameters:
+;;   RUN_ROOT  the VM's work directory (vz.json, drives, vsock sockets)
+;;   HELPER    the helper binary (the only exec allowed)
+;; Not production code: see docs/proposals/2026-12-15-macos-confinement.md.
+(version 1)
+(deny default)
+(import "dyld-support.sb")
+(allow syscall*)
+(allow mach-bootstrap)
+
+;; exec the helper itself, and nothing else; the system libraries it loads
+(allow process-exec (literal (param "HELPER")))
+(allow file-read* file-map-executable (literal (param "HELPER")))
+(allow file-read* file-map-executable (subpath "/System/Library") (subpath "/usr/lib"))
+(allow file-read-metadata (path-ancestors (param "HELPER")) (path-ancestors (param "RUN_ROOT")))
+
+;; Virtualization.framework: its XPC service, and the disk-image service
+;; behind VZDiskImageStorageDeviceAttachment
+(allow mach-lookup (xpc-service-name-prefix "com.apple.Virtualization")
+                   (xpc-service-name "com.apple.diskimagescontroller"))
+(allow sysctl-read)
+(allow file-read* file-write-data (literal "/dev/null"))
+(allow file-read-metadata (literal "/etc") (literal "/var") (literal "/tmp"))
+(allow file-read* (subpath "/usr/share/icu"))
+
+;; the run's own directory: config, drives (read/write), the vsock sockets
+(allow file-read* file-write* (subpath (param "RUN_ROOT")))
+(allow network-bind network-inbound
+       (local unix-socket (path-literal (string-append (param "RUN_ROOT") "/v.sock"))))
+(allow network-outbound
+       (remote unix-socket (path-literal (string-append (param "RUN_ROOT") "/v.sock_1080"))))
