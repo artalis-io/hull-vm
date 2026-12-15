@@ -455,7 +455,7 @@ if [ -n "${DUP_LABEL:-}" ]; then
         else
             [ -n "$RD" ] && [ ! -e "$VMROOTS/$RD" ] && ok "after the refusal: VM work directory removed (backend-specific: vz)" \
                 || bad "VM work directory left" "$RD"
-            na "after the refusal: jail and per-VM cgroup removed" "backend-specific: Linux jailer; the vz backend has no confinement provider yet"
+            na "after the refusal: jail and per-VM cgroup removed" "Linux jailer only; on macOS the VM root removal is checked above"
             runner_restart
             ok "test hook removed again (the dev runner restarted without it)"
         fi
