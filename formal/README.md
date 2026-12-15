@@ -40,6 +40,8 @@ Each proof holds only within these bounds.
 | `admission` | — (any ints) | the whole 64-entry table (single steps); 3 owners, 6 operations (lifecycle) | unwind 2 (decisions), 66 (table) |
 | `slots` | — | 4 entries (single steps); 1–2 slots, 3 holders, 8 operations; 3 runs, 8 events (release lifecycle) | unwind 6 to 10 |
 
+`admission` runs with `--sat-solver cadical` (CaDiCaL, built into the pinned CBMC 6.11.0). It is the same formula and the same verdicts; only the SAT back end differs. With the default MiniSat, `check_inflight_add` took 27 minutes to prove on the x86_64 qualification host, and one mutant (`add-matches-free-entry`) did not finish within the one-hour limit. With CaDiCaL, the proof takes about 4 minutes and the mutant is refuted in seconds.
+
 ## Outside the bounded proofs
 
 These are covered by tests instead:

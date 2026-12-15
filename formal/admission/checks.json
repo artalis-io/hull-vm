@@ -12,7 +12,9 @@
       "--memory-leak-check",
       "--unwinding-assertions",
       "--no-standard-checks",
-      "--drop-unused-functions"
+      "--drop-unused-functions",
+      "--sat-solver",
+      "cadical"
     ],
     "checks": [
       {
