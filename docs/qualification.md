@@ -584,14 +584,111 @@ byte-identical to the 044ccab baseline throughout, and trees were clean before a
 | #1: admission accounting moved to `admission.c` | `afd13e7` | **77/77**; runner `047f4d63…` | **77/77**; runner `6b12d220…` | (before the macOS merge) |
 | macOS backend (development only), rebased after #1 | `68ec38f` (record `c3f8801`) | **77/77**; runner `cf1c1c26…` | **77/77**; runner `20135815…` | **60/0/4**; runner `63d369bb…` |
 | #3: slot accounting moved to `slots.c` (replaces #2) | `2355648` (`main` merged into the branch) | **77/77**; runner `3d992aa3…` | **77/77**; runner `bdf91ed4…` | **60/0/4**; runner `daf2f83a…` |
+| #4: slot-release decisions moved to `slots.c` | `861e7d1` | **77/77**; runner `3f2c2e78…` | **77/77**; runner `5a6ea4b3…` | **60/0/4**; runner `d1cffd25…` |
+| #5: build admission moved to `admission.c` | `3791207` (`main` merged into the branch) | **77/77**; runner `da0933f3…` | **77/77**; runner `7b9ab7f3…` | **60/0/4**; runner `84ebfedb…` |
 
 In every run `e2e_process.sh` passed 40/40 on both Linux hosts, and `make test` passed on every
-host (17 tests at #1, 19 at #3). CI was green at each candidate before the fast-forward. GitHub
+host (17 tests at #1, 19 at #3, 20 at #4, 21 at #5). CI was green at each candidate before the fast-forward. GitHub
 left the macOS CI job without a runner on several attempts; each merge waited for a fully green
 run.
 
-The two refactors were reviewed as behaviour-preserving before these runs (#1, #3); neither has a
-proof harness yet (CBMC target 5).
+The four refactors were reviewed as behaviour-preserving before these runs (#1, #3, #4, #5).
+Their proof harnesses (CBMC target 5) are recorded below, apart from these runs.
+
+## CBMC target 5: admission and slot accounting (manual, not CI)
+
+Proof harnesses for the production functions that #1, #3, #4 and #5 extracted. Like every formal
+result here, this run is separate from CI and from the KVM runs above (`formal/README.md`,
+"Evidence"). The harnesses add no runtime code.
+
+- **Tree:** `2ecd97b` (branch `cbmc-target5`): the merged `main` at `3791207`, plus
+  `formal/` and `tools/`, and nothing under `runner/` or `guest/`. A fresh clone was clean before
+  and after (0 changes).
+- **Tool:** CBMC 6.11.0, pinned in `formal/tools.json`. `admission` uses `--sat-solver cadical`
+  (built into the same binary). With the default MiniSat, `check_inflight_add` took 27 minutes,
+  and one mutant hit the one-hour limit (the incomplete run was at `7348a6e`, with identical
+  harnesses). With CaDiCaL, the check took 214 s, with the same formula and verdicts.
+- **Host:** core-1, 2026-12-15, 05:33 to 07:13 UTC. That is the run for all five areas. The three
+  earlier areas gave the same results as at `044ccab`, and the `count_nodes` checks stay
+  provisional.
+
+Every check runs with `--unwinding-assertions`. Each "holds" therefore also proves that its
+unwind bound is enough: no loop runs past it within the stated bounds.
+
+### Admission (`runner/src/admission.c`)
+
+| Check | What it proves | Bound | Unwind | Properties |
+|---|---|---|---|---|
+| `check_admit_run` | runs: `USER_LIMIT` exactly when `mine >= max_per_user`, whatever the host count; then `HOST_LIMIT`; else OK | any ints | 2 | 4 hold |
+| `check_admit_build` | builds: `HOST_LIMIT` exactly when `all >= max_total`, whatever the owner count; then `USER_LIMIT`; else OK | any ints | 2 | 4 hold |
+| `check_inflight_add` | only the owner's entry changes, by ±1. A new owner takes the first free entry. A refused add (full table) or a release by an absent owner changes nothing. The invariant (counts ≥ 0, ≤ 1 live entry per owner) holds again afterwards. | the whole 64-entry table | 66 | 266 hold |
+| `check_inflight_count_total` | the owner's count and the host total are exact | the whole 64-entry table | 66 | 163 hold |
+| `check_lifecycle` | over any sequence of acquisitions and releases, each owner's count equals its outstanding acquisitions after every step, and the table is empty once each is released once | 3 owners, 6 operations | 66 | 229 hold |
+
+| Mutant | Rejected by |
+|---|---|
+| `admit-owner-off-by-one` (`>` for `>=`) | `check_admit_run.assertion.1` (owner limit) |
+| `admit-host-first` (runs check the host first) | `check_admit_run.assertion.1` |
+| `build-owner-first` (builds check the owner first) | `check_admit_build.assertion.1` (host limit) |
+| `build-host-off-by-one` | `check_admit_build.assertion.1` |
+| `add-absent-release-claims` (a release by an absent owner takes an entry) | `check_inflight_add.assertion.3` (the release returns 0), `.7` (other entries unchanged), `.8` (invariant) |
+| `add-full-table-accepted` | `check_inflight_add.assertion.6` (a full table is refused) |
+| `add-matches-free-entry` (a free entry with the owner's old uid counts as live) | `check_inflight_add.assertion.2` (the owner's entry), `.5` (the new entry), `.7`, `.8` |
+| `count-ignores-owner` | `check_inflight_count_total.assertion.1` |
+
+### Slots (`runner/src/slots.c`, through the manager's release transitions)
+
+| Check | What it proves | Bound | Unwind | Properties |
+|---|---|---|---|---|
+| `check_alloc` | the lowest free index, and only it, is marked; with none free, -1 and nothing changes | any table of ≤ 4 entries | 6 | 31 hold |
+| `check_free` | an in-range slot is freed and nothing else changes; an out-of-range one changes nothing | ≤ 4 entries, any index | 6 | 24 hold |
+| `check_no_shared_slot` | no two holders share a slot, and in-use slots and holders correspond exactly | 4 slots, 3 holders, 8 operations | 10 | 62 hold |
+| `check_release_lifecycle` | the production release decisions (`hv_slot_release_at_finalize`, `hv_slot_release_at_exit`), driven as `finalize` and `on_vm_exit` drive them. After every event: a live VMM's slot is in use and held by no other run (assertion.1), no two runs share a slot and every in-use slot has one holder (.2, .3). At every quiescent state reached: every slot is free and no run holds one (.4, .5). | 1–2 slots, 3 runs, 8 events (launch, start, start fails, finalize, exit) | 10 | 203 hold |
+| `witness_finalize_then_exit_reuse` | reachable: finalize while the VMM is alive, then the VMM exits, then a later launch is given the released slot | same | 10 | refuted as required |
+| `witness_exit_then_finalize_reuse` | reachable: the VMM exits before finalize, then a later launch is given the released slot | same | 10 | refuted as required |
+
+The witnesses show that both event orders, and the reuse after each, occur within the 8-event
+bound. The lifecycle assertions therefore hold on runs that exercise reuse, not only vacuously.
+
+| Mutant | Rejected by |
+|---|---|
+| `alloc-no-mark` | `check_no_shared_slot.assertion.1`, `.2` |
+| `alloc-ignores-in-use` | `check_no_shared_slot.assertion.1`, `.2`, `.3` |
+| `alloc-past-end` | `hv_slot_alloc.pointer_dereference.5`, `check_alloc.assertion.1` |
+| `free-no-upper-bound` | `hv_slot_free.pointer_arithmetic.5`, `.pointer_dereference.5`, `check_free.assertion.1` |
+| `release-finalize-while-alive` (finalize frees while the VMM lives) | `lifecycle.assertion.1` (SAFETY) |
+| `release-finalize-keeps-after-exit` | `lifecycle.assertion.4`, `.5` (NO LEAK) |
+| `release-exit-never` | `lifecycle.assertion.4`, `.5` (NO LEAK) |
+| `release-exit-keeps-index` (frees, but the run keeps the index) | `lifecycle.assertion.2`, `.3`, `.5` (exclusivity, NO LEAK) |
+
+### Assumptions outside the harnesses
+
+- **Event-loop ownership.** The counters and the slot table are unsynchronized. Every caller
+  runs on the manager's event loop thread, so the sequential model is the only interleaving.
+  That is established by review, not proved.
+- **Each in-flight acquisition is released exactly once** (staging and building), and nothing
+  is released that was not acquired. `check_lifecycle` proves the counters exact under that
+  discipline. That `manager.c` follows it was established by review (#1, #5).
+- **`vm_gone` is set only when the VMM is not alive.** The harness tracks liveness separately
+  (a ghost variable) and sets `vm_gone` only after a modelled exit, or when no process was
+  started. The slot result is conditional on the runner doing the same. It was audited at every
+  production site at `861e7d1` and re-checked at `3791207`:
+  - `on_vm_exit`;
+  - the `launch_done` failures before `be->start`;
+  - `be->start` failure, which happens before or at fork in the fc, vz and proc backends.
+
+  `formal/slots/source-map.json` pins `manager.c` and the three backends, so any change there
+  requires this audit again.
+- **Runner shutdown is outside the claim.** `hv_manager_shutdown` may finalize after a bounded
+  wait whether or not the VMM was reaped. The runner is exiting and its slot table goes with it,
+  so the dying runner cannot hand the slot to another run. A restarted runner starts with an
+  empty table, and its recovery kills stale VMMs (identified by pid and start time) before
+  serving.
+- **Liveness is not claimed:** neither that a VMM eventually exits nor that its exit event is
+  delivered. The no-leak property holds at the quiescent states reached once those events have
+  occurred.
+- **Bounds:** the production slot table has `vm.jailer.uid_count` entries (default 1000). The
+  proof covers 4 entries for single steps, and 1–2 for the lifecycle, where reuse is forced.
 
 ## Milestone 3: macOS ARM64, Virtualization.framework (in progress, not qualified)
 
