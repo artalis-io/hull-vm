@@ -180,8 +180,43 @@ On macOS the `vz` backend runs under `"isolation": "sandbox"`
   `/usr/bin/false`, primary gid = uid. The runner refuses to start without them;
 - `hull-vm-vz` and `hull-vm-sandbox` root-owned, and not group- or world-writable.
 
-The launchd install that creates the pool is not written yet. Until then the provider is tested
-with `HV_TARGET=macos-sandbox runner/tests/e2e_kvm.sh`.
+`packaging/macos/install-system.sh` creates the pool (below). Without an install, the provider is
+tested with `HV_TARGET=macos-sandbox runner/tests/e2e_kvm.sh`.
+
+## macOS: system install (not qualified yet)
+
+On Apple silicon, as an administrator:
+
+```sh
+make -C runner                                    # hull-vm-runner, hull-vm-vz, hull-vm-sandbox
+packaging/macos/build-e2fsprogs.sh E2FS           # mkfs.ext4 and debugfs, from the pinned tarball
+sudo packaging/macos/install-system.sh runner/build/darwin-arm64 IMAGES E2FS HULL "$USER" trust.json
+```
+
+- `IMAGES` is the arm64 set built on an aarch64 Linux host (`guest/images/build-images.sh`).
+  Images are not built on macOS.
+- `HULL` is hull v0.30.3 for darwin-arm64.
+- The images and Hull must match `packaging/macos/pinned.sha256`, the qualified set, or nothing
+  is installed.
+- `POOL_COUNT` (default 4) sets the number of pool accounts, which is the most VMs at once. Pool
+  uids start at `POOL_UID` (default 7100), and each must be free. `VCPUS` and `MEM_MIB` (default
+  1 and 512) cap each guest.
+
+The runner is the LaunchDaemon `io.artalis.hull-vm-runner`:
+- it listens on `/var/run/hull-vm/runner.sock` (macOS has no `/run`), and the CLI tries both
+  paths;
+- its log is `/var/log/hull-vm/runner.log`;
+- `sudo launchctl kickstart -k system/io.artalis.hull-vm-runner` restarts it.
+
+The script header lists every change it makes. `packaging/macos/uninstall-system.sh` undoes
+them, including the pool accounts.
+
+**Limits on macOS:**
+- guest memory and vCPUs are hard caps, set by the VMM;
+- the helper process's own memory and CPU are **not** capped (no cgroups), and the runner logs
+  this at startup;
+- the install is for a single operator, with the pool size as the host's cap on concurrent VMs.
+  It is not resource isolation between mutually untrusted tenants.
 
 ## Troubleshooting
 
@@ -189,4 +224,4 @@ with `HV_TARGET=macos-sandbox runner/tests/e2e_kvm.sh`.
 - A launch that fails prints the reason and the guest's last log lines. `hull-vm logs RUN` has
   the full log: VMM output, the guest console (`hull-vm-init:` lines, the app's own output) and
   the runner's JSON event lines (`hull-vm:`).
-- `journalctl -u hull-vm-runner`: the runner's own JSON log.
+- `journalctl -u hull-vm-runner` (macOS: `/var/log/hull-vm/runner.log`): the runner's own JSON log.

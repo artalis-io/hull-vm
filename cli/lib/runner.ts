@@ -1,26 +1,56 @@
 // The runner's local API, over Hull's http+unix:// client.
 //
-// The runner is reached ONLY through one of the two sockets the manifest
-// declares: /run/hull-vm/runner.sock (system runner, root, jailer) or
-// @state/runner.sock (a dev runner started by the developer). The runner learns
-// who we are from the kernel (SO_PEERCRED), never from anything we send.
+// The runner is reached ONLY through one of the sockets the manifest declares:
+// a system runner's (root) at /run/hull-vm/runner.sock (Linux) or
+// /var/run/hull-vm/runner.sock (macOS, which has no /run), or @state/runner.sock
+// (a dev runner started by the developer). The runner learns who we are from
+// the kernel (peer credentials), never from anything we send.
 
 import { httpClient } from "hull:http-client";
 import type { Env } from "./types.ts";
 import { HvError, RC } from "./types.ts";
 import * as paths from "./paths.ts";
 
-export const SYSTEM_SOCKET = "/run/hull-vm/runner.sock";
+// Linux first. On Linux /var/run is a link to /run, so the second names the
+// same socket there.
+export const SYSTEM_SOCKETS = ["/run/hull-vm/runner.sock", "/var/run/hull-vm/runner.sock"];
 const DEV_SOCKET = "@state/runner.sock";
 
 let base = "";
 let label = "";
+let pending = false;   // a system runner whose socket is not chosen yet
+
+function use(entry: string, l: string): void {
+    base = "http+unix://" + encodeURIComponent(entry);
+    label = l;
+}
 
 export function init(env: Env): void {
-    const dev = env.HULL_VM_RUNNER === "dev";
-    const entry = dev ? DEV_SOCKET : SYSTEM_SOCKET;
-    base = "http+unix://" + encodeURIComponent(entry);
-    label = dev ? `dev runner (${paths.stateDir() ?? "@state"}/runner.sock)` : `runner (${SYSTEM_SOCKET})`;
+    if (env.HULL_VM_RUNNER === "dev") {
+        use(DEV_SOCKET, `dev runner (${paths.stateDir() ?? "@state"}/runner.sock)`);
+        return;
+    }
+    use(SYSTEM_SOCKETS[0]!, `runner (${SYSTEM_SOCKETS.join(" or ")})`);
+    pending = true;
+}
+
+// Choose the system socket with an idempotent request, before the first real
+// one: a request that failed in transport is never sent again elsewhere.
+async function choose(): Promise<void> {
+    pending = false;
+    for (const s of SYSTEM_SOCKETS) {
+        let r;
+        try {
+            r = await httpClient.async.request("GET", "http+unix://" + encodeURIComponent(s) + "/v1/health",
+                { timeoutMs: 10000 });
+        } catch {
+            r = undefined;
+        }
+        if (r) {
+            use(s, `runner (${s})`);
+            return;
+        }
+    }
 }
 
 export function where(): string { return label; }
@@ -32,6 +62,7 @@ export async function call(method: string, path: string, body?: Json, timeoutMs 
     const opts = body === undefined
         ? { timeoutMs }
         : { timeoutMs, body: JSON.stringify(body), headers: { "Content-Type": "application/json" } };
+    if (pending) await choose();
     let r;
     try {
         r = await httpClient.async.request(method, base + path, opts);

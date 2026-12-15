@@ -40,3 +40,10 @@ UBUNTU_PORTS_FILES=https://launchpad.net/ubuntu/+archive/primary/+files
 BASE_IMAGE=ubuntu@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
 # Hull in the build guest: HULL_VERSION at the repository root, installed with
 # gethull.dev's installer (checked against the release's signed SHA-256 manifest).
+# e2fsprogs for the macOS system install (the runner's mkfs.ext4 and debugfs;
+# Linux hosts use the distribution's). Built from source by
+# packaging/macos/build-e2fsprogs.sh. Checksum from kernel.org's
+# sha256sums.asc, signature verified as "Kernel.org checksum autosigner"
+# (RSA B8868C80BA62A1FFFAF5FDA9632D3A06589DA6B1) on 2026-12-15.
+E2FSPROGS_URL=https://cdn.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v1.47.4/e2fsprogs-1.47.4.tar.xz
+E2FSPROGS_SHA256=fd5bf388cbdbe006a3d3b318d983b2948382440acc85a87f1e7d108653e8db0b

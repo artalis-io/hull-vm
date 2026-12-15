@@ -59,6 +59,13 @@ The `sandbox` provider (macOS):
   anything still runs as the account.
 - **Limits:** the VMM caps guest memory and vCPUs. The helper process itself has no hard memory or
   CPU cap (macOS has no cgroups).
+- **The system install** (`packaging/macos/install-system.sh`) creates the pool, the `hull-vm`
+  socket group and a LaunchDaemon. It installs only the image set and the Hull listed in
+  `packaging/macos/pinned.sha256`, and an e2fsprogs built from the tarball pinned in
+  `guest/images/deps.lock`. The socket is `/var/run/hull-vm/runner.sock`: macOS has no `/run`.
+- **Signature:** `hull-vm-vz` is signed ad hoc with `com.apple.security.virtualization`. Whether
+  macOS accepts that for a helper under a LaunchDaemon is checked by the install's acceptance
+  run.
 
 ## Linux / Firecracker assumptions a new backend must revisit
 
@@ -118,7 +125,7 @@ The `sandbox` provider (macOS):
 3. **macOS ARM64 (in progress).** The `vz` backend and the `hull-vm-vz` helper (Swift):
    - the `sandbox` confinement provider (above);
    - the full acceptance suite passes in dev mode;
-   - not qualified: there is no launchd install yet
-     (docs/qualification.md, "Milestone 3").
+   - a launchd system install (`packaging/macos/`, docs/runbook.md), not yet tested as a
+     whole: not qualified (docs/qualification.md, "Milestone 3").
 4. **Windows 11 x86-64:** Hyper-V / Windows Hypervisor Platform. Keel's IOCP backend for the
    runner, and hvsock for the transport.

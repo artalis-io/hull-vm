@@ -1,0 +1,51 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  hull-vm-runner: the host side of Hull-VM on macOS (system mode: root, the
+  Virtualization.framework helper under the "sandbox" confinement provider).
+
+  Root is needed for exactly: creating each VM's root and handing it to the
+  run's pool account (_hullvm*), starting the exec wrapper (which drops to that
+  account and applies the sandbox profile before exec'ing hull-vm-vz), ending
+  the account's launchd user domain, killing VMMs, and removing VM roots. The
+  runner touches no network configuration (guests have no network device),
+  mounts nothing, and reads callers' files only from a child that has dropped
+  to the caller's uid.
+
+  Installed by packaging/macos/install-system.sh. Restarted on failure, as the
+  systemd unit's Restart=on-failure; a clean exit (SIGTERM) stays down.
+  SPDX-License-Identifier: AGPL-3.0-or-later
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>io.artalis.hull-vm-runner</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/local/lib/hull-vm/hull-vm-runner</string>
+        <string>--config</string>
+        <string>/etc/hull-vm/runner.json</string>
+        <string>serve</string>
+    </array>
+    <key>UserName</key>
+    <string>root</string>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+    <key>ThrottleInterval</key>
+    <integer>2</integer>
+    <key>ExitTimeOut</key>
+    <integer>30</integer>
+    <!-- 0077, as the systemd unit's UMask: the runner sets every mode it needs. -->
+    <key>Umask</key>
+    <integer>63</integer>
+    <key>StandardOutPath</key>
+    <string>/var/log/hull-vm/runner.log</string>
+    <key>StandardErrorPath</key>
+    <string>/var/log/hull-vm/runner.log</string>
+</dict>
+</plist>

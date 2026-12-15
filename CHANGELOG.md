@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- **macOS `sandbox` confinement provider** (`vm.isolation "sandbox"`, merged at `143b239`): each
+  VM's `hull-vm-vz` runs as a pool role account under a deny-by-default sandbox profile,
+  applied by the `hull-vm-sandbox` wrapper (docs/backends.md).
+- **macOS system install** (`packaging/macos/`): a LaunchDaemon running the runner as root with
+  `vm.backend "vz"` and `vm.isolation "sandbox"`. It creates the pool of hidden role accounts
+  and the `hull-vm` group. It installs only the pinned arm64 images and Hull
+  (`packaging/macos/pinned.sha256`), and an e2fsprogs built from a pinned, checksum-verified
+  tarball (`packaging/macos/build-e2fsprogs.sh`). Not qualified yet.
+- **CLI:** a system runner is found at `/run/hull-vm/runner.sock` or, on macOS,
+  `/var/run/hull-vm/runner.sock`. It chooses with a `GET /v1/health` before the first request,
+  so a request is never retried on another socket.
+
 ## 0.3.0 (2026-12-15)
 
 - Linux x86-64 and Linux ARM64 (KVM, Firecracker) re-qualified at `044ccab`, and every runtime
