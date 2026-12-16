@@ -51,6 +51,11 @@ LDLIBS     := -lm -lpthread
 # explicitly rather than by the distribution's compiler defaults.
 ifneq ($(UNAME_S),Darwin)
   LDFLAGS  += -pie -Wl,-z,relro,-z,now
+else
+  # The same on macOS: ld64's debug map records each object's absolute path
+  # and modification time. Strip the checkout path, and zero the times.
+  LDFLAGS  += -Wl,-oso_prefix,$(abspath ..)/
+  export ZERO_AR_DATE := 1
 endif
 
 SRCS       := $(wildcard src/*.c)
@@ -75,13 +80,19 @@ $(BUILD)/hull-vm-vz: vz/hull-vm-vz.swift vz/vz.entitlements | $(BUILD)
 	codesign -s - --force --entitlements vz/vz.entitlements $@
 # The "sandbox" confinement provider's exec wrapper (confine.c): run by the
 # root runner, it drops to the VM's pool account and applies the profile.
-$(BUILD)/hull-vm-sandbox: vz/hull-vm-sandbox.c | $(BUILD)
-	$(CC) $(OPT) $(SANFLAGS) $(PREFIX_MAP) -std=c11 $(WARN) -o $@ $<
+# Compiled to an object in $(BUILD) first: a one-step compile and link records
+# a random temporary object path in the debug map, so no two builds match.
+$(BUILD)/hull-vm-sandbox.o: vz/hull-vm-sandbox.c | $(BUILD)
+	$(CC) $(OPT) $(SANFLAGS) $(PREFIX_MAP) -std=c11 $(WARN) -c -o $@ $<
+$(BUILD)/hull-vm-sandbox: $(BUILD)/hull-vm-sandbox.o
+	$(CC) $(LDFLAGS) $(SANFLAGS) -o $@ $<
 # A test program, never installed: e2e_kvm.sh runs it through the wrapper in
 # place of the helper, to check the confinement from inside (macos-sandbox,
 # macos-system).
-$(BUILD)/hull-vm-confine-probe: tests/confine_probe.c | $(BUILD)
-	$(CC) $(OPT) $(SANFLAGS) $(PREFIX_MAP) -std=c11 $(WARN) -D_DARWIN_C_SOURCE -o $@ $<
+$(BUILD)/confine_probe.o: tests/confine_probe.c | $(BUILD)
+	$(CC) $(OPT) $(SANFLAGS) $(PREFIX_MAP) -std=c11 $(WARN) -D_DARWIN_C_SOURCE -c -o $@ $<
+$(BUILD)/hull-vm-confine-probe: $(BUILD)/confine_probe.o
+	$(CC) $(LDFLAGS) $(SANFLAGS) -o $@ $<
 endif
 
 $(BUILD)/hull-vm-runner: $(MAIN_OBJS) $(GLUE) $(LIBHULL) $(LIBKEEL)
