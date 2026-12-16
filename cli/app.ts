@@ -25,7 +25,7 @@ app.manifest({
     modules: ["hull/http-client@1", "hull/fs@1", "hull/crypto@1", "hull/encoding@1"],
     env: ["HULL_VM_RUNNER", "PWD", "HULL_STATE_DIR", "XDG_STATE_HOME", "HOME"],
     state: { name: "hull-vm" },
-    http: { unixSockets: ["/run/hull-vm/runner.sock", "/var/run/hull-vm/runner.sock", "@state/runner.sock"] },
+    http: { unixSockets: ["/run/hull-vm/runner.sock", "/var/lib/hull-vm/run/runner.sock", "@state/runner.sock"] },
     fs: { read: ["@state/dev.key", "@state/dev.pub"], write: ["@state/dev.key", "@state/dev.pub"] },
 });
 

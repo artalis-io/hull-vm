@@ -11,7 +11,7 @@
 #   IMAGES_DIR  the Linux-built arm64 set: vmlinux, rootfs.ext4, build-rootfs.ext4
 #   E2FS_DIR    output of packaging/macos/build-e2fsprogs.sh (sbin/, SHA256SUMS)
 #   HULL_BIN    hull v0.30.3 for darwin-arm64 (the verifier)
-#   USER        added to group hull-vm (may use /var/run/hull-vm/runner.sock)
+#   USER        added to group hull-vm (may use /var/lib/hull-vm/run/runner.sock)
 #   TRUST_JSON  initial /etc/hull-vm/trust.json (default: no trusted signer)
 #
 # Environment: POOL_UID (first pool uid, default 7100), POOL_COUNT (pool size =
@@ -131,12 +131,14 @@ install -d -o root -g wheel -m 0755 /etc/hull-vm
 HULL_SHA=$(sha "$LIB/hull")
 # Canonical paths: /var is a link to /private/var. The runner binds its socket
 # by walking each component without following links, and the sandbox profile
-# matches resolved paths, so neither works through /var.
+# matches resolved paths, so neither works through /var. The socket is not
+# under /var/run: that is writable by group daemon (not sticky), and the
+# runner refuses a socket parent anyone but root could change.
 cat > /etc/hull-vm/runner.json <<EOF
 {
   "mode": "system",
   "state_dir": "/private/var/lib/hull-vm",
-  "socket": "/private/var/run/hull-vm/runner.sock",
+  "socket": "/private/var/lib/hull-vm/run/runner.sock",
   "hull_sha256": "$HULL_SHA",
   "helper_user": "nobody",
   "vm": {
@@ -168,8 +170,8 @@ fi
 install -o root -g wheel -m 0644 "$here/io.artalis.hull-vm-runner.plist" "$PLIST"
 plutil -lint -s "$PLIST"
 launchctl bootstrap system "$PLIST"
-for _ in $(seq 1 50); do [ -S /private/var/run/hull-vm/runner.sock ] && break; sleep 0.2; done
+for _ in $(seq 1 50); do [ -S /private/var/lib/hull-vm/run/runner.sock ] && break; sleep 0.2; done
 launchctl print "system/$LABEL" | grep -E '^\s*(state|pid|last exit code) =' || true
 tail -3 /var/log/hull-vm/runner.log 2>/dev/null || true
-[ -S /private/var/run/hull-vm/runner.sock ] || die "the runner did not start: see /var/log/hull-vm/runner.log"
+[ -S /private/var/lib/hull-vm/run/runner.sock ] || die "the runner did not start: see /var/log/hull-vm/runner.log"
 echo "installed. macOS resolves group membership when it is checked: ${USR:-a member of hull-vm} needs no new login."

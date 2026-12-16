@@ -62,7 +62,8 @@ The `sandbox` provider (macOS):
 - **The system install** (`packaging/macos/install-system.sh`) creates the pool, the `hull-vm`
   socket group and a LaunchDaemon. It installs only the image set and the Hull listed in
   `packaging/macos/pinned.sha256`, and an e2fsprogs built from the tarball pinned in
-  `guest/images/deps.lock`. The socket is `/var/run/hull-vm/runner.sock`: macOS has no `/run`.
+  `guest/images/deps.lock`. The socket is `/var/lib/hull-vm/run/runner.sock`. macOS has no `/run`, and Keel refuses
+  `/var/run` as a socket parent: it is writable by group `daemon` and not sticky.
 - **Signature:** `hull-vm-vz` is signed ad hoc with `com.apple.security.virtualization`. Whether
   macOS accepts that for a helper under a LaunchDaemon is checked by the install's acceptance
   run.
