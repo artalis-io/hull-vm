@@ -25,6 +25,7 @@
 #include <errno.h>
 #include <pwd.h>
 #include <stdio.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -254,6 +255,15 @@ static int sb_setup(HvConfig *c, HvErr *e)
     struct stat st;
     if (lstat(c->vm.sandbox_base, &st) != 0 || !S_ISDIR(st.st_mode) || st.st_uid != 0) {
         hv_err_set(e, HV_REFUSED, "confine", "%s must be a root-owned directory", c->vm.sandbox_base);
+        return -1;
+    }
+    /* The sandbox profile matches resolved paths: a base reached through a
+     * symlink (/var is one, to /private/var) would deny the helper its own
+     * root. Refuse it here, with the path to use instead. */
+    char real[PATH_MAX];
+    if (!realpath(c->vm.sandbox_base, real) || strcmp(real, c->vm.sandbox_base) != 0) {
+        hv_err_set(e, HV_USAGE, "confine", "vm.sandbox.base %s must be a canonical path (%s)",
+                   c->vm.sandbox_base, realpath(c->vm.sandbox_base, real) ? real : strerror(errno));
         return -1;
     }
     return 0;

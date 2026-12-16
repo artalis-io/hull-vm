@@ -129,10 +129,14 @@ done
 install -d -o root -g wheel -m 0700 /var/log/hull-vm
 install -d -o root -g wheel -m 0755 /etc/hull-vm
 HULL_SHA=$(sha "$LIB/hull")
+# Canonical paths: /var is a link to /private/var. The runner binds its socket
+# by walking each component without following links, and the sandbox profile
+# matches resolved paths, so neither works through /var.
 cat > /etc/hull-vm/runner.json <<EOF
 {
   "mode": "system",
-  "socket": "/var/run/hull-vm/runner.sock",
+  "state_dir": "/private/var/lib/hull-vm",
+  "socket": "/private/var/run/hull-vm/runner.sock",
   "hull_sha256": "$HULL_SHA",
   "helper_user": "nobody",
   "vm": {
@@ -142,7 +146,10 @@ cat > /etc/hull-vm/runner.json <<EOF
     "mem_mib": $MEM_MIB,
     "boot_timeout_s": 60,
     "ext4": { "mkfs": "$LIB/e2fsprogs/mkfs.ext4", "debugfs": "$LIB/e2fsprogs/debugfs" },
-    "sandbox": { "uid_base": $POOL_UID, "uid_count": $POOL_COUNT }
+    "kernel": "/private/var/lib/hull-vm/images/vmlinux",
+    "rootfs": "/private/var/lib/hull-vm/images/rootfs.ext4",
+    "build_rootfs": "/private/var/lib/hull-vm/images/build-rootfs.ext4",
+    "sandbox": { "base": "/private/var/lib/hull-vm/sandbox", "uid_base": $POOL_UID, "uid_count": $POOL_COUNT }
   }
 }
 EOF
@@ -161,8 +168,8 @@ fi
 install -o root -g wheel -m 0644 "$here/io.artalis.hull-vm-runner.plist" "$PLIST"
 plutil -lint -s "$PLIST"
 launchctl bootstrap system "$PLIST"
-for _ in $(seq 1 50); do [ -S /var/run/hull-vm/runner.sock ] && break; sleep 0.2; done
+for _ in $(seq 1 50); do [ -S /private/var/run/hull-vm/runner.sock ] && break; sleep 0.2; done
 launchctl print "system/$LABEL" | grep -E '^\s*(state|pid|last exit code) =' || true
 tail -3 /var/log/hull-vm/runner.log 2>/dev/null || true
-[ -S /var/run/hull-vm/runner.sock ] || die "the runner did not start: see /var/log/hull-vm/runner.log"
+[ -S /private/var/run/hull-vm/runner.sock ] || die "the runner did not start: see /var/log/hull-vm/runner.log"
 echo "installed. macOS resolves group membership when it is checked: ${USR:-a member of hull-vm} needs no new login."
