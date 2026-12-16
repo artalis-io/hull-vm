@@ -151,6 +151,23 @@ UTEST(hosts, matching)
 
 static ShJsonValue *parse(const char *s, SHArena **a) { return hv_json_parse(s, strlen(s), a); }
 
+/* A record re-encoded from its parsed form keeps every number: the recovery
+ * rewrite and the run index carry the times that way. */
+UTEST(json, write_value_keeps_doubles)
+{
+    SHArena *a;
+    const char *in = "{\"created\":1797401235.723,\"tenth\":0.1,\"n\":42,\"neg\":-2.5}";
+    ShJsonValue *v = parse(in, &a);
+    ASSERT_TRUE(v != NULL);
+    HvJson j;
+    hv_json_init(&j);
+    hv_json_write_value(&j.w, v);
+    char *out = hv_json_take(&j);
+    ASSERT_STREQ(in, out);
+    free(out);
+    sh_arena_free(a);
+}
+
 UTEST(grants, only_requested_https_443)
 {
     SHArena *a;

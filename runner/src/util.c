@@ -12,6 +12,7 @@
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -581,7 +582,16 @@ int hv_json_write_value(ShJsonWriter *w, const ShJsonValue *v)
         double d = v->u.num_val;
         if (d == (double)(int64_t)d && d > -9e15 && d < 9e15)
             return sh_json_write_int(w, (int64_t)d);
-        return sh_json_write_double(w, d);
+        /* sh_json_write_double keeps 5 significant digits (a run's created
+         * time 1797401235.723 became 1.7974e+09): the shortest form that
+         * reads back as the same double. */
+        if (!isfinite(d)) return sh_json_write_null(w);
+        for (int p = 15; p < 17; p++) {
+            char t[40];
+            snprintf(t, sizeof t, "%.*g", p, d);
+            if (strtod(t, NULL) == d) return sh_json_write_double_fmt(w, d, p);
+        }
+        return sh_json_write_double_fmt(w, d, 17);
     }
     case SH_JSON_STRING: return sh_json_write_string_n(w, v->u.string_val.str, v->u.string_val.len);
     case SH_JSON_ARRAY:
