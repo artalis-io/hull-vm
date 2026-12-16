@@ -82,6 +82,9 @@ sec() { echo "== $1" | tee -a "$LOG"; }
 NA=0
 na()  { NA=$((NA+1)); echo "  N/A: $1 ($2)" | tee -a "$LOG"; }
 TARGET=${HV_TARGET:-linux-system}
+# Interrupted: leave through the EXIT traps (they stop a dev runner, put the
+# plist or drop-ins back), which bash skips on a fatal signal.
+trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
 case "$TARGET" in
     linux-system)
         VMM=firecracker; STATE=/var/lib/hull-vm; SOCK=/run/hull-vm/runner.sock
@@ -89,6 +92,7 @@ case "$TARGET" in
         apix() { sg hull-vm -c "curl -s --unix-socket $SOCK $(printf '%q ' "$@")"; }
         nonloop() { ss -ltn | awk '{print $4}' | grep ":$1\$" | grep -v '^127.0.0.1:'; }
         runner_restart() { sudo -n /usr/bin/systemctl restart hull-vm-runner; sleep 2; }
+        svc_pid() { local p; p=$(systemctl show -p MainPID --value hull-vm-runner); [ "${p:-0}" != 0 ] && echo "$p"; }
         ;;
     macos-dev|macos-sandbox)
         VMM=hull-vm-vz; STATE=$W/state; SOCK=$W/cli-state/runner.sock; VMROOTS=$STATE/vms; RLOG=$W/runner.log
@@ -123,6 +127,8 @@ case "$TARGET" in
         VMM=hull-vm-vz; STATE=/private/var/lib/hull-vm; SOCK=$STATE/run/runner.sock
         VMROOTS=$STATE/sandbox; RLOG=/var/log/hull-vm/runner.log
         LABEL=io.artalis.hull-vm-runner; PLIST=/Library/LaunchDaemons/$LABEL.plist
+        # The daemon's own pid, from launchd (not by name: a dev runner may be running too).
+        svc_pid() { launchctl print "system/$LABEL" 2>/dev/null | awk '$1=="pid" && $2=="=" {print $3; exit}'; }
         POOL_UID=$(plutil -extract vm.sandbox.uid_base raw /etc/hull-vm/runner.json)
         POOL_COUNT=$(plutil -extract vm.sandbox.uid_count raw /etc/hull-vm/runner.json)
         [ "$(stat -f %Su "$W")" = "$SUDO_USER" ] || { echo "$W must be owned by $SUDO_USER"; exit 2; }
@@ -388,11 +394,13 @@ if [ "$TARGET" = macos-system ]; then
     hvy run "$W/pkg" > "$W/run5.out" 2>/dev/null; R5=$(field run "$W/run5.out")
     G=$(dscl . -read /Groups/hull-vm PrimaryGroupID | awk '{print $2}')
     as() { # uid:gid cli-args: the CLI as that identity, with a state dir of its own
-        local st=/private/tmp/hv-as-${1%%:*}
-        rm -rf "$st"; mkdir -m 700 "$st"; chown "${1%%:*}:${1##*:}" "$st"
-        # (root's sudo rule does not allow an arbitrary -g, so drop privileges directly)
-        /usr/bin/python3 -I -c 'import os,sys; u,g=int(sys.argv[1]),int(sys.argv[2]); os.setgroups([]); os.setgid(g); os.setuid(u); os.execve(sys.argv[3], [sys.argv[3]] + sys.argv[5:], {"HULL_STATE_DIR": sys.argv[4], "PATH": "/usr/bin:/bin"})' \
-            "${1%%:*}" "${1##*:}" "$CLI" "$st" $2 >/dev/null 2>&1; echo "rc=$?"
+        local u=${1%%:*} g=${1##*:}; local st=/private/tmp/hv-as-$u
+        rm -rf "$st"
+        # (root's sudo rule does not allow an arbitrary -g, so drop privileges
+        # directly; the state dir is made after the drop, as chown refuses
+        # uids such as nobody's 4294967294; cwd / as the caller's is not readable)
+        /usr/bin/python3 -I -c 'import os,sys; u,g=int(sys.argv[1]),int(sys.argv[2]); os.setgroups([]); os.setgid(g); os.setuid(u); os.chdir("/"); os.mkdir(sys.argv[4], 0o700); os.execve(sys.argv[3], [sys.argv[3]] + sys.argv[5:], {"HULL_STATE_DIR": sys.argv[4], "PATH": "/usr/bin:/bin"})' \
+            "$u" "$g" "$CLI" "$st" $2 >/dev/null 2>>"$W/as.err"; echo "rc=$?"
         rm -rf "$st"
     }
     [ "$(as 12345:12345 status)" = rc=6 ] && ok "uid outside group hull-vm: the socket refuses it (rc 6)" || bad "outside group" "$(as 12345:12345 status)"
@@ -562,7 +570,7 @@ if [ -n "${CRASH:-}" ]; then
         hvy run "$W/pkg" > "$W/$3.out" 2>/dev/null; local R U old vmm t0 new jr by p
         R=$(field run "$W/$3.out"); U=$(field url "$W/$3.out")
         hv allow "$R" https://example.com --ttl 10m >/dev/null
-        old=$(pgrep -o -x hull-vm-runner); vmm=$(pgrep -x firecracker | tr '\n' ' ')
+        old=$(svc_pid); vmm=$(pgrep -x firecracker | tr '\n' ' ')
         echo "runner pid $old, VMM pids $vmm, run $R" >> "$LOG"
         t0=$(date '+%Y-%m-%d %H:%M:%S')
         KILL="systemctl kill --kill-whom=main --signal=SIGKILL hull-vm-runner"
@@ -570,7 +578,7 @@ if [ -n "${CRASH:-}" ]; then
             echo "  >> operator: run now on this host:  sudo $KILL" | tee -a "$LOG"
         fi
         new=""; for _ in $(seq 1 "${CRASH_WAIT:-600}"); do
-            new=$(pgrep -o -x hull-vm-runner); [ -n "$new" ] && [ "$new" != "$old" ] && hv status >/dev/null 2>&1 && break
+            new=$(svc_pid); [ -n "$new" ] && [ "$new" != "$old" ] && hv status >/dev/null 2>&1 && break
             new=""; sleep 1
         done
         [ -n "$new" ] && ok "runner SIGKILLed (pid $old) and restarted by systemd (pid $new)" || bad "runner did not restart"
@@ -615,12 +623,12 @@ if [ -n "${CRASH:-}" ]; then
         hvy run "$W/pkg" > "$W/crash-ld.out" 2>/dev/null; local R U old vmm mark new by
         R=$(field run "$W/crash-ld.out"); U=$(field url "$W/crash-ld.out")
         hv allow "$R" https://example.com --ttl 10m >/dev/null
-        old=$(pgrep -o -x hull-vm-runner); vmm=$(pgrep -x "$VMM" | tr '\n' ' ')
+        old=$(svc_pid); vmm=$(pgrep -x "$VMM" | tr '\n' ' ')
         echo "runner pid $old, VMM pids $vmm, run $R" >> "$LOG"
         mark=$(wc -l < "$RLOG")
         launchctl kill SIGKILL "system/$LABEL"
         new=""; for _ in $(seq 1 120); do
-            new=$(pgrep -o -x hull-vm-runner); [ -n "$new" ] && [ "$new" != "$old" ] && hv status >/dev/null 2>&1 && break
+            new=$(svc_pid); [ -n "$new" ] && [ "$new" != "$old" ] && hv status >/dev/null 2>&1 && break
             new=""; sleep 1
         done
         [ -n "$new" ] && ok "runner SIGKILLed (pid $old) and restarted by launchd (pid $new)" || bad "runner did not restart"
