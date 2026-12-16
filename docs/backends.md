@@ -56,7 +56,12 @@ The `sandbox` provider (macOS):
   sockets. Nothing else: no network, no other files.
 - **Reuse:** a pool account's launchd user domain outlives the helper. It is ended (`launchctl
   bootout`) before the account is given to another VM, and at startup. The VM fails closed if
-  anything still runs as the account.
+  anything still runs as the account. An account with nothing running is not booted out:
+  `bootout` of an absent domain creates it and tears it down asynchronously, and a helper
+  started meanwhile fails in Virtualization.framework (launchd logs "Domain is tearing down").
+  After a real bootout the runner waits for the account's processes to go, then 0.5 s for
+  launchd to drop the domain. That wait is a bound observed on macOS 26, not a signal from
+  launchd.
 - **Limits:** the VMM caps guest memory and vCPUs. The helper process itself has no hard memory or
   CPU cap (macOS has no cgroups).
 - **The system install** (`packaging/macos/install-system.sh`) creates the pool, the `hull-vm`
@@ -106,7 +111,7 @@ The `sandbox` provider (macOS):
    - peer credentials: SO_PEERCRED, or getpeereid on macOS;
    - group-permissioned Unix sockets;
    - systemd socket activation (optional);
-   - `O_PATH` for walking traverse-only directories;
+   - `O_PATH` (Linux) or `O_SEARCH` (macOS) for walking traverse-only directories;
    - `rename`/`EXDEV` copy fallback between the state and jail filesystems.
 
    Windows needs named pipes or AF_UNIX plus `GetNamedPipeClientProcessId`, or its AF_UNIX

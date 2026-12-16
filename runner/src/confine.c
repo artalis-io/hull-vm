@@ -211,9 +211,18 @@ static int sb_uid_procs(uid_t uid)
 /* End the account's launchd user domain: the per-user agents (distnoted, lsd,
  * trustd, ...) launchd starts for it outlive the helper, and a later VM on the
  * same account must not share them. Blocking: workers and startup only.
- * Returns the processes still running as uid afterwards (0 = clean), or -1. */
+ * Returns the processes still running as uid afterwards (0 = clean), or -1.
+ *
+ * Nothing running as the uid means no agent to share: no bootout then. A
+ * bootout of an absent domain creates it and tears it down asynchronously,
+ * and a helper started in that window fails inside Virtualization.framework
+ * (launchd: "Domain is tearing down"). After a real bootout, launchd removes
+ * the domain shortly after its last process exits: wait for that too. */
+#define SB_DOMAIN_SETTLE_US 500000
 static int sb_bootout(uid_t uid)
 {
+    int running = sb_uid_procs(uid);
+    if (running <= 0) return running;
     char dom[32];
     snprintf(dom, sizeof dom, "user/%u", (unsigned)uid);
     const char *argv[] = {"/bin/launchctl", "bootout", dom, NULL};
@@ -223,7 +232,11 @@ static int sb_bootout(uid_t uid)
     (void)hv_run(&sp, &st, NULL, NULL);       /* "no such domain" is fine: checked below */
     for (int i = 0; i < 40; i++) {            /* up to 4 s for its processes to go */
         int left = sb_uid_procs(uid);
-        if (left <= 0) return left;
+        if (left < 0) return left;
+        if (left == 0) {
+            usleep(SB_DOMAIN_SETTLE_US);      /* then for launchd to drop the domain */
+            return sb_uid_procs(uid);
+        }
         usleep(100000);
     }
     return sb_uid_procs(uid);
