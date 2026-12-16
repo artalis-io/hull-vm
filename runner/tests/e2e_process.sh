@@ -104,6 +104,18 @@ curl -s --max-time 2 "$URL" >/dev/null && bad "loopback listener closed" || ok "
 [ -z "$(ls "$W/state/vms")" ] && ok "workspace removed" || bad "workspace removed" "$(ls "$W/state/vms")"
 [ "$(echo "$s" | jq -r '.run.grants[0].state')" = revoked ] && ok "grants ended" || bad "grants ended"
 
+echo "== staging path walk"
+# A directory on the way with search permission only (a 0711 state directory,
+# as the re-staging of build output in system mode crosses): staged on every
+# platform (O_PATH on Linux, O_SEARCH on macOS). A symbolic link on the way:
+# refused.
+mkdir -p "$W/so/sub" && cp -R "$W/pkg" "$W/so/sub/" && ln -s sub "$W/so/lnk" && chmod 0311 "$W/so"
+stage "$W/so/sub/pkg"
+[ "$(jq -r .signature.status "$W/st.json")" = trusted ] && ok "staged through a search-only directory" || bad "search-only directory" "$(jq -c . "$W/st.json")"
+stage "$W/so/lnk/pkg"
+jq -r .detail "$W/st.json" | grep -q 'symbolic link in path' && ok "symbolic link on the way refused" || bad "symlink on the way" "$(jq -c . "$W/st.json")"
+chmod 0755 "$W/so"
+
 echo "== signature matrix"
 mkdir -p "$W/missing" && cp "$W/pkg/app" "$W/pkg/app.ts" "$W/missing/"
 stage "$W/missing"

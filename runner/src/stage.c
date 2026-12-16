@@ -183,11 +183,21 @@ static int open_nofollow(const char *path, int *last_is_dir)
          * for a symbolic link, refused just below. */
         int flags = last ? (O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
                          : (O_PATH | O_NOFOLLOW | O_CLOEXEC);
+#elif defined(O_SEARCH)
+        /* The same with O_SEARCH (macOS): search permission only. It implies
+         * O_DIRECTORY, so a link or a non-directory fails with ENOTDIR,
+         * told apart just below. */
+        int flags = last ? (O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+                         : (O_SEARCH | O_NOFOLLOW | O_CLOEXEC);
 #else
         int flags = O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK;
 #endif
         int nfd = openat(fd, tok, flags);
         if (nfd < 0) {
+            struct stat ls;
+            if (errno == ENOTDIR && !last && fstatat(fd, tok, &ls, AT_SYMLINK_NOFOLLOW) == 0)
+                errno = S_ISLNK(ls.st_mode) ? ELOOP : ENOTDIR;
+            if (errno == ENOTDIR) w_refuse(HV_NOT_FOUND, "not a directory: %s", sofar);
             if (errno == ELOOP) w_refuse(HV_REFUSED, "symbolic link in path: %s", sofar);
             if (errno == ENOENT) w_refuse(HV_NOT_FOUND, "not found: %s", sofar);
             if (errno == EACCES) w_refuse(HV_NOT_FOUND, "permission denied: %s", sofar);
