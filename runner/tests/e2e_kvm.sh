@@ -27,6 +27,10 @@
 #                 a root-owned helper). VM roots go under SBX_BASE (default
 #                 /private/tmp/hull-vm-sbx; must not exist, or be root's). Run
 #                 it with sudo -H, on a WORK_DIR copied as root.
+#                 Also needs CONFINE_PROBE (hull-vm-confine-probe, built by
+#                 `make -C runner` on macOS, never installed): the suite runs
+#                 it through the wrapper as a spare pool account, against live
+#                 runs, to check the confinement from inside.
 #   macos-system  the SYSTEM runner installed by packaging/macos/install-system.sh
 #                 (LaunchDaemon io.artalis.hull-vm-runner: root, vz, isolation
 #                 "sandbox"). Run the script with sudo -H: the CLI and the API
@@ -37,7 +41,8 @@
 #                 runner's log, and the caller-identity checks as other uids.
 #                 Needs a WORK_DIR owned by SUDO_USER, prepared as for
 #                 macos-dev, with WORK_DIR/trust.json installed as
-#                 /etc/hull-vm/trust.json.
+#                 /etc/hull-vm/trust.json, and CONFINE_PROBE as for
+#                 macos-sandbox (the installed wrapper runs it).
 # A check that does not apply to the target is logged as "N/A (why)" and
 # counted apart: it is not a pass.
 #
@@ -104,7 +109,8 @@ case "$TARGET" in
             SANDBOX_BIN=${SANDBOX_BIN:?set SANDBOX_BIN}; POOL_UID=${POOL_UID:?set POOL_UID}; POOL_COUNT=${POOL_COUNT:?set POOL_COUNT}
             # The VM roots: a root-owned base the pool accounts can traverse
             # (WORK_DIR is 0700), created by the runner (0711).
-            ISO=sandbox; VMROOTS=${SBX_BASE:-/private/tmp/hull-vm-sbx}
+            ISO=sandbox; VMROOTS=${SBX_BASE:-/private/tmp/hull-vm-sbx}; SBXW=$SANDBOX_BIN
+            CONFINE_PROBE=${CONFINE_PROBE:?set CONFINE_PROBE}
             SBX_JSON=",\"sandbox\":{\"binary\":\"$SANDBOX_BIN\",\"base\":\"$VMROOTS\",\"uid_base\":$POOL_UID,\"uid_count\":$POOL_COUNT}"
         fi
         export HULL_VM_RUNNER=dev
@@ -125,7 +131,8 @@ case "$TARGET" in
         [ "$(id -u)" = 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ] \
             || { echo "macos-system runs with sudo -H as a member of hull-vm"; exit 2; }
         VMM=hull-vm-vz; STATE=/private/var/lib/hull-vm; SOCK=$STATE/run/runner.sock
-        VMROOTS=$STATE/sandbox; RLOG=/var/log/hull-vm/runner.log
+        VMROOTS=$STATE/sandbox; RLOG=/var/log/hull-vm/runner.log; SBXW=/usr/local/lib/hull-vm/hull-vm-sandbox
+        CONFINE_PROBE=${CONFINE_PROBE:?set CONFINE_PROBE}
         LABEL=io.artalis.hull-vm-runner; PLIST=/Library/LaunchDaemons/$LABEL.plist
         # The daemon's own pid, from launchd (not by name: a dev runner may be running too).
         svc_pid() { launchctl print "system/$LABEL" 2>/dev/null | awk '$1=="pid" && $2=="=" {print $3; exit}'; }
@@ -228,6 +235,7 @@ elif [ "$TARGET" = macos-system ]; then
       for f in hull-vm-runner hull-vm-vz hull-vm-sandbox hull e2fsprogs/mke2fs e2fsprogs/debugfs; do
           echo "# $f $(shasum -a 256 "$L/$f" | cut -c1-64)"; done
       echo "# cli    $(shasum -a 256 "$CLI" | cut -c1-64)"
+      echo "# probe  $(shasum -a 256 "$CONFINE_PROBE" | cut -c1-64)"
       ( cd /var/lib/hull-vm/images && shasum -a 256 vmlinux rootfs.ext4 build-rootfs.ext4 ) | sed 's/^/# /'; } >> "$LOG"
     trap '[ -n "$PLIST_CHANGED" ] && plist_env' EXIT
     up || exit 2
@@ -246,6 +254,7 @@ CFG
       if [ "$TARGET" = macos-sandbox ]; then
           echo "# target macos-sandbox (vz, isolation sandbox: pool uids $POOL_UID+$POOL_COUNT, a root dev runner)"
           echo "# sandbox $(shasum -a 256 "$SANDBOX_BIN" | cut -c1-64)"
+          echo "# probe   $(shasum -a 256 "$CONFINE_PROBE" | cut -c1-64)"
       else
           echo "# target macos-dev (vz, isolation none: development, not an isolation boundary)"
       fi
@@ -310,6 +319,42 @@ fetch "${U1}fetch?url=https://example.com/" | grep -q '"status":200' && fetch "$
 if [ -n "$SBX" ]; then
     u1=$(stat -f %u "$VMROOTS/$R1" 2>/dev/null); u2=$(stat -f %u "$VMROOTS/$R2" 2>/dev/null)
     [ -n "$u1" ] && [ -n "$u2" ] && [ "$u1" != "$u2" ] && ok "two live runs, two pool accounts ($u1, $u2)" || bad "pool accounts" "$u1 / $u2"
+fi
+
+[ "$TARGET" != linux-system ] && sec "confinement from inside a helper (the wrapper runs a probe as a spare pool account)"
+if [ -n "$SBX" ]; then
+    # The probe runs through the installed wrapper exactly as a helper does
+    # (pool-account drop, the profile with HELPER = the probe, the limits),
+    # in a root of its own, while R1 and R2 are live: it is "another run"
+    # trying to reach R1, the host and the network.
+    n=0; m=0
+    for VP in $(pgrep -x "$VMM"); do n=$((n+1)); [ "$("$CONFINE_PROBE" --sandboxed "$VP")" = 1 ] && m=$((m+1)); done
+    [ "$n" -ge 2 ] && [ "$m" = "$n" ] && ok "every live VMM is sandboxed ($m of $n)" || bad "live VMMs sandboxed" "$m of $n"
+    PU=""
+    for i in $(seq 0 $((POOL_COUNT - 1))); do u=$((POOL_UID + i))
+        [ "$u" != "$u1" ] && [ "$u" != "$u2" ] && [ -z "$(pgrep -U "$u")" ] && { PU=$u; break; }; done
+    if [ -z "$PU" ]; then bad "a spare pool account for the probe" "none free of $POOL_COUNT"
+    else
+        PB=$(mktemp -d /private/tmp/hv-probe.XXXXXX); chmod 711 "$PB"
+        install -o root -g wheel -m 755 "$CONFINE_PROBE" "$PB/hull-vm-confine-probe"
+        mkdir "$PB/root"; chown "$PU:$PU" "$PB/root"; chmod 700 "$PB/root"
+        echo "\$ $SBXW --uid $PU --gid $PU --root $PB/root -- $PB/hull-vm-confine-probe $PB/root $VMROOTS/$R1 /private/etc/hosts /private/tmp $SOCK $P1" >> "$LOG"
+        "$SBXW" --uid "$PU" --gid "$PU" --root "$PB/root" -- "$PB/hull-vm-confine-probe" \
+            "$PB/root" "$VMROOTS/$R1" /private/etc/hosts /private/tmp "$SOCK" "$P1" > "$W/probe.out" 2>&1; prc=$?
+        grep '^#' "$W/probe.out" | sed 's/^/  /' >> "$LOG"
+        case "$(head -1 "$W/probe.out")" in "# uid $PU euid $PU gid $PU egid $PU sandboxed 1")
+            ok "probe runs as pool uid $PU ($(id -nu "$PU" 2>/dev/null)), sandboxed";;
+          *) bad "probe identity (wrapper rc $prc)" "$(head -2 "$W/probe.out")";; esac
+        np=0
+        while IFS= read -r l; do case "$l" in
+            PASS:*) np=$((np+1)); ok "probe: ${l#PASS: }";;
+            FAIL:*) np=$((np+1)); bad "probe: ${l#FAIL: }";; esac; done < "$W/probe.out"
+        [ "$np" = 22 ] && ok "the probe ran all 22 checks" || bad "probe checks run" "$np of 22, wrapper rc $prc: $(tail -1 "$W/probe.out")"
+        rm -rf "$PB"
+        sleep 1; [ -z "$(pgrep -U "$PU")" ] && ok "nothing left running as $PU" || bad "processes left as $PU" "$(pgrep -U "$PU" | tr '\n' ' ')"
+    fi
+elif [ "$TARGET" = macos-dev ]; then
+    na "confinement from inside a helper" "dev mode has no confinement provider"
 fi
 
 sec "grants cut live streams (revoke and expiry)"

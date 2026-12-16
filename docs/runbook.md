@@ -217,6 +217,10 @@ To qualify the install: `HV_TARGET=macos-system` in `runner/tests/e2e_kvm.sh`, r
 an aarch64 Linux host, owned by that user, with its `trust.json` installed. The CLI runs as that
 user. Root does the operator's part: `launchctl` restarts and the crash, the test hooks (set in
 a copy of the plist, which is restored afterwards), and the caller checks as other uids.
+`CONFINE_PROBE` names `runner/build/darwin-arm64/hull-vm-confine-probe` (built by `make`, never
+installed). With two runs live, the suite starts it through the installed wrapper as a spare
+pool account, in place of a helper, and it tries to reach the first run's root and vsock
+sockets, host files, the runner's socket and the network, and to fork, exec and regain root.
 
 **Limits on macOS:**
 - guest memory and vCPUs are hard caps, set by the VMM;
