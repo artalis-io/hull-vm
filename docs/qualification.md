@@ -771,11 +771,12 @@ were clean after the runs.
 
 **Remaining before Milestone 3 can be qualified** (revised in the Milestone 3 proposal, #6):
 1. ~~A confinement provider for the helper~~: done, the `sandbox` provider (below).
-2. A system-mode install through launchd: the pool accounts, the socket group and peer-credential
-   checks.
-3. The images: the Linux-built arm64 set, verified against pinned digests. They are not built on
-   macOS (decided in #6).
-4. A qualification run on the system install.
+2. ~~A system-mode install through launchd~~: done, `packaging/macos` (below, "The launchd
+   system install").
+3. ~~The images~~: the Linux-built arm64 set, verified against `packaging/macos/pinned.sha256`
+   at install. They are not built on macOS (decided in #6).
+4. A qualification run on the system install: the acceptance suite passes (66/0/3); the negative
+   confinement checks from inside a helper are not in the suite yet.
 
 The runner changes of this work (`disk_ext4.c` moved out of the Firecracker driver, the shutdown
 order, host and backend selection) need the Linux x86-64 and ARM64 hosts re-qualified before the
@@ -845,3 +846,76 @@ The installed files and the qualification helper matched the clones byte for byt
 were clean after the runs. `make test` passed 23 tests on every host. CI was green at `824a384`. GitHub left the macOS job
 without a runner twice; it passed on the third attempt.
 
+
+### The launchd system install (`macos-system`)
+
+**macOS acceptance against the system install** (`HV_TARGET=macos-system
+runner/tests/e2e_kvm.sh`, `RESTART=1 CRASH=1 GUEST_EXIT=1 DUP_LABEL=1`, run with `sudo -H` by a
+member of `hull-vm`; the CLI ran as that user):
+
+| | |
+|---|---|
+| Host | MacBook Pro, Apple M1 Max, macOS 26.6.2 |
+| Source | branch `macos-install` at `828acbe`, a clean clone. The runner was installed from a clean clone of `93855f9`; `828acbe` changes only `runner/tests/e2e_kvm.sh`. |
+| Install | `packaging/macos/install-system.sh`: LaunchDaemon `io.artalis.hull-vm-runner` (root), `mode: "system"`, `vz` with `isolation: "sandbox"`, pool `_hullvm00`–`03` (uids 7100–7103), socket `/private/var/lib/hull-vm/run/runner.sock` (group `hull-vm`) |
+| runner, helper, wrapper | `d234db08…`, `hull-vm-vz` `75fd3237…` (ad hoc signed, with the virtualization entitlement), `hull-vm-sandbox` `fed88f66…` |
+| Hull, CLI | `e955b5a9…` (pinned in `packaging/macos/pinned.sha256`), CLI `90ba0ef9…` |
+| e2fsprogs | 1.47.4 from the tarball pinned in `deps.lock` (`mke2fs` `e95c5a40…`, `debugfs` `07077030…`; the build is reproducible) |
+| Guest images | the arm64 set qualified at `044ccab`, verified against `pinned.sha256` at install |
+| Result | **66 passed, 0 failed, 3 not applicable** (2026-12-16) |
+
+**What the result covers, beyond the dev-mode suite:**
+- The ad hoc signed helper starts VMs under a LaunchDaemon (proposal question Q4).
+- Caller identity through the socket and peer credentials:
+  - a uid outside `hull-vm` is refused by the socket (rc 6);
+  - a uid with the socket's gid but not a member is refused by the runner (rc 11);
+  - another member (`nobody`, with `hull-vm` as its gid) cannot see, stop or grant on another
+    user's run (`not_found`).
+- Restart through `launchctl kickstart`, and the test hooks through the plist (each removed
+  again, the original plist reloaded).
+- Crash: `launchctl kill SIGKILL`; launchd restarted the runner. The restarted runner killed
+  the stale VMM itself (`vmms_killed` 1). The run was aborted, and no grant came back.
+- The source build in the build guest, its output extracted and re-staged as the pool account.
+
+**The 3 not applicable:** per-VM cgroups (the VMM caps guest memory and vCPUs; the helper itself
+has no hard cap), the jail and cgroup removal after the duplicate-label refusal (Linux jailer),
+and the systemd crash variants.
+
+**Not covered:** the package built by a development Hull, as there was no development Hull build
+on the Mac.
+
+**Found and fixed by the first runs** (`caf84e5`: 54/12/3; `93855f9`: 64/2/3):
+- **The first VM on a pool account could fail to start.** `launchctl bootout` of an absent user
+  domain creates it and tears it down asynchronously. A helper started in that window failed in
+  Virtualization.framework ("Internal Virtualization error"; launchd: "Domain is tearing
+  down"). An account with nothing running is now not booted out. After a real bootout the runner
+  waits 0.5 s for launchd. That wait is a bound observed on this macOS, not a signal from
+  launchd.
+- **Building from source failed in system mode.** The stage worker walked directories with
+  `O_RDONLY` on macOS, which the 0711 state directory refuses to the pool account. It now uses
+  `O_SEARCH`. `e2e_process.sh` checks staging through a search-only directory.
+- **Suite fixes:** the caller-identity helper's cwd, state directory and `HOME`; the daemon's
+  pid from launchd rather than by name; a fatal signal now exits through the cleanup traps.
+
+**Linux regression for the shared runner changes** (`main.c`, `confine.c`, `stage.c`, the CLI's
+socket choice). The candidate `828acbe` ran the full Linux suite on both qualification hosts:
+`RESTART=1 CRASH=1 REAPER=1 GUEST_EXIT=1 DUP_LABEL=1`, from fresh clones, under the default umask.
+
+| | x86-64 (core-1) | ARM64 (spark-3eb0) |
+|---|---|---|
+| runner | `549ca274…` | `093399c5…` |
+| CLI | `1e7807ce…` | `860780ea…` |
+| Images | the 044ccab baseline (`rootfs.ext4` `de2e32d9…`) | the 044ccab baseline (`rootfs.ext4` `49564d1a…`) |
+| KVM suite | **77 passed, 0 failed** | **77 passed, 0 failed** |
+| `e2e_process.sh` | 42/42 | 42/42 |
+
+The installed files and the qualification helper matched the clones byte for byte, and both trees
+were clean after the runs. `make test` passed 23 tests on every host. On spark the first attempt
+stopped in the image build (a package download got an empty reply from Launchpad), before
+anything was installed; the rerun from a fresh clone is the result above. CI was green at
+`828acbe`.
+
+**Still open before Milestone 3 is qualified.** The proposal (#6, "Qualification") also requires
+negative confinement checks from inside a helper: it cannot read another run's root or write
+outside its own, cannot fork or open a network socket, and a second run cannot reach the first
+run's vsock sockets. These ran in the step 0 spike only; they are not in the suite yet.
