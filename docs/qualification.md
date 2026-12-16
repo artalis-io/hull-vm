@@ -919,3 +919,28 @@ anything was installed; the rerun from a fresh clone is the result above. CI was
 negative confinement checks from inside a helper: it cannot read another run's root or write
 outside its own, cannot fork or open a network socket, and a second run cannot reach the first
 run's vsock sockets. These ran in the step 0 spike only; they are not in the suite yet.
+
+## Fix: re-encoded JSON numbers keep their precision (`7f73f06`)
+
+`hv_json_write_value` wrote every non-integer number through libhull's default double format,
+which keeps 5 significant digits: a run record reloaded or recovered by the runner had its
+`created` and `ready` times rounded to the nearest 100 000 seconds (`1797401235.723` became
+`1.7974e+09`). It now writes the shortest of 15 to 17 significant digits that reads back to the
+same value, and non-finite values as `null`. A unit test round-trips such a record.
+
+The candidate `7f73f06` (the fix on top of `c7cea2f`) ran the full Linux suite on both
+qualification hosts, from fresh clones, under the default umask:
+`RESTART=1 CRASH=1 REAPER=1 GUEST_EXIT=1 DUP_LABEL=1`.
+
+| | x86-64 (core-1) | ARM64 (spark-3eb0) |
+|---|---|---|
+| runner | `fbab5060…` | `d1b245bc…` |
+| CLI | `1e7807ce…` (unchanged) | `860780ea…` (unchanged) |
+| Images | the 044ccab baseline (`rootfs.ext4` `de2e32d9…`) | the 044ccab baseline (`rootfs.ext4` `49564d1a…`) |
+| KVM suite | **77 passed, 0 failed** | **77 passed, 0 failed** |
+| `e2e_process.sh` | 42/42 | 42/42 |
+
+The installed files and the qualification helper matched the clones byte for byte, and both trees
+were clean before and after the runs. `make test` passed 24 tests on every host. CI was green at
+`7f73f06`. The macOS system install was not rerun for this change: the fix is in shared JSON
+encoding, covered on macOS by `make test` and CI only.
