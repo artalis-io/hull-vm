@@ -398,8 +398,9 @@ if [ "$TARGET" = macos-system ]; then
         rm -rf "$st"
         # (root's sudo rule does not allow an arbitrary -g, so drop privileges
         # directly; the state dir is made after the drop, as chown refuses
-        # uids such as nobody's 4294967294; cwd / as the caller's is not readable)
-        /usr/bin/python3 -I -c 'import os,sys; u,g=int(sys.argv[1]),int(sys.argv[2]); os.setgroups([]); os.setgid(g); os.setuid(u); os.chdir("/"); os.mkdir(sys.argv[4], 0o700); os.execve(sys.argv[3], [sys.argv[3]] + sys.argv[5:], {"HULL_STATE_DIR": sys.argv[4], "PATH": "/usr/bin:/bin"})' \
+        # uids such as nobody's 4294967294; cwd / as the caller's is not readable;
+        # HOME set, as 12345 has no user record to take one from)
+        /usr/bin/python3 -I -c 'import os,sys; u,g=int(sys.argv[1]),int(sys.argv[2]); os.setgroups([]); os.setgid(g); os.setuid(u); os.chdir("/"); os.mkdir(sys.argv[4], 0o700); os.execve(sys.argv[3], [sys.argv[3]] + sys.argv[5:], {"HULL_STATE_DIR": sys.argv[4], "HOME": "/var/empty", "PATH": "/usr/bin:/bin"})' \
             "$u" "$g" "$CLI" "$st" $2 >/dev/null 2>>"$W/as.err"; echo "rc=$?"
         rm -rf "$st"
     }
