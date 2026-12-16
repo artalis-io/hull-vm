@@ -2,8 +2,9 @@
 //
 // The runner is reached ONLY through one of the sockets the manifest declares:
 // a system runner's (root) at /run/hull-vm/runner.sock (Linux) or
-// /var/lib/hull-vm/run/runner.sock (macOS: no /run, and /var/run is writable by
-// group daemon), or @state/runner.sock
+// /private/var/lib/hull-vm/run/runner.sock (macOS: no /run, /var/run is writable
+// by group daemon, and the path is canonical because Hull's client, like the
+// runner, will not follow a link such as /var), or @state/runner.sock
 // (a dev runner started by the developer). The runner learns who we are from
 // the kernel (peer credentials), never from anything we send.
 
@@ -13,7 +14,7 @@ import { HvError, RC } from "./types.ts";
 import * as paths from "./paths.ts";
 
 // Linux first, then macOS.
-export const SYSTEM_SOCKETS = ["/run/hull-vm/runner.sock", "/var/lib/hull-vm/run/runner.sock"];
+export const SYSTEM_SOCKETS = ["/run/hull-vm/runner.sock", "/private/var/lib/hull-vm/run/runner.sock"];
 const DEV_SOCKET = "@state/runner.sock";
 
 let base = "";

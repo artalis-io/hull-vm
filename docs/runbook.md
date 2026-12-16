@@ -203,8 +203,9 @@ sudo packaging/macos/install-system.sh runner/build/darwin-arm64 IMAGES E2FS HUL
   1 and 512) cap each guest.
 
 The runner is the LaunchDaemon `io.artalis.hull-vm-runner`:
-- it listens on `/var/lib/hull-vm/run/runner.sock` (macOS has no `/run`, and `/var/run` is
-  writable by group `daemon`), and the CLI tries both paths;
+- it listens on `/private/var/lib/hull-vm/run/runner.sock`, and the CLI tries both paths. macOS
+  has no `/run`, and `/var/run` is writable by group `daemon`. The path must be canonical: the
+  runner and Hull's client both refuse to follow a link such as `/var` on the way to a socket;
 - its log is `/var/log/hull-vm/runner.log`;
 - `sudo launchctl kickstart -k system/io.artalis.hull-vm-runner` restarts it.
 

@@ -11,7 +11,7 @@
 #   IMAGES_DIR  the Linux-built arm64 set: vmlinux, rootfs.ext4, build-rootfs.ext4
 #   E2FS_DIR    output of packaging/macos/build-e2fsprogs.sh (sbin/, SHA256SUMS)
 #   HULL_BIN    hull v0.30.3 for darwin-arm64 (the verifier)
-#   USER        added to group hull-vm (may use /var/lib/hull-vm/run/runner.sock)
+#   USER        added to group hull-vm (may use /private/var/lib/hull-vm/run/runner.sock)
 #   TRUST_JSON  initial /etc/hull-vm/trust.json (default: no trusted signer)
 #
 # Environment: POOL_UID (first pool uid, default 7100), POOL_COUNT (pool size =

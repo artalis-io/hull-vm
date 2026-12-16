@@ -11,7 +11,7 @@
   (`packaging/macos/pinned.sha256`), and an e2fsprogs built from a pinned, checksum-verified
   tarball (`packaging/macos/build-e2fsprogs.sh`). Not qualified yet.
 - **CLI:** a system runner is found at `/run/hull-vm/runner.sock` or, on macOS,
-  `/var/lib/hull-vm/run/runner.sock`. It chooses with a `GET /v1/health` before the first request,
+  `/private/var/lib/hull-vm/run/runner.sock`. It chooses with a `GET /v1/health` before the first request,
   so a request is never retried on another socket.
 
 ## 0.3.0 (2026-12-15)
