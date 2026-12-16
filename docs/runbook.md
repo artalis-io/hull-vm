@@ -212,6 +212,12 @@ The runner is the LaunchDaemon `io.artalis.hull-vm-runner`:
 The script header lists every change it makes. `packaging/macos/uninstall-system.sh` undoes
 them, including the pool accounts.
 
+To qualify the install: `HV_TARGET=macos-system` in `runner/tests/e2e_kvm.sh`, run with
+`sudo -H` by a member of `hull-vm`. The work directory must be prepared with `SETUP_ONLY=1` on
+an aarch64 Linux host, owned by that user, with its `trust.json` installed. The CLI runs as that
+user. Root does the operator's part: `launchctl` restarts and the crash, the test hooks (set in
+a copy of the plist, which is restored afterwards), and the caller checks as other uids.
+
 **Limits on macOS:**
 - guest memory and vCPUs are hard caps, set by the VMM;
 - the helper process's own memory and CPU are **not** capped (no cgroups), and the runner logs

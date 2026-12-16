@@ -27,6 +27,17 @@
 #                 a root-owned helper). VM roots go under SBX_BASE (default
 #                 /private/tmp/hull-vm-sbx; must not exist, or be root's). Run
 #                 it with sudo -H, on a WORK_DIR copied as root.
+#   macos-system  the SYSTEM runner installed by packaging/macos/install-system.sh
+#                 (LaunchDaemon io.artalis.hull-vm-runner: root, vz, isolation
+#                 "sandbox"). Run the script with sudo -H: the CLI and the API
+#                 calls run as SUDO_USER (a member of group hull-vm), and only
+#                 the operator's actions run as root: restart and crash
+#                 (launchctl), the test hooks (EnvironmentVariables in a copy of
+#                 the plist, restored when the script ends), reading the
+#                 runner's log, and the caller-identity checks as other uids.
+#                 Needs a WORK_DIR owned by SUDO_USER, prepared as for
+#                 macos-dev, with WORK_DIR/trust.json installed as
+#                 /etc/hull-vm/trust.json.
 # A check that does not apply to the target is logged as "N/A (why)" and
 # counted apart: it is not a pass.
 #
@@ -80,7 +91,7 @@ case "$TARGET" in
         runner_restart() { sudo -n /usr/bin/systemctl restart hull-vm-runner; sleep 2; }
         ;;
     macos-dev|macos-sandbox)
-        VMM=hull-vm-vz; STATE=$W/state; SOCK=$W/cli-state/runner.sock; VMROOTS=$STATE/vms
+        VMM=hull-vm-vz; STATE=$W/state; SOCK=$W/cli-state/runner.sock; VMROOTS=$STATE/vms; RLOG=$W/runner.log
         RUNNER=${RUNNER:?set RUNNER}; VZ_HELPER=${VZ_HELPER:?set VZ_HELPER}
         IMAGES=${IMAGES:?set IMAGES}; E2FS=${E2FS:?set E2FS}
         ISO=none; SBX_JSON=""
@@ -106,8 +117,44 @@ case "$TARGET" in
             kill -TERM "$p" 2>/dev/null; for _ in $(seq 1 100); do kill -0 "$p" 2>/dev/null || break; sleep 0.1; done; }
         runner_restart() { runner_stop; runner_start "$@"; }
         ;;
+    macos-system)
+        [ "$(id -u)" = 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ] \
+            || { echo "macos-system runs with sudo -H as a member of hull-vm"; exit 2; }
+        VMM=hull-vm-vz; STATE=/private/var/lib/hull-vm; SOCK=$STATE/run/runner.sock
+        VMROOTS=$STATE/sandbox; RLOG=/var/log/hull-vm/runner.log
+        LABEL=io.artalis.hull-vm-runner; PLIST=/Library/LaunchDaemons/$LABEL.plist
+        POOL_UID=$(plutil -extract vm.sandbox.uid_base raw /etc/hull-vm/runner.json)
+        POOL_COUNT=$(plutil -extract vm.sandbox.uid_count raw /etc/hull-vm/runner.json)
+        [ "$(stat -f %Su "$W")" = "$SUDO_USER" ] || { echo "$W must be owned by $SUDO_USER"; exit 2; }
+        unset HULL_VM_RUNNER
+        clix() { sudo -u "$SUDO_USER" env HULL_STATE_DIR="$HULL_STATE_DIR" "$CLI" "$@"; }
+        apix() { sudo -u "$SUDO_USER" curl -s --unix-socket "$SOCK" "$@"; }
+        nonloop() { lsof -nP -iTCP:"$1" -sTCP:LISTEN 2>/dev/null | awk 'NR>1{print $9}' | grep -v '^127.0.0.1:'; }
+        up() { # until the runner answers on its socket
+            for _ in $(seq 1 150); do apix http://x/v1/health >/dev/null 2>&1 && return 0; sleep 0.2; done
+            echo "the system runner did not answer:"; tail -5 "$RLOG"; return 1
+        }
+        cp "$PLIST" "$W/plist.orig"; PLIST_CHANGED=""
+        plist_env() { # [VAR=value ...]: reload the daemon with exactly these test variables
+            cp "$W/plist.orig" "$PLIST"
+            local kv
+            for kv in "$@"; do
+                /usr/libexec/PlistBuddy -c "Add :EnvironmentVariables dict" "$PLIST" 2>/dev/null
+                /usr/libexec/PlistBuddy -c "Add :EnvironmentVariables:${kv%%=*} string ${kv#*=}" "$PLIST"
+            done
+            [ $# -gt 0 ] && PLIST_CHANGED=1 || PLIST_CHANGED=""
+            launchctl bootout "system/$LABEL" 2>/dev/null
+            for _ in $(seq 1 50); do launchctl print "system/$LABEL" >/dev/null 2>&1 || break; sleep 0.2; done
+            launchctl bootstrap system "$PLIST"; up
+        }
+        runner_restart() { # [VAR=value ...]
+            if [ $# -gt 0 ] || [ -n "$PLIST_CHANGED" ]; then plist_env "$@"
+            else launchctl kickstart -k "system/$LABEL"; sleep 1; up; fi
+        }
+        ;;
     *) echo "unknown HV_TARGET $TARGET"; exit 2 ;;
 esac
+SBX=""; case "$TARGET" in macos-sandbox|macos-system) SBX=1 ;; esac
 vmm_count() { pgrep -x "$VMM" | wc -l | tr -d ' '; }
 hv()  { echo "\$ hull-vm $*" >>"$LOG"; clix "$@"; }
 hvy() { echo "\$ hull-vm $* (approved: y)" >>"$LOG"; printf 'y\ny\n' | clix "$@"; }
@@ -166,6 +213,18 @@ if [ "$TARGET" = linux-system ]; then
       ( cd /var/lib/hull-vm/images && sha256sum vmlinux rootfs.ext4 build-rootfs.ext4 ) | sed 's/^/# /'
       echo "# firecracker $(/usr/local/lib/hull-vm/firecracker --version | head -1)"; } >> "$LOG"
     cmp -s "$W/trust.json" /etc/hull-vm/trust.json || { echo "install $W/trust.json as /etc/hull-vm/trust.json first"; exit 2; }
+elif [ "$TARGET" = macos-system ]; then
+    [ -f "$W/trust.json" ] && [ -d "$W/pkg" ] && [ -d "$W/chg-a" ] || { echo "prepare $W with SETUP_ONLY=1 on aarch64 Linux first"; exit 2; }
+    cmp -s "$W/trust.json" /etc/hull-vm/trust.json || { echo "install $W/trust.json as /etc/hull-vm/trust.json first"; exit 2; }
+    L=/usr/local/lib/hull-vm
+    { echo "# hull-vm VM acceptance $(date -u +%FT%TZ) on $(hostname) ($(uname -m), macOS $(sw_vers -productVersion))"
+      echo "# target macos-system (launchd $LABEL: vz, isolation sandbox, pool uids $POOL_UID+$POOL_COUNT; CLI as $SUDO_USER)"
+      for f in hull-vm-runner hull-vm-vz hull-vm-sandbox hull e2fsprogs/mke2fs e2fsprogs/debugfs; do
+          echo "# $f $(shasum -a 256 "$L/$f" | cut -c1-64)"; done
+      echo "# cli    $(shasum -a 256 "$CLI" | cut -c1-64)"
+      ( cd /var/lib/hull-vm/images && shasum -a 256 vmlinux rootfs.ext4 build-rootfs.ext4 ) | sed 's/^/# /'; } >> "$LOG"
+    trap '[ -n "$PLIST_CHANGED" ] && plist_env' EXIT
+    up || exit 2
 else
     # The work dir was prepared (SETUP_ONLY=1) on an aarch64 Linux host.
     [ -f "$W/trust.json" ] && [ -d "$W/pkg" ] && [ -d "$W/chg-a" ] || { echo "prepare $W with SETUP_ONLY=1 on aarch64 Linux first"; exit 2; }
@@ -206,7 +265,7 @@ P1=${U1##*:}; P1=${P1%/}
 [ -z "$(nonloop "$P1")" ] && ok "published on 127.0.0.1 only" || bad "loopback only"
 
 sec "per-VM cgroup with limits"
-if [ "$TARGET" = macos-sandbox ]; then
+if [ -n "$SBX" ]; then
     sec "sandbox confinement: the VMM runs as a pool account, in its own root"
     VP=$(pgrep -x "$VMM" | head -1); VU=$(ps -o uid= -p "$VP" | tr -d ' ')
     [ -n "$VU" ] && [ "$VU" -ge "$POOL_UID" ] && [ "$VU" -lt $((POOL_UID + POOL_COUNT)) ] \
@@ -242,7 +301,7 @@ hvy run "$W/pkg" > "$W/run2.out" 2>/dev/null; R2=$(field run "$W/run2.out"); U2=
 hv allow "$R1" https://example.com --ttl 5m >/dev/null
 fetch "${U1}fetch?url=https://example.com/" | grep -q '"status":200' && fetch "${U2}fetch?url=https://example.com/" | grep -q '"ok":false' \
     && ok "run $R1 granted, run $R2 denied for the same origin" || bad "cross-run"
-if [ "$TARGET" = macos-sandbox ]; then
+if [ -n "$SBX" ]; then
     u1=$(stat -f %u "$VMROOTS/$R1" 2>/dev/null); u2=$(stat -f %u "$VMROOTS/$R2" 2>/dev/null)
     [ -n "$u1" ] && [ -n "$u2" ] && [ "$u1" != "$u2" ] && ok "two live runs, two pool accounts ($u1, $u2)" || bad "pool accounts" "$u1 / $u2"
 fi
@@ -324,7 +383,28 @@ else
 fi
 hv status "$R1" | grep -q 'run_ended\|revoked\|expired' && ok "grants ended with the run" || bad "grants ended"
 
-if [ "$TARGET" != linux-system ]; then
+if [ "$TARGET" = macos-system ]; then
+    sec "caller identity (other uids, run by root as each uid)"
+    hvy run "$W/pkg" > "$W/run5.out" 2>/dev/null; R5=$(field run "$W/run5.out")
+    G=$(dscl . -read /Groups/hull-vm PrimaryGroupID | awk '{print $2}')
+    as() { # uid:gid cli-args: the CLI as that identity, with a state dir of its own
+        local st=/private/tmp/hv-as-${1%%:*}
+        rm -rf "$st"; mkdir -m 700 "$st"; chown "${1%%:*}:${1##*:}" "$st"
+        # (root's sudo rule does not allow an arbitrary -g, so drop privileges directly)
+        /usr/bin/python3 -I -c 'import os,sys; u,g=int(sys.argv[1]),int(sys.argv[2]); os.setgroups([]); os.setgid(g); os.setuid(u); os.execve(sys.argv[3], [sys.argv[3]] + sys.argv[5:], {"HULL_STATE_DIR": sys.argv[4], "PATH": "/usr/bin:/bin"})' \
+            "${1%%:*}" "${1##*:}" "$CLI" "$st" $2 >/dev/null 2>&1; echo "rc=$?"
+        rm -rf "$st"
+    }
+    [ "$(as 12345:12345 status)" = rc=6 ] && ok "uid outside group hull-vm: the socket refuses it (rc 6)" || bad "outside group" "$(as 12345:12345 status)"
+    [ "$(as 12345:$G status)" = rc=11 ] && ok "uid with the socket's gid but not a member: runner refuses (rc 11)" || bad "peercred check" "$(as 12345:$G status)"
+    # Another caller in the group: nobody, whose own user record is all the
+    # runner's check needs (with hull-vm as its primary gid here).
+    other=$(( $(id -u nobody) & 0xffffffff )); echo "other caller: uid $other" >> "$LOG"   # id prints -2
+    [ "$(as "$other:$G" "stop $R5")" = rc=4 ] && [ "$(as "$other:$G" "allow $R5 https://example.com")" = rc=4 ] \
+        && ok "another member cannot see, stop or grant on this run (not_found)" || bad "ownership"
+    hv status "$R5" | grep -q '^status       ready' && ok "the run is untouched" || bad "run untouched"
+    hv stop "$R5" >/dev/null
+elif [ "$TARGET" != linux-system ]; then
     sec "caller identity (other uids, via a container with only the runner socket)"
     na "caller identity" "system mode only: a dev runner serves its own uid, with no socket group"
 elif command -v docker >/dev/null; then
@@ -363,7 +443,15 @@ undrop() {
     [ -n "$DROPINS" ] || return 0
     sudo -n "$QD" reset >> "$LOG" 2>&1; sudo -n /usr/bin/systemctl restart hull-vm-runner; sleep 2; DROPINS=""
 }
-trap undrop EXIT
+[ "$TARGET" = linux-system ] && trap undrop EXIT
+hook_gone() { # a macOS runner restarted without its test variables
+    if [ "$TARGET" = macos-system ]; then
+        cmp -s "$PLIST" "$W/plist.orig" && ! launchctl print "system/$LABEL" | grep -q HULL_VM_TEST \
+            && ok "test hook removed again (the original plist, reloaded)" || bad "test hook still set"
+    else
+        ok "test hook removed again (the dev runner restarted without it)"
+    fi
+}
 gone_checks() { # run url vmm-pids what
     local left=0 p
     for p in $3; do kill -0 "$p" 2>/dev/null && left=1; done
@@ -409,8 +497,7 @@ if [ -n "${GUEST_EXIT:-}" ]; then
             undrop
             systemctl show hull-vm-runner -p Environment | grep -q HULL_VM_TEST && bad "test hook still set" || ok "test hook removed again"
         else
-            runner_restart
-            ok "test hook removed again (the dev runner restarted without it)"
+            runner_restart; hook_gone
         fi
     else
         bad "guest-exit drop-in: sudo -n $QD not allowed (docs/runbook.md \"Qualify\")"
@@ -420,9 +507,9 @@ fi
 if [ -n "${DUP_LABEL:-}" ]; then
     sec "two drives claim one label: the guest init refuses to boot (test hook)"
     if [ "$TARGET" != linux-system ]; then
-        mark=$(wc -l < "$W/runner.log")
+        mark=$(wc -l < "$RLOG")
         runner_restart HULL_VM_TEST_DUP_LABEL=1; hooked=1
-        tail -n +"$((mark + 1))" "$W/runner.log" | grep -q 'TEST HOOK: run guests get two drives' \
+        tail -n +"$((mark + 1))" "$RLOG" | grep -q 'TEST HOOK: run guests get two drives' \
             && ok "the runner announces the hook at startup" || bad "hook not announced"
     elif sudo -n "$QD" dup-label >> "$LOG" 2>&1; then
         DROPINS=1; sudo -n /usr/bin/systemctl restart hull-vm-runner; sleep 2; hooked=1
@@ -456,8 +543,7 @@ if [ -n "${DUP_LABEL:-}" ]; then
             [ -n "$RD" ] && [ ! -e "$VMROOTS/$RD" ] && ok "after the refusal: VM work directory removed (backend-specific: vz)" \
                 || bad "VM work directory left" "$RD"
             na "after the refusal: jail and per-VM cgroup removed" "Linux jailer only; on macOS the VM root removal is checked above"
-            runner_restart
-            ok "test hook removed again (the dev runner restarted without it)"
+            runner_restart; hook_gone
         fi
     else
         bad "dup-label drop-in: sudo -n $QD not allowed (docs/runbook.md \"Qualify\")"
@@ -524,7 +610,35 @@ if [ -n "${CRASH:-}" ]; then
         grep -q 'aborted' "$W/crash-dev-status.out" && grep -q 'runner_restarted' "$W/crash-dev-status.out" && ! grep -q ' active ' "$W/crash-dev-status.out" \
             && ok "run aborted (runner_restarted), no grant revived" || bad "run state after crash" "$(head -5 "$W/crash-dev-status.out")"
     }
-    if [ "$TARGET" != linux-system ]; then
+    launchd_crash() { # the LaunchDaemon: SIGKILL the runner; launchd restarts it
+        sec "runner crash (launchd, SIGKILL): with a run live; the stale VMM is killed, nothing revived"
+        hvy run "$W/pkg" > "$W/crash-ld.out" 2>/dev/null; local R U old vmm mark new by
+        R=$(field run "$W/crash-ld.out"); U=$(field url "$W/crash-ld.out")
+        hv allow "$R" https://example.com --ttl 10m >/dev/null
+        old=$(pgrep -o -x hull-vm-runner); vmm=$(pgrep -x "$VMM" | tr '\n' ' ')
+        echo "runner pid $old, VMM pids $vmm, run $R" >> "$LOG"
+        mark=$(wc -l < "$RLOG")
+        launchctl kill SIGKILL "system/$LABEL"
+        new=""; for _ in $(seq 1 120); do
+            new=$(pgrep -o -x hull-vm-runner); [ -n "$new" ] && [ "$new" != "$old" ] && hv status >/dev/null 2>&1 && break
+            new=""; sleep 1
+        done
+        [ -n "$new" ] && ok "runner SIGKILLed (pid $old) and restarted by launchd (pid $new)" || bad "runner did not restart"
+        sleep 2
+        tail -n +"$((mark + 1))" "$RLOG" > "$W/crash-ld.log"; cat "$W/crash-ld.log" >> "$LOG"
+        if grep -q '"vmms_killed":[1-9]' "$W/crash-ld.log"; then by=runner; else by=launchd; fi
+        echo "stale VMM killed by: $by" >> "$LOG"
+        grep -q 'ended runs left by a previous runner' "$W/crash-ld.log" \
+            && ok "the restarted runner ended the stale run (stale VMM killed by $by)" || bad "stale run" "$(tail -3 "$W/crash-ld.log")"
+        gone_checks "$R" "$U" "$vmm" "after the crash"
+        hv status "$R" > "$W/crash-ld-status.out" 2>&1
+        grep -q 'aborted' "$W/crash-ld-status.out" && grep -q 'runner_restarted' "$W/crash-ld-status.out" && ! grep -q ' active ' "$W/crash-ld-status.out" \
+            && ok "run aborted (runner_restarted), no grant revived" || bad "run state after crash" "$(head -5 "$W/crash-ld-status.out")"
+    }
+    if [ "$TARGET" = macos-system ]; then
+        launchd_crash
+        na "runner crash under systemd (KillMode=mixed, KillMode=process)" "Linux system install only; launchd has no KillMode"
+    elif [ "$TARGET" != linux-system ]; then
         dev_crash
         na "runner crash under systemd (KillMode=mixed, KillMode=process)" "Linux system install only"
     else
