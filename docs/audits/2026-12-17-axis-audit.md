@@ -73,7 +73,7 @@ per-axis config keys (`config.c`) and the new files.
 |---|---|---|---|---|
 | G20 | medium | **Confinement removal blocks the event loop.** `finalize` calls `be->cleanup` on the loop, and `j_remove` and `sb_remove` call `hv_rmtree` synchronously on a root holding the drive images. G13 moved `prepare` to a worker. Teardown is the remaining blocking call. | §3 "no blocking on the loop" | The provider renames the root into a trash directory under its base, and a worker removes it. The sweep clears leftovers. |
 | G21 | low | **Drivers write the confinement name into their recovery record themselves.** They map `be.jailed` to a fixed string: `"sandbox"`/`"none"` in `vz_meta_json`, `"jailer"`/`"none"` in `fc_meta_json`. A second provider for the same VMM would be recorded wrongly, and recovery would then call the wrong `remove`. | §2.3 "confinement separate from the VMM" | Record `hv_confiner_select(c)->name`, or keep the provider in `HvVm.be` when `place` runs. |
-| G22 | high | **Withheld while it is under private review** (C audit H1). It affects the system install; the details will be added when the fix is available. | — | — |
+| G22 | high | **System mode does not check who controls the VMM, wrapper and disk-tool executables** or the images. Only the configuration files and the pinned `hull` are checked. On macOS the install prefix's parent directory is writable by a user (C audit H1). | §3 "untrusted data stays unprivileged"; docs/security.md | Check ownership of every host-controlled executable and its parent directories at startup, and use an install prefix that is root-only. Requires a re-qualification. |
 | — | (documented) | The helper's own memory and CPU are not capped. `sb_limits` returns 0, and the runner logs this at startup. Guest memory and vCPUs are hard caps of the VMM. | §2.3 limits | None now: it is a documented gap of Milestone 3. A watchdog (`proc_pid_rusage`) is a possible later step. |
 
 ## 4. Combination matrix
@@ -83,7 +83,7 @@ per-axis config keys (`config.c`) and the new files.
 | KVM x86-64 × Firecracker × jailer | qualified (`0896ca9`, `f23f697`, `044ccab`; runner carry-over to `057416f`) |
 | KVM aarch64 × Firecracker × jailer | qualified (`f23f697`, `044ccab`; carry-over to `057416f`) |
 | KVM × Firecracker × none | dev only; tested by `e2e_kvm.sh` dev targets |
-| HVF × VZ × sandbox | **qualified** for a single-operator launchd install (`057416f`), with the limits in docs/qualification.md; **needs remediation and re-qualification** (G22) |
+| HVF × VZ × sandbox | **qualified** for a single-operator launchd install (`057416f`), with the limits in docs/qualification.md and finding G22 |
 | HVF × VZ × none | dev only; tested (`macos-dev` target) |
 | any × process × none | dev only, refused in system mode; CI |
 | sandbox × Firecracker, jailer × VZ | refused at startup (`supports`) |
@@ -101,12 +101,13 @@ per-axis config keys (`config.c`) and the new files.
 | Guest contract VMM-neutral | held: the same init, images and `hullvm.*` arguments; `hullvm.exit=poweroff` chosen by the driver |
 | Lifecycle exact, no blocking on the loop | partly: teardown blocks (G20) |
 | Limits stated once, mapped per provider, gaps reported | held (logged at startup) |
-| Untrusted data unprivileged | held for data; see G22 (under private review) |
+| Untrusted data unprivileged | held for data; the host binaries' ownership is not checked (G22) |
 
 ## 6. Roadmap
 
-1. **Now:** G22 / C audit H1 (under private review), then re-qualify Milestone 3 on macOS and
-   both Linux KVM hosts.
+1. **Now:** G22 / C audit H1 (install prefix and runtime checks of the executables' parent
+   directories), then re-qualify Milestone 3 on macOS. On Linux the same check is a regression
+   run.
 2. **With it:** G20 (teardown on a worker), G21 (record the provider), C audit L1 and L3.
 3. **Later:** narrow `sysctl-read` (C audit L2) after a spike; a watchdog for the helper's own
    memory and CPU.
@@ -114,3 +115,10 @@ per-axis config keys (`config.c`) and the new files.
 ## 7. Changes made
 
 None to code. This audit adds its report and updates docs/architecture.md §4.
+
+## 8. Remediation
+
+G20 (`d7839ea`), G21 (`dbf54a0`) and G22 (`1f4eb6f`) are fixed on the branch `trusted-paths`
+and re-qualified at `77349d1` on macOS and both Linux KVM hosts (docs/qualification.md). The
+matrix above records the state at `aa961d3`; for HVF × VZ × sandbox, the qualified install is
+now the one at `77349d1`.

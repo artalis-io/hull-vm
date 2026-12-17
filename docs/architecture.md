@@ -205,13 +205,13 @@ The axis audit of 2026-12-13 (`docs/audits/2026-12-13-axis-audit.md`) found gaps
 
 The axis audit of 2026-12-17 (`docs/audits/2026-12-17-axis-audit.md`, at `aa961d3`) checked
 the second VMM (`vz`) and the second confinement provider (`sandbox`). Adding them needed no
-edit of the core. It found these gaps, all still open:
+edit of the core. It found these gaps, all fixed and re-qualified at `77349d1`:
 
 | # | Gap | Fix |
 |---|---|---|
-| G20 | Removing a VM's root (`j_remove`, `sb_remove`) runs on the event loop, from `finalize` | Rename the root into a trash directory, then remove it on a worker |
-| G21 | Drivers write the confinement name into the recovery record, from `be.jailed` | Record the selected provider's name |
-| G22 | Withheld while it is under private review (C audit H1) | Details when the fix is available |
+| G20 | Removing a VM's root (`j_remove`, `sb_remove`) ran on the event loop, from `finalize` | The root is renamed into a root-only `.trash` and removed on a worker (`hv_rmtree_deferred`) |
+| G21 | Drivers wrote the confinement name into the recovery record, from `be.jailed` | `place` records the provider's name in `be.confiner` |
+| G22 | System mode did not check who controls the executables or the images (only the configuration files and the pinned `hull`); the macOS prefix's parent was user-writable | Every trusted file and each directory on its path, before and after resolving links, must be root-owned and not writable by group or others (`hv_check_trusted_path`); the macOS install moves to `/Library/Hull-VM` |
 
 Still as designed, not gaps:
 - `vm.jailer.uid_count` sizes the VM slots: it is the number of identities confinement can hand
