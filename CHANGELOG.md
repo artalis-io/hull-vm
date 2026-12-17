@@ -1,6 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.4.0 (2026-12-17)
+
+- macOS ARM64 (Virtualization.framework) is **qualified** as a single-operator launchd system
+  install, with each VMM confined by the `sandbox` provider. Linux x86-64 and Linux ARM64 (KVM,
+  Firecracker) are re-qualified on the same commit, `77349d1`.
+- The first release with downloadable bundles and a one-line `install.sh`. The release's own
+  bundles are qualified through that installer before it is published.
+
+See `docs/qualification.md`.
+
+### Added
 
 - **One-line install from a release.** Each release carries an `install.sh` that checks the host,
   downloads the bundle for its platform (Linux x86-64, Linux ARM64, macOS ARM64), refuses it
@@ -17,11 +27,6 @@
   `packaging/macos/install-system.sh` upgrades an install from `/usr/local/lib/hull-vm`. It
   installs to the new place, removes the old directory, and checks that the launchd job and the
   configuration no longer refer to it.
-- **macOS ARM64 re-qualified at `77349d1`** (a fresh install and an upgrade, 103/0/3 each), with
-  Linux x86-64 and ARM64 at 85/0 on the same commit. The fixes of the 2026-12-17 audits: removal
-  of VM roots off the event loop, the provider named in recovery records, guest output read as
-  the VM's account by a root dev runner, and truncation checks in the `vz` driver.
-
 - **macOS `sandbox` confinement provider** (`vm.isolation "sandbox"`, merged at `143b239`): each
   VM's `hull-vm-vz` runs as a pool role account under a deny-by-default sandbox profile,
   applied by the `hull-vm-sandbox` wrapper (docs/backends.md).
@@ -29,10 +34,17 @@
   `vm.backend "vz"` and `vm.isolation "sandbox"`. It creates the pool of hidden role accounts
   and the `hull-vm` group. It installs only the pinned arm64 images and Hull
   (`packaging/macos/pinned.sha256`), and an e2fsprogs built from a pinned, checksum-verified
-  tarball (`packaging/macos/build-e2fsprogs.sh`). Qualified at `77349d1` (above).
+  tarball (`packaging/macos/build-e2fsprogs.sh`). Qualified at `77349d1` (below).
 - **CLI:** a system runner is found at `/run/hull-vm/runner.sock` or, on macOS,
   `/private/var/lib/hull-vm/run/runner.sock`. It chooses with a `GET /v1/health` before the first request,
   so a request is never retried on another socket.
+
+### Qualification and fixes
+
+- **macOS ARM64 re-qualified at `77349d1`** (a fresh install and an upgrade, 103/0/3 each), with
+  Linux x86-64 and ARM64 at 85/0 on the same commit. The fixes of the 2026-12-17 audits: removal
+  of VM roots off the event loop, the provider named in recovery records, guest output read as
+  the VM's account by a root dev runner, and truncation checks in the `vz` driver.
 
 ## 0.3.0 (2026-12-15)
 
