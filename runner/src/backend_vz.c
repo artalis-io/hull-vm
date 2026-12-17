@@ -66,17 +66,23 @@ static int vz_prepare(const HvConfig *c, HvVm *vm, HvErr *e)
     const HvConfiner *cf = hv_confiner_select(c);
     if (cf->place(c, vm, "vz", e) != 0) return -1;
     char p[700], k[700], rfs[700];
-    snprintf(k, sizeof k, "%s/vmlinux", vm->be.root);
-    snprintf(rfs, sizeof rfs, "%s/rootfs.ext4", vm->be.root);
+    if (snprintf(k, sizeof k, "%s/vmlinux", vm->be.root) >= (int)sizeof k ||
+        snprintf(rfs, sizeof rfs, "%s/rootfs.ext4", vm->be.root) >= (int)sizeof rfs) {
+        hv_err_set(e, HV_FAILED, "vmm_start", "VM root path too long");
+        return -1;
+    }
     if (copy_or_link(vm->spec.kernel, k) != 0 || copy_or_link(vm->spec.rootfs, rfs) != 0) {
         hv_err_set(e, HV_FAILED, "vmm_start", "cannot place the images: %s", strerror(errno));
+        return -1;
+    }
+    char args[1024];
+    if (snprintf(args, sizeof args, "%s %s", VZ_BOOT_ARGS, vm->spec.guest_args) >= (int)sizeof args) {
+        hv_err_set(e, HV_FAILED, "vmm_start", "kernel command line too long");
         return -1;
     }
     HvJson j;
     hv_json_init(&j);
     ShJsonWriter *w = &j.w;
-    char args[1024];
-    snprintf(args, sizeof args, "%s %s", VZ_BOOT_ARGS, vm->spec.guest_args);
     sh_json_write_object_start(w);
     sh_json_write_kv_string(w, "kernel", k);
     sh_json_write_kv_string(w, "cmdline", args);
@@ -84,7 +90,12 @@ static int vz_prepare(const HvConfig *c, HvVm *vm, HvErr *e)
     sh_json_write_key(w, "drives");
     sh_json_write_array_start(w);
     for (int i = 0; i < vm->spec.ndrives; i++) {
-        snprintf(p, sizeof p, "%s/%s.ext4", vm->be.root, vm->spec.drives[i].name);
+        if (snprintf(p, sizeof p, "%s/%s.ext4", vm->be.root, vm->spec.drives[i].name) >= (int)sizeof p ||
+            strlen(p) >= sizeof vm->spec.drives[i].host_path) {
+            hv_json_free(&j);
+            hv_err_set(e, HV_FAILED, "vmm_start", "drive path too long");
+            return -1;
+        }
         if (hv_move_file(vm->spec.drives[i].host_path, p) != 0) {
             hv_json_free(&j);
             hv_err_set(e, HV_FAILED, "vmm_start", "cannot place %s: %s", p, strerror(errno));
@@ -104,7 +115,7 @@ static int vz_prepare(const HvConfig *c, HvVm *vm, HvErr *e)
     sh_json_write_array_end(w);
     sh_json_write_kv_int(w, "cpus", vm->spec.vcpus);
     sh_json_write_kv_int(w, "mem_mib", vm->spec.mem_mib);
-    snprintf(p, sizeof p, "%s/v.sock", vm->be.root);
+    snprintf(p, sizeof p, "%s/v.sock", vm->be.root);      /* no longer than <root>/vmlinux: fits */
     sh_json_write_kv_string(w, "uds", p);
     sh_json_write_key(w, "listen");
     sh_json_write_array_start(w);
@@ -112,7 +123,7 @@ static int vz_prepare(const HvConfig *c, HvVm *vm, HvErr *e)
     sh_json_write_array_end(w);
     sh_json_write_object_end(w);
     char *cfg = hv_json_take(&j);
-    snprintf(p, sizeof p, "%s/vz.json", vm->be.root);
+    snprintf(p, sizeof p, "%s/vz.json", vm->be.root);     /* as long as <root>/vmlinux: fits */
     int rc = cfg ? hv_write_file(p, cfg, strlen(cfg), 0400) : -1;
     free(cfg);
     if (rc == 0) rc = cf->own(vm, p);
@@ -132,7 +143,10 @@ static int vz_start(const HvConfig *c, HvVm *vm, HvErr *e)
     }
     hv_set_cloexec(cp[0]);
     char cfgp[700];
-    snprintf(cfgp, sizeof cfgp, "%s/vz.json", vm->be.root);
+    if (snprintf(cfgp, sizeof cfgp, "%s/vz.json", vm->be.root) >= (int)sizeof cfgp) {
+        hv_err_set(e, HV_FAILED, "vmm_start", "VM root path too long");
+        return -1;
+    }
     const HvConfiner *cf = hv_confiner_select(c);
     const char *argv[24];
     char store[8][96];
@@ -199,7 +213,10 @@ static int vz_stream_connect(KlEventCtx *ev, HvVm *vm, uint32_t port, int timeou
 static int vz_stream_listen(const HvConfig *c, HvVm *vm, uint32_t port, HvErr *e)
 {
     char path[700];
-    snprintf(path, sizeof path, "%s/v.sock_%u", vm->be.root, port);
+    if (snprintf(path, sizeof path, "%s/v.sock_%u", vm->be.root, port) >= (int)sizeof path) {
+        hv_err_set(e, HV_FAILED, "transport", "VM root path too long");
+        return -1;
+    }
     int fd = hv_listen_unix(path, 0, 0, 0, e);
     if (fd >= 0 && hv_confiner_select(c)->own(vm, path) != 0) {   /* the helper connects to it */
         close(fd);
