@@ -203,6 +203,16 @@ The axis audit of 2026-12-13 (`docs/audits/2026-12-13-axis-audit.md`) found gaps
 | G18 | Limits came only from jailer cgroups; builds were outside the cap | builds count in `limits.max_runs`; the runner warns at startup when limits are not enforced |
 | G19 | Root parsed `package.sig` and guest JSON | the sealed parse worker (docs/security.md) |
 
+The axis audit of 2026-12-17 (`docs/audits/2026-12-17-axis-audit.md`, at `aa961d3`) checked
+the second VMM (`vz`) and the second confinement provider (`sandbox`). Adding them needed no
+edit of the core. It found these gaps, all still open:
+
+| # | Gap | Fix |
+|---|---|---|
+| G20 | Removing a VM's root (`j_remove`, `sb_remove`) runs on the event loop, from `finalize` | Rename the root into a trash directory, then remove it on a worker |
+| G21 | Drivers write the confinement name into the recovery record, from `be.jailed` | Record the selected provider's name |
+| G22 | Withheld while it is under private review (C audit H1) | Details when the fix is available |
+
 Still as designed, not gaps:
 - `vm.jailer.uid_count` sizes the VM slots: it is the number of identities confinement can hand
   out.
