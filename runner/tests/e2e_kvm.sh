@@ -470,6 +470,14 @@ if [ "$TARGET" = linux-system ]; then
 else
     left=0; for r in $R1 $R2 $R3 $R4; do [ -e "$VMROOTS/$r" ] && left=1; done
     [ $left = 0 ] && ok "VM work directories removed (backend-specific: vz)" || bad "VM work directories left"
+    if [ -n "$SBX" ]; then
+        # Removal renames a root into the provider's .trash (root's, 0700) and
+        # a worker removes it there, off the event loop.
+        for _ in $(seq 1 60); do [ -z "$(ls -A "$VMROOTS/.trash" 2>/dev/null)" ] && break; sleep 0.5; done
+        tm=$(stat -f %Su:%Lp "$VMROOTS/.trash" 2>/dev/null)
+        [ "$tm" = root:700 ] && [ -z "$(ls -A "$VMROOTS/.trash")" ] \
+            && ok "removed roots finished on a worker (.trash root:700, empty)" || bad "removal through .trash" "$tm: $(ls -A "$VMROOTS/.trash" 2>&1 | head -3 | tr '\n' ' ')"
+    fi
 fi
 hv status "$R1" | grep -q 'run_ended\|revoked\|expired' && ok "grants ended with the run" || bad "grants ended"
 

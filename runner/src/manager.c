@@ -262,17 +262,16 @@ static int submit(HvManager *m, void (*work)(void *), void (*done)(void *), void
 static void rmtree_work(void *ud) { hv_rmtree(ud); }
 static void rmtree_done(void *ud) { free(ud); }
 
-static void rmtree_async(const char *path)
+void hv_rmtree_deferred(const char *path, const char *trash)
 {
     HvManager *m = g_m;
     struct stat sb;
     if (!path || !path[0] || lstat(path, &sb) != 0) return;
-    char trash[700], id[40], dst[800];
-    hv_state(m->c, trash, sizeof trash, "trash", NULL);
+    char id[40], dst[800];
     hv_random_id("t-", id, sizeof id);
-    snprintf(dst, sizeof dst, "%s/%s", trash, id);
-    if (hv_mkdirs(trash, 0700) != 0 || rename(path, dst) != 0) {
-        hv_rmtree(path);                 /* another filesystem: in place */
+    if (!m || !m->pool || snprintf(dst, sizeof dst, "%s/%s", trash, id) >= (int)sizeof dst ||
+        hv_mkdirs(trash, 0700) != 0 || chmod(trash, 0700) != 0 || rename(path, dst) != 0) {
+        hv_rmtree(path);                 /* another filesystem, or start-up: in place */
         return;
     }
     char *d = hv_strdup(dst);
@@ -280,6 +279,13 @@ static void rmtree_async(const char *path)
         hv_rmtree(dst);
         free(d);
     }
+}
+
+static void rmtree_async(const char *path)
+{
+    char trash[700];
+    hv_state(g_m->c, trash, sizeof trash, "trash", NULL);
+    hv_rmtree_deferred(path, trash);
 }
 
 static void stage_free(Stage *s)

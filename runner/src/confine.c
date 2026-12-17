@@ -111,7 +111,10 @@ static void j_ready(const HvConfig *c, const HvVm *vm)
 }
 
 /* The jail is <base>/<vmm>/<run>/root: remove its top, from the recorded root
- * (jail_base may have changed since) or else from the configured one. */
+ * (jail_base may have changed since) or else from the configured one. It
+ * holds the drive images: renamed into <base>/.trash (root's, 0700: the
+ * slot's uid, reused by the next VM, cannot reach it) and removed on a worker,
+ * never on the event loop. */
 static void j_remove(const HvConfig *c, const char *vmm, const char *root, const char *run_id)
 {
     char top[700], tail[96];
@@ -121,16 +124,20 @@ static void j_remove(const HvConfig *c, const char *vmm, const char *root, const
         snprintf(top, sizeof top, "%.*s", (int)(rl - 5), root);
     else
         snprintf(top, sizeof top, "%s/%s/%s", c->vm.jail_base, vmm, run_id);
-    hv_rmtree(top);
+    char trash[700];
+    snprintf(trash, sizeof trash, "%s/.trash", c->vm.jail_base);
+    hv_rmtree_deferred(top, trash);
     hv_cgroup_remove(c, run_id);
 }
 
-/* Startup, nothing live: every per-VM cgroup (killing what is left in it) and
- * every jail of this VMM. */
+/* Startup, nothing live: every per-VM cgroup (killing what is left in it),
+ * every jail of this VMM, and what removal had not finished. */
 static int j_sweep(const HvConfig *c, const char *vmm)
 {
     int killed = hv_cgroup_sweep(c);
     char top[700];
+    snprintf(top, sizeof top, "%s/.trash", c->vm.jail_base);
+    hv_rmtree(top);
     snprintf(top, sizeof top, "%s/%s", c->vm.jail_base, vmm);
     DIR *d = opendir(top);
     struct dirent *de;
@@ -356,7 +363,9 @@ static void sb_ready(const HvConfig *c, const HvVm *vm)
     (void)vm;
 }
 
-/* Remove the VM's root (only under the configured base). The account's
+/* Remove the VM's root (only under the configured base). It holds the drive
+ * images: renamed into <base>/.trash (root's, 0700: the pool account, reused
+ * by the next VM, cannot reach it) and removed on a worker. The account's
  * launchd user domain is ended when the slot is next placed, and at startup:
  * that waits on launchctl, which teardown (on the event loop) must not. */
 static void sb_remove(const HvConfig *c, const char *vmm, const char *root, const char *run_id)
@@ -370,17 +379,23 @@ static void sb_remove(const HvConfig *c, const char *vmm, const char *root, cons
         snprintf(p, sizeof p, "%s/%s", c->vm.sandbox_base, run_id);
     else
         return;
-    hv_rmtree(p);
+    char trash[700];
+    snprintf(trash, sizeof trash, "%s/.trash", c->vm.sandbox_base);
+    hv_rmtree_deferred(p, trash);
 }
 
 /* Startup, nothing live: end every pool account's user domain and remove
- * every root under the base. Returns the accounts that still had processes. */
+ * every root under the base, and what removal had not finished (.trash).
+ * Returns the accounts that still had processes. */
 static int sb_sweep(const HvConfig *c, const char *vmm)
 {
     (void)vmm;
     int dirty = 0;
     for (int i = 0; i < c->vm.sandbox_uid_count; i++)
         if (sb_bootout((uid_t)(c->vm.sandbox_uid_base + i)) != 0) dirty++;
+    char t[700];
+    snprintf(t, sizeof t, "%s/.trash", c->vm.sandbox_base);
+    hv_rmtree(t);
     DIR *d = opendir(c->vm.sandbox_base);
     struct dirent *de;
     while (d && (de = readdir(d))) {
@@ -472,10 +487,11 @@ static void n_ready(const HvConfig *c, const HvVm *vm)
 
 static void n_remove(const HvConfig *c, const char *vmm, const char *root, const char *run_id)
 {
-    (void)c;
     (void)vmm;
     (void)run_id;
-    if (root && root[0]) hv_rmtree(root);
+    char trash[700];
+    hv_state(c, trash, sizeof trash, "trash", NULL);   /* purged at start-up */
+    if (root && root[0]) hv_rmtree_deferred(root, trash);
 }
 
 static int n_sweep(const HvConfig *c, const char *vmm)

@@ -74,6 +74,11 @@ int  hv_sha256_file(const char *path, char out_hex[65], uint64_t *size_out);
 int  hv_sha256_buf(const void *d, size_t n, char out_hex[65]);
 int  hv_mkdirs(const char *path, mode_t mode);
 int  hv_rmtree(const char *path);                    /* restores write bits first */
+/* Remove a tree off the event loop (manager.c): rename it into `trash` (a
+ * root-only 0700 directory, on the same filesystem; created if missing) and
+ * remove it on a worker. The path is gone when this returns. In place when
+ * the rename cannot be done or no worker pool exists yet (start-up). */
+void hv_rmtree_deferred(const char *path, const char *trash);
 void hv_close_from3(void);                           /* in a forked child */
 int  hv_read_file(const char *path, size_t max, char **out, size_t *len);
 int  hv_write_file(const char *path, const void *d, size_t n, mode_t mode);  /* atomic */
