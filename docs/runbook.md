@@ -1,4 +1,4 @@
-# Runbook (local, Linux x86-64 + KVM)
+# Runbook
 
 ## Host requirements
 
@@ -13,6 +13,25 @@
 - **CLI build:** Node.js 20+ for the TypeScript type gate (optional).
 - **Network:** the HTTPS origins you grant. Guests have no other route.
 
+## Install from a release
+
+Each release carries an `install.sh` that knows the SHA-256 of that release's bundles:
+
+```sh
+curl -fsSL https://github.com/artalis-io/hull-vm/releases/latest/download/install.sh | sudo bash
+# or read it first, then: sudo bash install.sh --trust trust.json
+```
+
+It checks the host (KVM, cgroup v2, systemd 254 or later and e2fsprogs on Linux;
+Hypervisor.framework on macOS), downloads the bundle for the host's platform, and refuses it
+unless its digest matches. It then runs the bundled `install-system.sh` described below, which
+checks the images against the qualified digests before it changes anything. The CLI goes to
+`/usr/local/bin/hull-vm`. `--user NAME` picks who joins group `hull-vm` (default: the user who
+ran sudo), `--trust FILE` installs your signers, and `--uninstall` removes everything again.
+Without `--trust`, a new install trusts no signer, so every package is refused until you add
+one (below). On macOS, pass `POOL_COUNT`, `VCPUS` and `MEM_MIB` with `sudo env NAME=VALUE bash
+install.sh`.
+
 ## Build
 
 ```sh
@@ -25,7 +44,7 @@ guest/images/build-images.sh OUT  # firecracker, jailer, vmlinux (Landlock), roo
 (cd cli && npm ci && hull check --types . && hull build -o hull-vm .)
 ```
 
-## Install (system mode)
+## Install (system mode, from source)
 
 ```sh
 sudo packaging/install-system.sh runner/build/linux-x86_64/hull-vm-runner OUT "$USER" trust.json
@@ -174,6 +193,26 @@ root-owned, and only on a host being qualified:
 sudo install -o root -g root -m 0755 runner/tests/qual-dropin.sh /usr/local/lib/hull-vm-qual/
 # sudoers (NOPASSWD): /usr/local/lib/hull-vm-qual/qual-dropin.sh *
 ```
+
+## Release
+
+`.github/workflows/release.yml` builds every bundle from one commit. A tag `vX.Y.Z` must match
+the runner's and the CLI's version, and makes a **draft** release. A manual run builds the same
+files as workflow artifacts, versioned `X.Y.Z-dev.<sha>`.
+
+- Linux bundles are built on GitHub's x86-64 and ARM64 runners. The guest images are rebuilt
+  there and must match `packaging/release/linux-<arch>.sha256`, the qualified sets, or nothing
+  is bundled.
+- The macOS bundle is built on a macOS runner with the ARM64 images from the Linux build.
+  Those images must match `packaging/macos/pinned.sha256`, and so must the pinned `hull`.
+- The publish job writes `install.sh` with the bundles' SHA-256s, lists everything in
+  `SHA256SUMS`, and attests the bundles and `install.sh` with GitHub build provenance. Check one
+  with `gh attestation verify FILE --repo artalis-io/hull-vm`.
+
+A draft is published only after its install path is qualified: on each platform, download the
+draft's files (`gh release download vX.Y.Z`), run `sudo bash install.sh --from . --trust
+WORK/trust.json`, then run the suite under "Qualify" against that install. Record the bundle
+digests and the results in docs/qualification.md.
 
 ## Dev mode (no root, no jailer: not an isolation boundary)
 

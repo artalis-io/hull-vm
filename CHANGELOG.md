@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **One-line install from a release.** Each release carries an `install.sh` that checks the host,
+  downloads the bundle for its platform (Linux x86-64, Linux ARM64, macOS ARM64), refuses it
+  unless its SHA-256 matches, and runs the bundled system install. `--uninstall` removes it
+  again. The release workflow rebuilds the guest images and refuses to bundle any that differ
+  from the qualified digests, and attests the bundles' build provenance (docs/runbook.md,
+  "Install from a release" and "Release").
 - **System mode checks trusted paths** (both platforms). This covers every file the runner runs
   as root or trusts: binaries, images, its own binary, and its configuration. Each must be owned
   by root and not writable by group or others, and so must every directory on the way to it,
