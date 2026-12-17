@@ -183,7 +183,7 @@ directory: `$HULL_STATE_DIR/runner.sock`, by default `~/.local/state/hull-vm/run
 CLI with `HULL_VM_RUNNER=dev`. For runs without a VM (test-only, no isolation) use
 `"backend": "process"` (see `runner/tests/e2e_process.sh`).
 
-## macOS: the `sandbox` provider (not qualified yet)
+## macOS: the `sandbox` provider
 
 On macOS the `vz` backend runs under `"isolation": "sandbox"`
 (docs/backends.md):
@@ -199,7 +199,7 @@ On macOS the `vz` backend runs under `"isolation": "sandbox"`
 `packaging/macos/install-system.sh` creates the pool (below). Without an install, the provider is
 tested with `HV_TARGET=macos-sandbox runner/tests/e2e_kvm.sh`.
 
-## macOS: system install (not qualified yet)
+## macOS: system install (qualified at `77349d1`)
 
 On Apple silicon, as an administrator:
 
