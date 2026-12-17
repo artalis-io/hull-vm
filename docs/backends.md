@@ -129,10 +129,11 @@ The `sandbox` provider (macOS):
    - the control-port stop.
 
    Qualified on a DGX Spark (docs/qualification.md).
-3. **macOS ARM64 (in progress).** The `vz` backend and the `hull-vm-vz` helper (Swift):
+3. **macOS ARM64.** The `vz` backend and the `hull-vm-vz` helper (Swift):
    - the `sandbox` confinement provider (above);
-   - the full acceptance suite passes in dev mode;
-   - a launchd system install (`packaging/macos/`, docs/runbook.md), not yet tested as a
-     whole: not qualified (docs/qualification.md, "Milestone 3").
+   - a launchd system install (`packaging/macos/`, docs/runbook.md).
+
+   Qualified for a single-operator install on an M1 Max with macOS 26.6.2, with the gaps
+   stated there (docs/qualification.md, "Milestone 3").
 4. **Windows 11 x86-64:** Hyper-V / Windows Hypervisor Platform. Keel's IOCP backend for the
    runner, and hvsock for the transport.

@@ -4,7 +4,7 @@
 |---|---|---|
 | 1. Linux x86-64, KVM, Firecracker | **qualified**; regression-qualified again at `f23f697` and `044ccab` | `0896ca9`, `f23f697`, `044ccab` |
 | 2. Linux ARM64, KVM, Firecracker | **qualified** on DGX Spark GB10 with the vendor 7.0 kernel (see "Milestone 2"); re-qualified at `044ccab` | `f23f697`, `044ccab` |
-| 3. macOS ARM64, Virtualization.framework | **in progress**: acceptance with the `sandbox` provider under a root dev runner (63/0/4 at `dfa3ebe`); no system install yet, so not qualified (see "Milestone 3") | |
+| 3. macOS ARM64, Virtualization.framework | **qualified** for a single-operator launchd install on an M1 Max, macOS 26.6.2: 92/0/3 with the confinement checks from inside a helper; the helper's own memory and CPU are not capped (see "Milestone 3") | `057416f` |
 | 4. Windows 11 x86-64 | not started | |
 
 VM qualification means `runner/tests/e2e_kvm.sh` on real KVM hardware, against a system install.
@@ -690,15 +690,16 @@ bound. The lifecycle assertions therefore hold on runs that exercise reuse, not 
 - **Bounds:** the production slot table has `vm.jailer.uid_count` entries (default 1000). The
   proof covers 4 entries for single steps, and 1–2 for the lifecycle, where reuse is forced.
 
-## Milestone 3: macOS ARM64, Virtualization.framework (in progress, not qualified)
+## Milestone 3: macOS ARM64, Virtualization.framework
 
-**Status: not qualified.** The backend runs only as a development runner (`mode: "dev"`,
-`isolation: "none"`).
-- No confinement provider wraps its VMM process yet; a macOS sandbox is the planned one.
-- There is no system-mode install (launchd) yet.
+**Status: QUALIFIED on 2026-12-17, at commit `057416f`**, for a single-operator launchd install
+(`packaging/macos`) on an Apple M1 Max with macOS 26.6.2. The result and its limits are in
+"Qualification run" at the end of this section. The subsections before it record the steps on
+the way, in order.
 
-So these results establish that the runner contract holds on the new backend. They do not
-establish isolation.
+**The first step, below: development mode only** (`mode: "dev"`, `isolation: "none"`): no
+confinement provider and no system install yet. Those results established that the runner
+contract holds on the new backend, not isolation.
 
 **The contract test.** The existing VM interface needed no change for Virtualization.framework:
 
@@ -775,8 +776,8 @@ were clean after the runs.
    system install").
 3. ~~The images~~: the Linux-built arm64 set, verified against `packaging/macos/pinned.sha256`
    at install. They are not built on macOS (decided in #6).
-4. A qualification run on the system install: the acceptance suite passes (66/0/3); the negative
-   confinement checks from inside a helper are not in the suite yet.
+4. ~~A qualification run on the system install~~: done at `057416f`, 92/0/3 with the confinement
+   checks from inside a helper (below, "Qualification run").
 
 The runner changes of this work (`disk_ext4.c` moved out of the Firecracker driver, the shutdown
 order, host and backend selection) need the Linux x86-64 and ARM64 hosts re-qualified before the
@@ -915,10 +916,74 @@ stopped in the image build (a package download got an empty reply from Launchpad
 anything was installed; the rerun from a fresh clone is the result above. CI was green at
 `828acbe`.
 
-**Still open before Milestone 3 is qualified.** The proposal (#6, "Qualification") also requires
-negative confinement checks from inside a helper: it cannot read another run's root or write
-outside its own, cannot fork or open a network socket, and a second run cannot reach the first
-run's vsock sockets. These ran in the step 0 spike only; they are not in the suite yet.
+At this point the proposal's negative confinement checks from inside a helper had run only in the
+step 0 spike. The qualification run below adds them to the suite.
+
+### Qualification run (`057416f`)
+
+The proposal (#6, "Qualification") requires, beyond the acceptance suite, negative checks from
+inside a helper. `runner/tests/confine_probe.c` (`hull-vm-confine-probe`, a test program, never
+installed) does them. With two runs live, `e2e_kvm.sh` starts it through the **installed**
+wrapper, `hull-vm-sandbox`, exactly as the runner starts a helper: the same pool-account drop,
+the same profile (with `HELPER` = the probe), the same limits. It runs as a spare pool account,
+in a root of its own, so it is a second run trying to reach the first.
+
+| | |
+|---|---|
+| Host | MacBook Pro, Apple M1 Max, macOS 26.6.2 |
+| Source | branch `confine-checks` at `057416f` (`main` at `20ccd3c` plus the probe and reproducible macOS builds), a fresh clone from GitHub, built on the Mac; tree clean apart from the build outputs |
+| Installed | `hull-vm-runner` `cd58e15d…`, `hull-vm-vz` `75fd3237…`, `hull-vm-sandbox` `51302ba3…`, `hull` `e955b5a9…`, e2fsprogs `mke2fs` `e95c5a40…` / `debugfs` `07077030…` |
+| CLI, probe | `90ba0ef9…`, `f48fb474…` |
+| Guest images | the arm64 set qualified at `044ccab`, verified against `pinned.sha256` at install |
+| Run | `HV_TARGET=macos-system RESTART=1 CRASH=1 GUEST_EXIT=1 DUP_LABEL=1`, 2026-12-17 |
+| Result | **92 passed, 0 failed, 3 not applicable** |
+
+**The confinement checks (26).** Every live VMM is sandboxed (2 of 2, checked with
+`sandbox_check`). The probe ran as pool uid 7102 (`_hullvm02`), sandboxed, while the runs held
+7100 and 7101. Nothing was left running as 7102 afterwards. The error each denial returned
+shows which layer stopped it:
+
+| Probe | Result |
+|---|---|
+| its own root: write, list, bind `v.sock` (the probes can succeed) | allowed |
+| another run's root: list | denied by the profile (`EPERM`) |
+| another run's root: read `rootfs.ext4`, write a file; its `v.sock`, its `v.sock_1080` (the runner's broker listener) | denied by the pool account's permissions (`EACCES`) |
+| a world-readable host file, `/etc/master.passwd`, writing in `/private/tmp`, the runner's API socket | denied by the profile |
+| a live app's loopback port, outbound TCP and UDP, a TCP listener | denied by the profile |
+| fork | denied by `RLIMIT_NPROC` 1 (`EAGAIN`) |
+| `setuid(0)`, `seteuid(0)`, exec `/bin/sh` | denied |
+
+Where the account's permissions or the process limit stop a probe first, the profile stops it
+too: the same probe under the profile alone (`sandbox-exec`, as the desktop user, against
+listeners in a directory that user owns) was denied on every line above. Unconfined, the same
+probe was allowed on 15 of the 17 (all but `/etc/master.passwd` and regaining root), so the checks do detect a gap.
+
+**The proposal's other items:**
+- socket group and peer credentials, and the crash through launchd: passed, as in the 66/0/3
+  run above;
+- after the duplicate-label refusal, the VM's root is removed (the jail and cgroup check is
+  N/A);
+- the Linux suites: no runner source changed after the JSON fix (`7f73f06`, 77/77 on both
+  hosts, below). `057416f` builds byte-identical Linux runners to that run's (`fbab5060…`,
+  `d1b245bc…`; rebuilt on both hosts), so that result covers this commit.
+
+**Reproducible macOS builds.** The run also found that no two macOS builds of the C binaries
+matched: ld64's debug map records each object's path and modification time. `057416f` links
+with `-oso_prefix` and `ZERO_AR_DATE=1`; the runner, the wrapper and the probe are now
+byte-identical across rebuilds and checkout paths (the digests above came from a fresh clone,
+and match a build in the working tree).
+
+**Not covered, or limited:**
+- the package built by a development Hull: no development Hull build on the Mac (covered on
+  both Linux hosts);
+- the helper's own memory and CPU are not capped (no cgroups); the runner logs this at startup.
+  Guest memory and vCPUs are hard caps, set by the VMM;
+- no per-run network namespace: the profile denies the helper all network access, and the guest
+  has no NIC;
+- the Virtualization XPC service is shared system code outside the sandbox (the same trust as
+  KVM on Linux);
+- one host and one macOS version. The install is for a single operator, with the pool size as
+  the cap on concurrent VMs; it is not resource isolation between mutually untrusted tenants.
 
 ## Fix: re-encoded JSON numbers keep their precision (`7f73f06`)
 
