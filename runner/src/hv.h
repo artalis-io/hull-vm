@@ -322,6 +322,7 @@ typedef struct {
 typedef struct {
     char root[512];                         /* jail root / workdir */
     uid_t uid; gid_t gid; int jailed;       /* the VM's confinement identity */
+    const char *confiner;                   /* the provider that placed it (its name) */
     uint64_t starttime;                     /* with pid: the VMM's identity */
     int proc_port;                          /* process backend: app port */
     char drive_paths[4][512];               /* process backend: drive dirs */

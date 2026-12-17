@@ -50,6 +50,7 @@ static int j_setup(HvConfig *c, HvErr *e)
 static int j_place(const HvConfig *c, HvVm *vm, const char *vmm, HvErr *e)
 {
     vm->be.jailed = 1;
+    vm->be.confiner = "jailer";
     vm->be.uid = (uid_t)(c->vm.jail_uid_base + vm->spec.slot);
     vm->be.gid = (gid_t)(c->vm.jail_uid_base + vm->spec.slot);
     if (snprintf(vm->be.root, sizeof vm->be.root, "%s/%s/%s/root", c->vm.jail_base, vmm,
@@ -294,6 +295,7 @@ static int sb_place(const HvConfig *c, HvVm *vm, const char *vmm, HvErr *e)
 {
     (void)vmm;
     vm->be.jailed = 1;                        /* an identity of its own: files are handed over */
+    vm->be.confiner = "sandbox";
     vm->be.uid = (uid_t)(c->vm.sandbox_uid_base + vm->spec.slot);
     vm->be.gid = (gid_t)vm->be.uid;
     char why[200];
@@ -446,6 +448,7 @@ static int n_place(const HvConfig *c, HvVm *vm, const char *vmm, HvErr *e)
 {
     (void)vmm;
     vm->be.jailed = 0;
+    vm->be.confiner = "none";
     vm->be.uid = getuid();
     vm->be.gid = getgid();
     snprintf(vm->be.root, sizeof vm->be.root, "%s/vms/%s", c->state_dir, vm->spec.run_id);

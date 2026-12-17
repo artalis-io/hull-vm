@@ -344,7 +344,7 @@ static int fc_meta_json(HvVm *vm, ShJsonWriter *w)
     sh_json_write_kv_string(w, "backend", "firecracker");
     sh_json_write_kv_string(w, "run_id", vm->spec.run_id);
     sh_json_write_kv_string(w, "root", vm->be.root);
-    sh_json_write_kv_string(w, "confinement", vm->be.jailed ? "jailer" : "none");
+    sh_json_write_kv_string(w, "confinement", vm->be.confiner ? vm->be.confiner : "none");
     sh_json_write_kv_bool(w, "jailed", vm->be.jailed);
     sh_json_write_kv_int(w, "uid", (int64_t)vm->be.uid);
     sh_json_write_kv_int(w, "pid", vm->pid);

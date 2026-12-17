@@ -238,7 +238,7 @@ static int vz_reap_stale(const HvConfig *c, const ShJsonValue *meta)
     }
     const char *root = hv_json_str(meta, "root"), *id = hv_json_str(meta, "run_id");
     const char *conf = hv_json_str(meta, "confinement");
-    if (id) hv_confiner_named(conf && !strcmp(conf, "sandbox") ? "sandbox" : "none")->remove(c, "vz", root, id);
+    if (id) hv_confiner_named(conf)->remove(c, "vz", root, id);   /* the provider that placed it */
     return killed;
 }
 
@@ -255,7 +255,7 @@ static int vz_meta_json(HvVm *vm, ShJsonWriter *w)
     sh_json_write_kv_string(w, "backend", "vz");
     sh_json_write_kv_string(w, "run_id", vm->spec.run_id);
     sh_json_write_kv_string(w, "root", vm->be.root);
-    sh_json_write_kv_string(w, "confinement", vm->be.jailed ? "sandbox" : "none");
+    sh_json_write_kv_string(w, "confinement", vm->be.confiner ? vm->be.confiner : "none");
     sh_json_write_kv_int(w, "pid", vm->pid);
     sh_json_write_kv_int(w, "starttime", (int64_t)vm->be.starttime);
     return sh_json_write_object_end(w);
