@@ -956,7 +956,7 @@ shows which layer stopped it:
 Where the account's permissions or the process limit stop a probe first, the profile stops it
 too: the same probe under the profile alone (`sandbox-exec`, as the desktop user, against
 listeners in a directory that user owns) was denied on every line above. Unconfined, the same
-probe was allowed on 15 of the 17 (all but `/etc/master.passwd` and regaining root), so the checks do detect a gap.
+probe was allowed on 14 of the 17 (all but `/etc/master.passwd`, `setuid(0)` and `seteuid(0)`), so the checks do detect a gap.
 
 **The proposal's other items:**
 - socket group and peer credentials, and the crash through launchd: passed, as in the 66/0/3
