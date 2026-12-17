@@ -1,0 +1,11 @@
+# The qualified Linux ARM64 image set (docs/qualification.md: the 044ccab
+# baseline, re-qualified at 77349d1; vmlinux and the root filesystems are also
+# the macOS set in packaging/macos/pinned.sha256). release.yml rebuilds it and
+# refuses to publish anything that differs. Update only with a qualification
+# record naming the new digests.
+6f9e08df0a0072e3e7086c51ff434c034d705845e349175a01beb3f9cc025ce3  firecracker
+7ea8f46abdc6f1d1a0b58ce89ce6ca38be8a292a43d7e61cf88275318263c540  jailer
+b634dacec09d4eece8a1ed71269faa94ef6001a1f24eb84da16cf23bae180aad  vmlinux
+49564d1a9b5561633f22820b90cbb054a860cb6152e7656134840e8edfc6956f  rootfs.ext4
+f68ac3bb5049aa2b639bd4230476997f1156ce59812acacdc5d455a24919e160  build-rootfs.ext4
+5759cf618d2108182d5862772053743a22d67aa07ee23cd51ad9b62fba5ef369  hull

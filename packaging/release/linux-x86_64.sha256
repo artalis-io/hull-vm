@@ -1,0 +1,10 @@
+# The qualified Linux x86-64 image set (docs/qualification.md: the 044ccab
+# baseline, re-qualified at 77349d1). release.yml rebuilds it with
+# guest/images/build-images.sh and refuses to publish anything that differs.
+# Update only with a qualification record naming the new digests.
+b33f46cd6d88834cf6a4f8d184f08f219809c636236bffd286d233a60602a2ba  firecracker
+ddadbaa15b5c942271a83b7040ca7259c8ccf92a9e08d44cce0b86fa407ba460  jailer
+8c29c59b43ee4c4f741626f96f91dc9de7c8361ae828b045281f786e2cc142d6  vmlinux
+de2e32d95d14f83ce5a841d23a6f3e8163a2ad7eb2d73e3359c51138cff824f1  rootfs.ext4
+ba0356072df63155d3503fa602085d07e148f2b12005ca9a3787173ede5a7011  build-rootfs.ext4
+af87efaebd4bf283d3d73a42474e6a74eec2dab3876d84ea29c211f8080cfe0e  hull

@@ -1,0 +1,167 @@
+# Release: build every platform's bundle from one commit, check the guest
+# images against the qualified digests, write install.sh with the bundles'
+# SHA-256s, and attest their provenance. A tag v* makes a draft release; it is
+# published by hand after the install path is qualified on that draft
+# (docs/runbook.md "Release"). A manual run builds the same files as workflow
+# artifacts, versioned X.Y.Z-dev.<sha>; so does a pull request that changes
+# the release machinery, packaging or the images (without the attestation).
+name: release
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+  # A change to the release machinery or the images builds every bundle (no release).
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - packaging/**
+      - guest/images/**
+permissions:
+  contents: read
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        name: version (the tag must match the sources)
+        run: |
+          src=$(sed -n 's/^#define HV_VERSION "\(.*\)"/\1/p' runner/src/hv.h)
+          cli=$(sed -n 's/^const VERSION = "\(.*\)";/\1/p' cli/app.ts)
+          [ "$src" = "$cli" ] || { echo "runner $src and CLI $cli disagree"; exit 1; }
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            [ "$GITHUB_REF_NAME" = "v$src" ] || { echo "tag $GITHUB_REF_NAME is not v$src"; exit 1; }
+            v=$src
+          else
+            v=$src-dev.${GITHUB_SHA::7}
+          fi
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+  linux:
+    needs: version
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, arch: x86_64 }
+          - { os: ubuntu-24.04-arm, arch: aarch64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: cli/package-lock.json
+      - uses: ./.github/actions/hull
+      - name: image build tools
+        run: sudo apt-get install -y --no-install-recommends zstd e2fsprogs binutils
+      - name: runner
+        run: make -C runner -j4 HULL=hull && make -C runner test HULL=hull
+      - name: CLI
+        run: cd cli && npm ci --no-audit --no-fund && hull build -o hull-vm . && ./hull-vm --version
+      - name: guest images (checked against the qualified digests when bundled)
+        run: umask 022 && guest/images/build-images.sh "$RUNNER_TEMP/images"
+      - name: bundle
+        run: packaging/release/bundle.sh linux-${{ matrix.arch }} "${{ needs.version.outputs.version }}" dist "$RUNNER_TEMP/images"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bundle-linux-${{ matrix.arch }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+      - if: matrix.arch == 'aarch64'
+        uses: actions/upload-artifact@v4
+        with:
+          name: images-arm64
+          path: |
+            ${{ runner.temp }}/images/vmlinux
+            ${{ runner.temp }}/images/rootfs.ext4
+            ${{ runner.temp }}/images/build-rootfs.ext4
+          if-no-files-found: error
+
+  macos:
+    needs: [version, linux]
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: cli/package-lock.json
+      - uses: ./.github/actions/hull
+      - name: runner, VMM helper, sandbox wrapper
+        run: make -C runner -j4 HULL=hull && make -C runner test HULL=hull
+      - name: CLI
+        run: cd cli && npm ci --no-audit --no-fund && hull build -o hull-vm . && ./hull-vm --version
+      - name: e2fsprogs
+        run: packaging/macos/build-e2fsprogs.sh "$RUNNER_TEMP/e2fs"
+      - name: the arm64 guest images, from the Linux ARM64 build
+        uses: actions/download-artifact@v4
+        with:
+          name: images-arm64
+          path: ${{ runner.temp }}/images
+      - name: bundle (hull is the pinned hull-darwin-arm64, checked by digest)
+        run: packaging/release/bundle.sh darwin-arm64 "${{ needs.version.outputs.version }}" dist "$RUNNER_TEMP/images" "$RUNNER_TEMP/e2fs" "$HOME/.local/bin/hull"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: bundle-darwin-arm64
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: [version, linux, macos]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: bundle-*
+          path: dist
+          merge-multiple: true
+      - name: install.sh and SHA256SUMS
+        env:
+          V: ${{ needs.version.outputs.version }}
+        run: |
+          cd dist
+          args=(-e "s/@VERSION@/$V/g")
+          for p in linux-x86_64 linux-aarch64 darwin-arm64; do
+            f=hull-vm-$V-$p.tar.gz
+            [ -f "$f" ] || { echo "missing $f"; exit 1; }
+            args+=(-e "s/@SHA256_$p@/$(sha256sum "$f" | cut -d' ' -f1)/")
+          done
+          sed "${args[@]}" ../packaging/release/install.sh > install.sh
+          ! grep -n '@[A-Za-z0-9_-]*@' install.sh || { echo "unfilled placeholder"; exit 1; }
+          bash -n install.sh
+          sha256sum -- *.tar.gz install.sh > SHA256SUMS
+          cat SHA256SUMS
+      - if: github.event_name != 'pull_request'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/install.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ needs.version.outputs.version }}
+          path: dist/*
+          if-no-files-found: error
+      - name: draft release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "Hull-VM $GITHUB_REF_NAME" \
+            --notes "Draft: published after the install path is qualified on these files. See CHANGELOG.md." \
+            dist/*
