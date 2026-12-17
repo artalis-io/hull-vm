@@ -1,3 +1,7 @@
+<p align="center">
+  <a href="logo.png"><img src="logo-small.png" alt="Hull-VM" width="200"></a>
+</p>
+
 # Hull-VM
 
 Run a signed Hull app in its own microVM, after you have seen who signed it and what it asks for.
