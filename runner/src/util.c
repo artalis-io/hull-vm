@@ -560,6 +560,8 @@ int hv_check_trusted_path(const char *path, uid_t owner, HvErr *e)
     return trusted_chain(path, real, owner, 1, e);
 }
 
+int hv_drop_for(uid_t uid) { return geteuid() == 0 && uid != 0; }
+
 /* A host-controlled file (config, trust, policy) must not be writable by
  * anyone but root (system mode) or the runner's own user (dev mode). In
  * system mode, neither may any directory on the way to it. */

@@ -40,7 +40,7 @@ int hv_ext4_disk_extract(const HvConfig *c, HvVm *vm, const char *drive, const c
     uid_t xuid;
     gid_t xgid;
     hv_confiner_select(c)->extract_identity(c, vm, &xuid, &xgid);
-    int drop = c->system;
+    int drop = hv_drop_for(xuid);   /* a root dev runner with confinement too */
     char jimg[700], img[700];
     if (snprintf(jimg, sizeof jimg, "%s/%s.ext4", vm->be.root, drive) >= (int)sizeof jimg ||
         snprintf(img, sizeof img, "%s/%s.ext4", scratch, drive) >= (int)sizeof img) {

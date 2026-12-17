@@ -108,6 +108,9 @@ case "$TARGET" in
         ISO=none; SBX_JSON=""
         if [ "$TARGET" = macos-sandbox ]; then
             [ "$(id -u)" = 0 ] || { echo "macos-sandbox runs as root (sudo -H)"; exit 2; }
+            # The runner reads build output as the VM's pool account, which
+            # must reach the state dir under WORK_DIR: search only, no listing.
+            chmod 711 "$W"
             SANDBOX_BIN=${SANDBOX_BIN:?set SANDBOX_BIN}; POOL_UID=${POOL_UID:?set POOL_UID}; POOL_COUNT=${POOL_COUNT:?set POOL_COUNT}
             # The VM roots: a root-owned base the pool accounts can traverse
             # (WORK_DIR is 0700), created by the runner (0711).

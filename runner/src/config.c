@@ -522,6 +522,26 @@ int hv_config_preflight(HvConfig *c, HvErr *e)
             return -1;
         }
     }
+    /* A root dev runner whose VMs run as their own accounts (jailer, sandbox)
+     * reads guest output as those accounts, as system mode does: they must
+     * be able to reach the state directory (created 0711), so every existing
+     * directory above it must be searchable by others. */
+    if (!c->system && geteuid() == 0 && strcmp(c->vm.isolation, "none") != 0) {
+        char d[sizeof c->state_dir];
+        snprintf(d, sizeof d, "%s", c->state_dir);
+        for (char *sl = strrchr(d, '/'); sl; sl = strrchr(d, '/')) {
+            *sl = 0;
+            struct stat st;
+            const char *dir = d[0] ? d : "/";
+            if (stat(dir, &st) == 0 && !(st.st_mode & S_IXOTH)) {
+                hv_err_set(e, HV_USAGE, "state_dir", "a root dev runner with vm.isolation \"%s\" "
+                           "reads guest output as the VM's account: %s must be searchable by "
+                           "others (chmod o+x), or use isolation \"none\"", c->vm.isolation, dir);
+                return -1;
+            }
+            if (!d[0]) break;
+        }
+    }
     /* System mode: root runs these binaries and boots these images. Each, and
      * every directory on the way to it (before and after resolving links),
      * must be root's and not writable by group or others: otherwise whoever

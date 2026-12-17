@@ -1533,7 +1533,7 @@ static void build_extract_work(void *ud)
         return;
     char rp[900];
     snprintf(rp, sizeof rp, "%s/result.json", out);
-    int xdrop = m->c->system && xuid != geteuid();
+    int xdrop = hv_drop_for(xuid);
     /* Guest text: parsed by the sealed parse worker as the extracting uid;
      * only its re-encoded summary reaches root and the reply. */
     {
@@ -1574,7 +1574,7 @@ static void build_extract_work(void *ud)
     snprintf(pkg, sizeof pkg, "%s", out);
     snprintf(built, sizeof built, "%s/built", b->dir);
     /* The stage worker reads guest output as that uid too. */
-    if (hv_copy_in(m->c, pkg, 0, built, xuid, xgid, m->c->system && xuid != geteuid(), NULL,
+    if (hv_copy_in(m->c, pkg, 0, built, xuid, xgid, xdrop, NULL,
                    &b->built, e) != 0)
         return;
     if (hv_files_find(&b->built, "app") < 0) {
