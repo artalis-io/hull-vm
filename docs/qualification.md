@@ -4,7 +4,7 @@
 |---|---|---|
 | 1. Linux x86-64, KVM, Firecracker | **qualified**; regression-qualified again at `f23f697` and `044ccab` | `0896ca9`, `f23f697`, `044ccab` |
 | 2. Linux ARM64, KVM, Firecracker | **qualified** on DGX Spark GB10 with the vendor 7.0 kernel (see "Milestone 2"); re-qualified at `044ccab` | `f23f697`, `044ccab` |
-| 3. macOS ARM64, Virtualization.framework | **requires remediation and re-qualification**: qualified at `057416f` for a single-operator launchd install on an M1 Max, macOS 26.6.2 (92/0/3), then affected by a High finding of the 2026-12-17 audit (under private review; see "Milestone 3") | `057416f` (superseded) |
+| 3. macOS ARM64, Virtualization.framework | **qualified** for a single-operator launchd install on an M1 Max, macOS 26.6.2: re-qualified at `77349d1` after the 2026-12-17 audit (fresh install and upgrade, 103/0/3 each; see "Milestone 3"). The install at `057416f` is superseded and must be upgraded | `77349d1` (`057416f` superseded) |
 | 4. Windows 11 x86-64 | not started | |
 
 VM qualification means `runner/tests/e2e_kvm.sh` on real KVM hardware, against a system install.
@@ -692,20 +692,14 @@ bound. The lifecycle assertions therefore hold on runs that exercise reuse, not 
 
 ## Milestone 3: macOS ARM64, Virtualization.framework
 
-**Status: REQUIRES REMEDIATION AND RE-QUALIFICATION.** It was qualified on 2026-12-17 at
-commit `057416f` for a single-operator launchd install (`packaging/macos`) on an Apple M1 Max
-with macOS 26.6.2. The C audit of the same day (`docs/audits/2026-12-17-c-audit.md`, H1) then
-found a High issue that affects that install. Its details are withheld while it is under private
-review. Until a fixed candidate is qualified, do not rely on the existing macOS system install as
-qualified. The re-qualification covers:
-- a fresh install of the fixed candidate;
-- an upgrade from the existing layout;
-- the new negative tests;
-- macOS system acceptance;
-- both Linux KVM suites, because the fix touches shared runner code.
-
-The earlier result and its limits are in "Qualification run" at the end of this section. The
-subsections before it record the steps on the way, in order.
+**Status: QUALIFIED at `77349d1`** for a single-operator launchd install (`packaging/macos`)
+on an Apple M1 Max with macOS 26.6.2. It was first qualified at `057416f`. The C audit of
+2026-12-17 (`docs/audits/2026-12-17-c-audit.md`, H1) then found that root ran binaries from
+`/usr/local/lib/hull-vm`, whose parent directory a non-root user could change on that host, so
+that install is superseded: upgrade it with the installer at `77349d1` or later. The fix, the
+re-qualification (a fresh install, an upgrade from the old layout, the new negative tests, and
+both Linux KVM suites) and its limits are in "Re-qualification at `77349d1`" at the end of this
+section. The subsections before it record the steps on the way, in order.
 
 **Sanitizers on macOS:** blocked. The ASan runtime of the installed Command Line Tools deadlocks
 during its own start-up on macOS 26.6.2, before any test code runs, so `make -C runner asan`
@@ -999,6 +993,71 @@ and match a build in the working tree).
   KVM on Linux);
 - one host and one macOS version. The install is for a single operator, with the pool size as
   the cap on concurrent VMs; it is not resource isolation between mutually untrusted tenants.
+
+### Re-qualification at `77349d1`
+
+**The fix** (branch `trusted-paths`, on top of the audit at `aa961d3`; one commit per finding):
+
+| Finding | Commit | Change |
+|---|---|---|
+| H1 / G22 (high) | `1f4eb6f` | The macOS install moves to `/Library/Hull-VM`; the installer removes `/usr/local/lib/hull-vm` and checks that the launchd job and `/etc/hull-vm` no longer refer to it. In system mode, on both platforms, the runner refuses to start (`insecure_path`) unless every executable, image and configuration file it uses, its own binary included, and every directory on the way to each (before and after resolving links) is root-owned and not writable by group or others. `hull-vm-sandbox` checks its helper the same way. |
+| L1 | `dd50a06` | A root dev runner with confinement reads guest output as the VM's account. |
+| M1 / G20 | `d7839ea` | A VM's root is renamed into a root-only `.trash` and removed on a worker; teardown and slot release keep their order. |
+| G21 | `dbf54a0` | The recovery record names the provider that placed the VM. |
+| L3 | `1be865e` | Truncation checks in the `vz` driver. |
+| | `77349d1` | The unit test's assertions that need a root-only checkout run only in one. |
+
+**macOS.** Built on the Mac from a clean clone of `77349d1`; `make test` passed (6 + 2 + 25).
+Both runs used `HV_TARGET=macos-system RESTART=1 CRASH=1 GUEST_EXIT=1 DUP_LABEL=1` against the
+installed files:
+
+| | |
+|---|---|
+| Host | MacBook Pro, Apple M1 Max, macOS 26.6.2 |
+| Installed | `hull-vm-runner` `8668a4d4…`, `hull-vm-vz` `75fd3237…` (unchanged), `hull-vm-sandbox` `80dcb1d6…`, `hull` `e955b5a9…`, e2fsprogs `mke2fs` `e95c5a40…` / `debugfs` `07077030…`, all under `/Library/Hull-VM` (root:wheel 0755 on every directory) |
+| CLI, probe | `5f46976a…`, `f48fb474…` |
+| Guest images | the arm64 set qualified at `044ccab`, verified against `pinned.sha256` at install |
+| Upgrade | the old layout installed from `aa961d3` (its build reproduced the `057416f` digests), then the `77349d1` installer run over it: **103 passed, 0 failed, 3 not applicable**. Afterwards `/usr/local/lib/hull-vm` was gone, and the launchd plist, `launchctl print` and `/etc/hull-vm` named only `/Library/Hull-VM` |
+| Fresh install | uninstalled, then installed from scratch: **103 passed, 0 failed, 3 not applicable** (2026-12-17) |
+
+The 103 are the 92 of the `057416f` run plus 11 new checks:
+- **Trusted paths (8):** the installed runner checks a configuration whose verifier (`hull`) sits
+  in each place below (`check-config`, `qual-dropin.sh trusted-paths`). It accepts the control (a
+  root-only directory) and refuses, naming the culprit: a group-writable directory; a
+  world-writable sticky directory, as `/tmp`; a directory a non-root user owns; the binary itself
+  group-writable; a root-only path that links into a group-writable directory; the configuration
+  file in a group-writable directory. The eighth check confirms all 7 cases ran.
+- **The wrapper as a backstop (2):** the installed `hull-vm-sandbox` refuses a helper in a
+  group-writable directory and one reached through a link into it (exit 125, nothing run).
+- **Deferred removal (1):** after teardown, `.trash` is root:700 and empty.
+
+The 3 not applicable are those of the `057416f` run (per-VM cgroups, the jail and cgroup check
+after the duplicate-label refusal, the systemd crash variants).
+
+**Linux.** The trusted-path check is shared code, so both hosts ran the full suite
+(`RESTART=1 CRASH=1 REAPER=1 GUEST_EXIT=1 DUP_LABEL=1 HULL_DEV=1`) from fresh clones of
+`77349d1`, under the default umask (0002):
+
+| | x86-64 (core-1) | ARM64 (spark-3eb0) |
+|---|---|---|
+| Kernel | 7.2.15 | 7.0.0-1024-nvidia |
+| runner | `f5b7202a…` | `e20df144…` |
+| CLI | `1e7807ce…` (unchanged) | `860780ea…` (unchanged) |
+| Images | the 044ccab baseline (`rootfs.ext4` `de2e32d9…`) | the 044ccab baseline (`rootfs.ext4` `49564d1a…`) |
+| Firecracker | v1.18.0 | v1.18.0 |
+| `make test` | 6 + 2 + 25 | 6 + 2 + 25 |
+| KVM suite | **85 passed, 0 failed** | **85 passed, 0 failed** |
+| `e2e_process.sh` | 42/42 | 42/42 |
+
+The 85 are the earlier 77 plus the 8 trusted-path checks above, through `sudo -n` and the
+root-owned `qual-dropin.sh`. The installed files and the qualification helpers matched the clones
+byte for byte, and both trees were clean before and after the runs.
+
+**Not covered, or limited:** as at `057416f` ("Qualification run", above), and:
+- **ASan on macOS:** blocked by the start-up hang (above); the Linux ASan + UBSan results stand;
+- C audit L2 (the helper's `sysctl-read`) is open, pending a spike;
+- the trusted-path check runs at startup; a directory made unsafe while the runner runs is
+  caught at the next start, not before.
 
 ## Fix: re-encoded JSON numbers keep their precision (`7f73f06`)
 

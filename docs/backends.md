@@ -133,8 +133,8 @@ The `sandbox` provider (macOS):
    - the `sandbox` confinement provider (above);
    - a launchd system install (`packaging/macos/`, docs/runbook.md).
 
-   Qualified at `057416f` for a single-operator install on an M1 Max with macOS 26.6.2, then
-   marked as requiring remediation and re-qualification after the 2026-12-17 audit
-   (docs/qualification.md, "Milestone 3").
+   Qualified at `77349d1` for a single-operator install on an M1 Max with macOS 26.6.2
+   (docs/qualification.md, "Milestone 3"). The install moved to `/Library/Hull-VM` after the
+   2026-12-17 audit; installs from `057416f` are superseded.
 4. **Windows 11 x86-64:** Hyper-V / Windows Hypervisor Platform. Keel's IOCP backend for the
    runner, and hvsock for the transport.
