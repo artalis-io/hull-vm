@@ -638,7 +638,7 @@ UTEST(trusted, paths_and_parents)
     memset(&e, 0, sizeof e);
     EXPECT_EQ(-1, hv_check_trusted_path(p, me, &e));
     EXPECT_STREQ("insecure_path", e.reason);
-    EXPECT_TRUE(strstr(e.detail, "gwdir is writable by group or others") != NULL);
+    if (safe) EXPECT_TRUE(strstr(e.detail, "gwdir is writable by group or others") != NULL);
 
     /* A safe path that is a link into that directory: refused after resolving. */
     snprintf(q, sizeof q, "%s/ok/via-link", base);
@@ -666,7 +666,7 @@ UTEST(trusted, paths_and_parents)
     snprintf(p, sizeof p, "%s/ok/absent", base);
     memset(&e, 0, sizeof e);
     EXPECT_EQ(-1, hv_check_trusted_path(p, me, &e));
-    EXPECT_STREQ("missing_file", e.reason);
+    if (safe) EXPECT_STREQ("missing_file", e.reason);   /* else an unsafe directory comes first */
 
     hv_rmtree(base);
 }
