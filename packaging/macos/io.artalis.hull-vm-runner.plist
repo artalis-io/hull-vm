@@ -22,7 +22,7 @@
     <string>io.artalis.hull-vm-runner</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/usr/local/lib/hull-vm/hull-vm-runner</string>
+        <string>/Library/Hull-VM/hull-vm-runner</string>
         <string>--config</string>
         <string>/etc/hull-vm/runner.json</string>
         <string>serve</string>

@@ -7,7 +7,7 @@
 # Unprivileged. Downloads E2FSPROGS_URL, checks it against E2FSPROGS_SHA256,
 # builds it in a temporary directory and writes OUT_DIR/sbin/{mke2fs,
 # mkfs.ext4,debugfs} and OUT_DIR/SHA256SUMS. install-system.sh copies them to
-# /usr/local/lib/hull-vm/e2fsprogs. Nothing outside OUT_DIR is changed.
+# /Library/Hull-VM/e2fsprogs. Nothing outside OUT_DIR is changed.
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
 set -euo pipefail

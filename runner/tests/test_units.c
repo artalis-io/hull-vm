@@ -580,4 +580,95 @@ UTEST(slots, release_waits_for_the_vmm)
     ASSERT_EQ(3, s); ASSERT_EQ(1, t[3]);
 }
 
+/* hv_check_trusted_path, with the test's own uid as the allowed owner. The
+ * positive cases need a checkout whose directories are safe for this uid;
+ * when they are not (a group-writable home, say), only the refusals run. */
+static void mkfile(const char *p, mode_t m)
+{
+    FILE *f = fopen(p, "w");
+    if (f) {
+        fputs("x", f);
+        fclose(f);
+    }
+    chmod(p, m);
+}
+
+UTEST(trusted, paths_and_parents)
+{
+    char cwd[1024], base[1200], p[1400], q[1400];
+    ASSERT_TRUE(getcwd(cwd, sizeof cwd) != NULL);
+    snprintf(base, sizeof base, "%s/build/trusted.XXXXXX", cwd);
+    ASSERT_TRUE(mkdtemp(base) != NULL);
+    ASSERT_EQ(0, chmod(base, 0755));
+    uid_t me = getuid();
+    HvErr e = {0};
+    snprintf(p, sizeof p, "%s/Makefile", cwd);         /* a file in the checkout */
+    int safe = hv_check_trusted_path(p, me, &e) == 0;
+    memset(&e, 0, sizeof e);
+
+    snprintf(p, sizeof p, "%s/ok", base);
+    mkdir(p, 0755);
+    chmod(p, 0755);
+    snprintf(p, sizeof p, "%s/ok/bin", base);
+    mkfile(p, 0755);
+    snprintf(q, sizeof q, "%s/okdir", base);           /* a link to a safe directory */
+    ASSERT_EQ(0, symlink("ok", q));
+    if (safe) {
+        snprintf(p, sizeof p, "%s/ok/bin", base);
+        EXPECT_EQ(0, hv_check_trusted_path(p, me, &e));
+        snprintf(p, sizeof p, "%s/okdir/bin", base);
+        EXPECT_EQ(0, hv_check_trusted_path(p, me, &e));
+    } else {
+        printf("# trusted: %s is not safe for this uid: refusals only\n", cwd);
+    }
+
+    /* The file itself group-writable. */
+    snprintf(p, sizeof p, "%s/ok/gw", base);
+    mkfile(p, 0775);
+    memset(&e, 0, sizeof e);
+    EXPECT_EQ(-1, hv_check_trusted_path(p, me, &e));
+    EXPECT_STREQ("insecure_path", e.reason);
+
+    /* A group-writable parent directory. */
+    snprintf(p, sizeof p, "%s/gwdir", base);
+    mkdir(p, 0775);
+    chmod(p, 0775);
+    snprintf(p, sizeof p, "%s/gwdir/bin", base);
+    mkfile(p, 0755);
+    memset(&e, 0, sizeof e);
+    EXPECT_EQ(-1, hv_check_trusted_path(p, me, &e));
+    EXPECT_STREQ("insecure_path", e.reason);
+    EXPECT_TRUE(strstr(e.detail, "gwdir is writable by group or others") != NULL);
+
+    /* A safe path that is a link into that directory: refused after resolving. */
+    snprintf(q, sizeof q, "%s/ok/via-link", base);
+    snprintf(p, sizeof p, "%s/gwdir/bin", base);
+    ASSERT_EQ(0, symlink(p, q));
+    memset(&e, 0, sizeof e);
+    EXPECT_EQ(-1, hv_check_trusted_path(q, me, &e));
+    EXPECT_STREQ("insecure_path", e.reason);
+
+    /* A world-writable sticky parent (/tmp) is no better. */
+    char t[] = "/tmp/hvtrust.XXXXXX";
+    ASSERT_TRUE(mkdtemp(t) != NULL);
+    chmod(t, 0755);
+    snprintf(p, sizeof p, "%s/bin", t);
+    mkfile(p, 0755);
+    memset(&e, 0, sizeof e);
+    EXPECT_EQ(-1, hv_check_trusted_path(p, me, &e));
+    EXPECT_STREQ("insecure_path", e.reason);
+    unlink(p);
+    rmdir(t);
+
+    /* Not absolute; missing. */
+    memset(&e, 0, sizeof e);
+    EXPECT_EQ(-1, hv_check_trusted_path("relative/bin", me, &e));
+    snprintf(p, sizeof p, "%s/ok/absent", base);
+    memset(&e, 0, sizeof e);
+    EXPECT_EQ(-1, hv_check_trusted_path(p, me, &e));
+    EXPECT_STREQ("missing_file", e.reason);
+
+    hv_rmtree(base);
+}
+
 UTEST_MAIN();

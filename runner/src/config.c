@@ -125,6 +125,10 @@ static int get_bool(const ShJsonValue *o, const char *k, int *dst, HvErr *e)
     return 0;
 }
 
+/* The macOS system install's binaries (packaging/macos/install-system.sh):
+ * every directory on the way is root's. */
+#define HV_MACOS_LIB "/Library/Hull-VM"
+
 static void defaults(HvConfig *c)
 {
     memset(c, 0, sizeof *c);
@@ -134,11 +138,15 @@ static void defaults(HvConfig *c)
     CPY(c->socket_group, "hull-vm");
     CPY(c->trust_file, "/etc/hull-vm/trust.json");
     CPY(c->policy_file, "/etc/hull-vm/policy.json");
+#if defined(__APPLE__)
+    CPY(c->hull, HV_MACOS_LIB "/hull");   /* /usr/local/lib is often an admin user's */
+#else
     CPY(c->hull, "/usr/local/lib/hull-vm/hull");
+#endif
     CPY(c->helper_user, "nobody");
     CPY(c->vm.backend, "firecracker");
     CPY(c->vm.firecracker, "/usr/local/lib/hull-vm/firecracker");
-    CPY(c->vm.vz, "/usr/local/lib/hull-vm/hull-vm-vz");
+    CPY(c->vm.vz, HV_MACOS_LIB "/hull-vm-vz");
     CPY(c->vm.jailer, "/usr/local/lib/hull-vm/jailer");
     CPY(c->vm.kernel, "/var/lib/hull-vm/images/vmlinux");
     CPY(c->vm.rootfs, "/var/lib/hull-vm/images/rootfs.ext4");
@@ -149,7 +157,7 @@ static void defaults(HvConfig *c)
     CPY(c->vm.debugfs, "/usr/sbin/debugfs");
     c->vm.jail_uid_base = 64000;
     c->vm.jail_uid_count = 1000;
-    CPY(c->vm.sandbox_wrapper, "/usr/local/lib/hull-vm/hull-vm-sandbox");
+    CPY(c->vm.sandbox_wrapper, HV_MACOS_LIB "/hull-vm-sandbox");
     CPY(c->vm.sandbox_base, "/var/lib/hull-vm/sandbox");
     c->vm.sandbox_uid_base = 7100;      /* the installer's pool: _hullvm00.., one per VM */
     c->vm.sandbox_uid_count = 16;
@@ -513,6 +521,16 @@ int hv_config_preflight(HvConfig *c, HvErr *e)
             hv_err_set(e, HV_DEPENDENCY, "missing_dependency", "not found: %s", need[i]);
             return -1;
         }
+    }
+    /* System mode: root runs these binaries and boots these images. Each, and
+     * every directory on the way to it (before and after resolving links),
+     * must be root's and not writable by group or others: otherwise whoever
+     * can write there can replace what root runs. This runner's own binary
+     * too (it re-executes itself for its workers). */
+    if (c->system) {
+        for (size_t i = 0; i < sizeof need / sizeof need[0]; i++)
+            if (need[i] && hv_check_trusted_path(need[i], 0, e) != 0) return -1;
+        if (hv_check_trusted_path(c->exe, 0, e) != 0) return -1;
     }
     if (access(c->hull, X_OK) != 0) {
         hv_err_set(e, HV_DEPENDENCY, "missing_hull", "the verifier is not executable: %s", c->hull);

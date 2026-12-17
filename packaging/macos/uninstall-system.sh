@@ -2,7 +2,8 @@
 # uninstall-system.sh - undo packaging/macos/install-system.sh. Stops the runner
 # (which ends every run and grant), ends the pool accounts' launchd user domains
 # and anything left running as them, deletes the pool accounts and the group,
-# and removes the runner's files, state, VM roots and log.
+# and removes the runner's files (both /Library/Hull-VM and the earlier
+# /usr/local/lib/hull-vm), state, VM roots and log.
 # usage: sudo packaging/macos/uninstall-system.sh
 # The pool range is read from /etc/hull-vm/runner.json; only accounts that are
 # exactly pool accounts (_hullvm*, shell /usr/bin/false, gid = uid) are deleted.
@@ -26,6 +27,6 @@ for i in $(seq 0 $((count - 1))); do
     pkill -9 -U "$u" 2>/dev/null
     dscl . -delete "/Users/$n"
 done
-rm -rf /usr/local/lib/hull-vm /var/lib/hull-vm /etc/hull-vm /var/run/hull-vm /var/log/hull-vm
+rm -rf /Library/Hull-VM /usr/local/lib/hull-vm /var/lib/hull-vm /etc/hull-vm /var/run/hull-vm /var/log/hull-vm
 dscl . -read /Groups/hull-vm >/dev/null 2>&1 && dseditgroup -o delete hull-vm
 echo "removed"

@@ -28,6 +28,13 @@ TRUST=${4:-}
 here=$(cd "$(dirname "$0")" && pwd -P)
 
 ( cd "$IMG" && sha256sum -c --quiet SHA256SUMS ) || { echo "images do not match their SHA256SUMS"; exit 10; }
+# Root runs and boots what is installed here: every directory on the way must
+# be root's and not writable by group or others (the runner refuses to start
+# otherwise; checking first changes nothing on a host where it would fail).
+for d in / /usr /usr/local /usr/local/lib /var /var/lib /etc; do
+    read -r o m < <(stat -L -c '%u %a' "$d") || { echo "cannot stat $d"; exit 10; }
+    [ "$o" = 0 ] && [ $((8#$m & 8#022)) = 0 ] || { echo "$d must be root's and not writable by group or others"; exit 10; }
+done
 getent group hull-vm >/dev/null || groupadd --system hull-vm
 [ -n "$USR" ] && usermod -aG hull-vm "$USR"
 

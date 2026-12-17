@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **System mode checks trusted paths** (both platforms). This covers every file the runner runs
+  as root or trusts: binaries, images, its own binary, and its configuration. Each must be owned
+  by root and not writable by group or others, and so must every directory on the way to it,
+  before and after resolving links. Otherwise the runner refuses to start (`insecure_path`).
+  `hull-vm-sandbox` applies the same check to its helper.
+- **macOS system install moves to `/Library/Hull-VM`.** Re-running
+  `packaging/macos/install-system.sh` upgrades an install from `/usr/local/lib/hull-vm`. It
+  installs to the new place, removes the old directory, and checks that the launchd job and the
+  configuration no longer refer to it.
+
 - **macOS `sandbox` confinement provider** (`vm.isolation "sandbox"`, merged at `143b239`): each
   VM's `hull-vm-vz` runs as a pool role account under a deny-by-default sandbox profile,
   applied by the `hull-vm-sandbox` wrapper (docs/backends.md).

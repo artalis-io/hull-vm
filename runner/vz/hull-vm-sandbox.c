@@ -9,8 +9,11 @@
  * not succeed ends it with status 125 before HELPER is executed.
  *   1. Started as root. U is a pool account (_hullvm*, shell /usr/bin/false,
  *      primary gid U = G), not 0. ROOT is an absolute directory (not a
- *      symlink) owned by U:G with mode 0700. HELPER is an absolute, root-owned
- *      file that is not group- or world-writable.
+ *      symlink) owned by U:G with mode 0700. HELPER is a canonical absolute
+ *      path (no links) to a root-owned regular file, and it and every
+ *      directory on the way to it are root's and not group- or
+ *      world-writable (the runner checks this at start-up too; this is the
+ *      backstop).
  *   2. setgroups(0), setgid(G), setuid(U); root cannot be regained.
  *   3. The profile below, with RUN_ROOT = ROOT and HELPER = HELPER; checked
  *      in effect.
@@ -84,6 +87,33 @@ static void die(const char *fmt, ...)
     _exit(125);
 }
 
+/* HELPER: canonical, and it and every directory on the way to it root's,
+ * not writable by group or others. Returns NULL, or what is wrong. */
+static const char *helper_unsafe(const char *helper)
+{
+    static char why[PATH_MAX + 96];
+    char real[PATH_MAX], buf[PATH_MAX];
+    if (helper[0] != '/' || !realpath(helper, real) || strcmp(real, helper))
+        return "must be a canonical absolute path (no links)";
+    size_t n = strlen(helper);
+    struct stat st;
+    for (size_t i = 0; i <= n; i++) {
+        if (i < n && helper[i] != '/') continue;
+        if (i == 0) memcpy(buf, "/", 2);
+        else {
+            memcpy(buf, helper, i);
+            buf[i] = 0;
+        }
+        if (lstat(buf, &st) != 0 || st.st_uid != 0 || (st.st_mode & (S_IWGRP | S_IWOTH)) ||
+            (i < n ? !S_ISDIR(st.st_mode) : !S_ISREG(st.st_mode))) {
+            snprintf(why, sizeof why, "%s is not %s owned by root and not group- or world-writable",
+                     buf, i < n ? "a directory" : "a regular file");
+            return why;
+        }
+    }
+    return NULL;
+}
+
 static unsigned long num(const char *s, const char *what)
 {
     char *end;
@@ -120,9 +150,8 @@ int main(int argc, char **argv)
     if (root[0] != '/' || strstr(root, "/..") || lstat(root, &st) != 0 || !S_ISDIR(st.st_mode) ||
         st.st_uid != uid || st.st_gid != gid || (st.st_mode & 07777) != 0700)
         die("%s must be a directory owned by %u:%u, mode 0700", root, (unsigned)uid, (unsigned)gid);
-    if (helper[0] != '/' || stat(helper, &st) != 0 || !S_ISREG(st.st_mode) || st.st_uid != 0 ||
-        (st.st_mode & (S_IWGRP | S_IWOTH)))
-        die("%s must be a root-owned file, not group- or world-writable", helper);
+    const char *why = helper_unsafe(helper);
+    if (why) die("helper %s: %s", helper, why);
 
     /* 2. Drop. */
     if (setgroups(0, NULL) != 0) die("setgroups: %s", strerror(errno));

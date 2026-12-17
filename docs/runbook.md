@@ -71,6 +71,21 @@ Version 0.1 used flat keys: `vm.firecracker` and `vm.jailer` as paths, `jail_bas
 startup warning ("deprecated configuration keys"). The key-by-key migration table is in
 `CHANGELOG.md` ("Upgrading from 0.1").
 
+**Trusted paths (system mode).** The runner runs some files as root and trusts others:
+- the VMM, jailer or sandbox wrapper;
+- `mkfs.ext4` and `debugfs`;
+- the verifier (`hull`);
+- the kernel and root file system images;
+- its own binary;
+- `runner.json`, `trust.json` and `policy.json`.
+
+It refuses to start (`insecure_path`) unless each of these files and every directory on the way
+to it are owned by root and not writable by group or others. This holds both for the path as
+configured and for where its links resolve. A sticky bit does not make a directory safe.
+
+`check-config` reports the first path that fails. The Linux installer checks its own parent
+directories before changing anything.
+
 `vm.jailer.args` takes only `--cgroup-version`, `--cgroup`, `--resource-limit` and `--netns`.
 The runner sets the jailer's other flags itself and watches the pid it forked.
 
@@ -178,7 +193,8 @@ On macOS the `vz` backend runs under `"isolation": "sandbox"`
   most VMs at once);
 - a pool of hidden role accounts, one per uid in that range: name `_hullvm*`, shell
   `/usr/bin/false`, primary gid = uid. The runner refuses to start without them;
-- `hull-vm-vz` and `hull-vm-sandbox` root-owned, and not group- or world-writable.
+- `hull-vm-vz` and `hull-vm-sandbox` root-owned, and not group- or world-writable, in
+  directories that are all root's and not group- or world-writable (see "Trusted paths").
 
 `packaging/macos/install-system.sh` creates the pool (below). Without an install, the provider is
 tested with `HV_TARGET=macos-sandbox runner/tests/e2e_kvm.sh`.
@@ -201,6 +217,11 @@ sudo packaging/macos/install-system.sh runner/build/darwin-arm64 IMAGES E2FS HUL
 - `POOL_COUNT` (default 4) sets the number of pool accounts, which is the most VMs at once. Pool
   uids start at `POOL_UID` (default 7100), and each must be free. `VCPUS` and `MEM_MIB` (default
   1 and 512) cap each guest.
+
+The binaries go to `/Library/Hull-VM/`. An earlier install put them in `/usr/local/lib/hull-vm`,
+which is often owned by an administrator rather than root. Running the installer again upgrades
+it: it stops the job, installs to `/Library/Hull-VM`, removes the old directory, and checks that
+neither the job nor `/etc/hull-vm` still refers to it.
 
 The runner is the LaunchDaemon `io.artalis.hull-vm-runner`:
 - it listens on `/private/var/lib/hull-vm/run/runner.sock`, and the CLI tries both paths. macOS

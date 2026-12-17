@@ -86,6 +86,10 @@ double hv_wall(void);                   /* wall clock seconds, for display only 
 int  hv_set_nonblock(int fd);
 int  hv_set_cloexec(int fd);
 int  hv_check_host_file(const char *path, int system, HvErr *e);
+/* A file root runs or trusts (binary, image, config): it and every directory
+ * on the way to it, before and after resolving links, owned by root (or by
+ * `owner`) and not writable by group or others. 0, or -1 with insecure_path. */
+int  hv_check_trusted_path(const char *path, uid_t owner, HvErr *e);
 
 /* JSON helpers. A writer appends to an HvBuf. */
 typedef struct {

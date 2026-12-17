@@ -25,13 +25,17 @@
 #   group hull-vm (+ USER)                   who may talk to the runner
 #   users _hullvm00.._hullvmNN (uids POOL_UID..): hidden role accounts, no shell,
 #                                            no password, home /var/empty, no group record
-#   /usr/local/lib/hull-vm/                  runner, hull-vm-vz, hull-vm-sandbox, hull,
-#                                            e2fsprogs/ (root, 0755)
+#   /Library/Hull-VM/                        runner, hull-vm-vz, hull-vm-sandbox, hull,
+#                                            e2fsprogs/ (root, 0755; every directory on
+#                                            the way is root's: checked first)
 #   /var/lib/hull-vm/images/                 vmlinux, rootfs.ext4, build-rootfs.ext4 (root, 0444)
 #   /var/lib/hull-vm/                        state and VM roots (0711)
 #   /var/log/hull-vm/runner.log              the runner's log (root, 0700 directory)
 #   /etc/hull-vm/{runner,trust,policy}.json  root-owned, 0644
 #   /Library/LaunchDaemons/io.artalis.hull-vm-runner.plist, loaded and started
+# Upgrade: an install of the earlier layout (binaries in /usr/local/lib/hull-vm,
+# a directory often writable by an admin user) is stopped, replaced, and that
+# directory removed; the script then checks that nothing refers to it.
 # Undo with packaging/macos/uninstall-system.sh.
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
@@ -45,7 +49,8 @@ TRUST=${6:-}
 POOL_UID=${POOL_UID:-7100}; POOL_COUNT=${POOL_COUNT:-4}
 VCPUS=${VCPUS:-1}; MEM_MIB=${MEM_MIB:-512}
 here=$(cd "$(dirname "$0")" && pwd -P)
-LIB=/usr/local/lib/hull-vm
+LIB=/Library/Hull-VM
+OLD_LIB=/usr/local/lib/hull-vm      # the earlier layout
 LABEL=io.artalis.hull-vm-runner
 PLIST=/Library/LaunchDaemons/$LABEL.plist
 die() { echo "install-system: $*" >&2; exit 10; }
@@ -68,6 +73,13 @@ codesign -d --entitlements - "$BIN/hull-vm-vz" 2>/dev/null | grep -q com.apple.s
 "$E2FS/sbin/mke2fs" -V 2>&1 | grep -q '^mke2fs 1\.47\.4 ' || die "$E2FS is not the pinned e2fsprogs 1.47.4"
 [ -z "$TRUST" ] || [ -f "$TRUST" ] || die "$TRUST is missing"
 [ -z "$USR" ] || id "$USR" >/dev/null 2>&1 || die "no user $USR"
+# Root runs what is installed under $LIB: every directory on the way must be
+# root's and not writable by group or others (the runner refuses to start
+# otherwise). /Library is, on a stock macOS.
+safe_dir() { local o m; o=$(stat -f %u "$1") && m=$(stat -f %Lp "$1") || return 1
+    [ "$o" = 0 ] && [ $((8#$m & 8#022)) = 0 ] && [ ! -L "$1" ]; }
+for d in / /Library; do safe_dir "$d" || die "$d must be root's and not writable by group or others"; done
+[ ! -e "$LIB" ] || safe_dir "$LIB" || die "$LIB exists and is not root's, or is writable by group or others"
 
 # The pool: each uid in the range is free, or is already our pool account
 # (a reinstall). Nothing else may hold a uid or a gid there.
@@ -115,6 +127,7 @@ done
 
 # ---- 4. Files.
 install -d -o root -g wheel -m 0755 "$LIB" "$LIB/e2fsprogs"
+chown root:wheel "$LIB" "$LIB/e2fsprogs"; chmod 0755 "$LIB" "$LIB/e2fsprogs"
 for f in hull-vm-runner hull-vm-vz hull-vm-sandbox; do
     install -o root -g wheel -m 0755 "$BIN/$f" "$LIB/$f"
 done
@@ -140,6 +153,7 @@ cat > /etc/hull-vm/runner.json <<EOF
   "state_dir": "/private/var/lib/hull-vm",
   "socket": "/private/var/lib/hull-vm/run/runner.sock",
   "hull_sha256": "$HULL_SHA",
+  "hull": "$LIB/hull",
   "helper_user": "nobody",
   "vm": {
     "backend": "vz",
@@ -151,7 +165,9 @@ cat > /etc/hull-vm/runner.json <<EOF
     "kernel": "/private/var/lib/hull-vm/images/vmlinux",
     "rootfs": "/private/var/lib/hull-vm/images/rootfs.ext4",
     "build_rootfs": "/private/var/lib/hull-vm/images/build-rootfs.ext4",
-    "sandbox": { "base": "/private/var/lib/hull-vm/sandbox", "uid_base": $POOL_UID, "uid_count": $POOL_COUNT }
+    "vz": { "binary": "$LIB/hull-vm-vz" },
+    "sandbox": { "binary": "$LIB/hull-vm-sandbox", "base": "/private/var/lib/hull-vm/sandbox",
+                 "uid_base": $POOL_UID, "uid_count": $POOL_COUNT }
   }
 }
 EOF
@@ -165,13 +181,24 @@ if [ ! -e /etc/hull-vm/policy.json ]; then
     chown root:wheel /etc/hull-vm/policy.json; chmod 0644 /etc/hull-vm/policy.json
 fi
 
-# ---- 5. Check the configuration, then start the runner under launchd.
+# ---- 5. Check the configuration (the runner checks every path it trusts),
+# retire the earlier layout, then start the runner under launchd.
 "$LIB/hull-vm-runner" --config /etc/hull-vm/runner.json check-config
 install -o root -g wheel -m 0644 "$here/io.artalis.hull-vm-runner.plist" "$PLIST"
 plutil -lint -s "$PLIST"
+if [ -e "$OLD_LIB" ] || [ -L "$OLD_LIB" ]; then
+    echo "install-system: removing the earlier layout $OLD_LIB"
+    rm -rf "$OLD_LIB"
+fi
+# Nothing may still refer to it: the job or the configuration.
+! grep -rqs "$OLD_LIB" "$PLIST" /etc/hull-vm || die "$PLIST or /etc/hull-vm still refers to $OLD_LIB"
+[ ! -e "$OLD_LIB" ] || die "$OLD_LIB is still there"
 launchctl bootstrap system "$PLIST"
 for _ in $(seq 1 50); do [ -S /private/var/lib/hull-vm/run/runner.sock ] && break; sleep 0.2; done
 launchctl print "system/$LABEL" | grep -E '^\s*(state|pid|last exit code) =' || true
 tail -3 /var/log/hull-vm/runner.log 2>/dev/null || true
 [ -S /private/var/lib/hull-vm/run/runner.sock ] || die "the runner did not start: see /var/log/hull-vm/runner.log"
+job=$(launchctl print "system/$LABEL")
+! grep -q "$OLD_LIB" <<<"$job" || die "the launchd job still refers to $OLD_LIB"
+grep -q "$LIB/hull-vm-runner" <<<"$job" || die "the launchd job does not run $LIB/hull-vm-runner"
 echo "installed. macOS resolves group membership when it is checked: ${USR:-a member of hull-vm} needs no new login."

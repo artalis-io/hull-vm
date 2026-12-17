@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <grp.h>
+#include <limits.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
@@ -483,8 +484,85 @@ int hv_set_cloexec(int fd)
     return fl < 0 ? -1 : fcntl(fd, F_SETFD, fl | FD_CLOEXEC);
 }
 
+/* One entry on the way to a trusted file. Owned by root or `owner`; a
+ * directory or the file itself must also not be writable by group or others
+ * (a sticky bit does not help: whoever owns an entry there could still
+ * replace it). A link's own mode means nothing; where it points is checked
+ * separately, after resolving. */
+static int trusted_entry(const char *path, const char *entry, const struct stat *st, uid_t owner,
+                         int final, HvErr *e)
+{
+    if (st->st_uid != 0 && st->st_uid != owner) {
+        hv_err_set(e, HV_REFUSED, "insecure_path", "%s: %s is owned by uid %d (must be root's)", path,
+                   entry, (int)st->st_uid);
+        return -1;
+    }
+    if (S_ISLNK(st->st_mode)) return 0;
+    if (!final && !S_ISDIR(st->st_mode)) {
+        hv_err_set(e, HV_REFUSED, "insecure_path", "%s: %s is not a directory", path, entry);
+        return -1;
+    }
+    if (final && !S_ISREG(st->st_mode)) {
+        hv_err_set(e, HV_REFUSED, "insecure_path", "%s is not a regular file", path);
+        return -1;
+    }
+    if (st->st_mode & (S_IWGRP | S_IWOTH)) {
+        hv_err_set(e, HV_REFUSED, "insecure_path", "%s: %s is writable by group or others (mode %04o)",
+                   path, entry, (unsigned)(st->st_mode & 07777));
+        return -1;
+    }
+    return 0;
+}
+
+/* "/" and every prefix of the absolute path p ("/a", "/a/b", ...): each a
+ * directory (or a link to one), then p itself when `final`. */
+static int trusted_chain(const char *what, const char *p, uid_t owner, int final, HvErr *e)
+{
+    char buf[PATH_MAX];
+    size_t n = strlen(p);
+    if (p[0] != '/' || n >= sizeof buf) {
+        hv_err_set(e, HV_REFUSED, "insecure_path", "%s: not an absolute path", what);
+        return -1;
+    }
+    struct stat st;
+    if (lstat("/", &st) != 0 || trusted_entry(what, "/", &st, owner, 0, e) != 0) return -1;
+    for (size_t i = 1; i <= n; i++) {
+        if (i < n && p[i] != '/') continue;      /* a component ends at i */
+        if (i == n && !final) break;
+        if (p[i - 1] == '/') continue;            /* "//", or a trailing "/" */
+        memcpy(buf, p, i);
+        buf[i] = 0;
+        if (lstat(buf, &st) != 0) {
+            hv_err_set(e, HV_DEPENDENCY, "missing_file", "%s: %s: %s", what, buf, strerror(errno));
+            return -1;
+        }
+        if (trusted_entry(what, buf, &st, owner, i == n, e) != 0) return -1;
+    }
+    return 0;
+}
+
+int hv_check_trusted_path(const char *path, uid_t owner, HvErr *e)
+{
+    if (!path || path[0] != '/') {
+        hv_err_set(e, HV_REFUSED, "insecure_path", "%s: not an absolute path", path ? path : "(null)");
+        return -1;
+    }
+    /* The path as configured: every directory it passes through, and the
+     * last entry (a link there is checked for its owner: whoever could
+     * replace it could redirect it). */
+    if (trusted_chain(path, path, owner, 1, e) != 0) return -1;
+    /* Where it resolves to: every directory again, and the file. */
+    char real[PATH_MAX];
+    if (!realpath(path, real)) {
+        hv_err_set(e, HV_DEPENDENCY, "missing_file", "%s: %s", path, strerror(errno));
+        return -1;
+    }
+    return trusted_chain(path, real, owner, 1, e);
+}
+
 /* A host-controlled file (config, trust, policy) must not be writable by
- * anyone but root (system mode) or the runner's own user (dev mode). */
+ * anyone but root (system mode) or the runner's own user (dev mode). In
+ * system mode, neither may any directory on the way to it. */
 int hv_check_host_file(const char *path, int system, HvErr *e)
 {
     struct stat st;
@@ -505,7 +583,7 @@ int hv_check_host_file(const char *path, int system, HvErr *e)
         hv_err_set(e, HV_REFUSED, "insecure_file", "%s is owned by uid %d", path, (int)st.st_uid);
         return -1;
     }
-    return 0;
+    return system ? hv_check_trusted_path(path, 0, e) : 0;
 }
 
 /* ── JSON ───────────────────────────────────────────────────────────────── */

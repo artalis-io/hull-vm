@@ -23,8 +23,9 @@
 #                 (_hullvm*, created beforehand) under the sandbox profile
 #                 (hull-vm-sandbox). Also needs SANDBOX_BIN (hull-vm-sandbox),
 #                 POOL_UID (the first pool uid), POOL_COUNT, and RUNNER,
-#                 VZ_HELPER and SANDBOX_BIN root-owned (the wrapper execs only
-#                 a root-owned helper). VM roots go under SBX_BASE (default
+#                 VZ_HELPER and SANDBOX_BIN root-owned, each in a directory
+#                 chain that is root's and not group- or world-writable (the
+#                 wrapper execs only such a helper: not under /private/tmp). VM roots go under SBX_BASE (default
 #                 /private/tmp/hull-vm-sbx; must not exist, or be root's). Run
 #                 it with sudo -H, on a WORK_DIR copied as root.
 #                 Also needs CONFINE_PROBE (hull-vm-confine-probe, built by
@@ -73,6 +74,7 @@
 # Writes WORK_DIR/qualification.log: every command and its observed result.
 # SPDX-License-Identifier: AGPL-3.0-or-later
 set -u
+TDIR=$(cd "$(dirname "$0")" && pwd -P)     # this script's directory (qual-dropin.sh)
 W=${1:?usage: e2e_kvm.sh WORK_DIR}
 mkdir -p "$W"; W=$(cd "$W" && pwd -P); chmod 700 "$W"
 CLI=${CLI:?set CLI to the hull-vm binary}
@@ -131,7 +133,7 @@ case "$TARGET" in
         [ "$(id -u)" = 0 ] && [ -n "${SUDO_USER:-}" ] && [ "$SUDO_USER" != root ] \
             || { echo "macos-system runs with sudo -H as a member of hull-vm"; exit 2; }
         VMM=hull-vm-vz; STATE=/private/var/lib/hull-vm; SOCK=$STATE/run/runner.sock
-        VMROOTS=$STATE/sandbox; RLOG=/var/log/hull-vm/runner.log; SBXW=/usr/local/lib/hull-vm/hull-vm-sandbox
+        VMROOTS=$STATE/sandbox; RLOG=/var/log/hull-vm/runner.log; SBXW=/Library/Hull-VM/hull-vm-sandbox
         CONFINE_PROBE=${CONFINE_PROBE:?set CONFINE_PROBE}
         LABEL=io.artalis.hull-vm-runner; PLIST=/Library/LaunchDaemons/$LABEL.plist
         # The daemon's own pid, from launchd (not by name: a dev runner may be running too).
@@ -229,7 +231,7 @@ if [ "$TARGET" = linux-system ]; then
 elif [ "$TARGET" = macos-system ]; then
     [ -f "$W/trust.json" ] && [ -d "$W/pkg" ] && [ -d "$W/chg-a" ] || { echo "prepare $W with SETUP_ONLY=1 on aarch64 Linux first"; exit 2; }
     cmp -s "$W/trust.json" /etc/hull-vm/trust.json || { echo "install $W/trust.json as /etc/hull-vm/trust.json first"; exit 2; }
-    L=/usr/local/lib/hull-vm
+    L=/Library/Hull-VM
     { echo "# hull-vm VM acceptance $(date -u +%FT%TZ) on $(hostname) ($(uname -m), macOS $(sw_vers -productVersion))"
       echo "# target macos-system (launchd $LABEL: vz, isolation sandbox, pool uids $POOL_UID+$POOL_COUNT; CLI as $SUDO_USER)"
       for f in hull-vm-runner hull-vm-vz hull-vm-sandbox hull e2fsprogs/mke2fs e2fsprogs/debugfs; do
@@ -335,7 +337,9 @@ if [ -n "$SBX" ]; then
         [ "$u" != "$u1" ] && [ "$u" != "$u2" ] && [ -z "$(pgrep -U "$u")" ] && { PU=$u; break; }; done
     if [ -z "$PU" ]; then bad "a spare pool account for the probe" "none free of $POOL_COUNT"
     else
-        PB=$(mktemp -d /private/tmp/hv-probe.XXXXXX); chmod 711 "$PB"
+        # Not under /private/tmp: the wrapper refuses a helper in a directory
+        # others can write (checked below).
+        PB=$(mktemp -d /private/var/hv-probe.XXXXXX); chmod 711 "$PB"
         install -o root -g wheel -m 755 "$CONFINE_PROBE" "$PB/hull-vm-confine-probe"
         mkdir "$PB/root"; chown "$PU:$PU" "$PB/root"; chmod 700 "$PB/root"
         echo "\$ $SBXW --uid $PU --gid $PU --root $PB/root -- $PB/hull-vm-confine-probe $PB/root $VMROOTS/$R1 /private/etc/hosts /private/tmp $SOCK $P1" >> "$LOG"
@@ -350,12 +354,44 @@ if [ -n "$SBX" ]; then
             PASS:*) np=$((np+1)); ok "probe: ${l#PASS: }";;
             FAIL:*) np=$((np+1)); bad "probe: ${l#FAIL: }";; esac; done < "$W/probe.out"
         [ "$np" = 22 ] && ok "the probe ran all 22 checks" || bad "probe checks run" "$np of 22, wrapper rc $prc: $(tail -1 "$W/probe.out")"
+        # The wrapper's own check (the backstop to the runner's): a helper in
+        # a group-writable directory, or named through a link, is refused
+        # (status 125) before it drops privileges or runs anything.
+        mkdir "$PB/gw"; chmod 775 "$PB/gw"
+        install -o root -g wheel -m 755 "$CONFINE_PROBE" "$PB/gw/hull-vm-confine-probe"
+        ln -s hull-vm-confine-probe "$PB/via-link"
+        for H in "$PB/gw/hull-vm-confine-probe" "$PB/via-link"; do
+            wout=$("$SBXW" --uid "$PU" --gid "$PU" --root "$PB/root" -- "$H" \
+                "$PB/root" "$VMROOTS/$R1" /private/etc/hosts /private/tmp "$SOCK" "$P1" 2>&1); wrc=$?
+            echo "\$ $SBXW ... -- $H: rc $wrc: $(echo "$wout" | head -1)" >> "$LOG"
+            [ "$wrc" = 125 ] && grep -q 'refused: helper' <<<"$wout" \
+                && ok "wrapper refuses a helper at ${H#"$PB"/} (rc 125, nothing run)" || bad "wrapper refuses ${H#"$PB"/}" "rc $wrc: $(echo "$wout" | head -1)"
+        done
         rm -rf "$PB"
         sleep 1; [ -z "$(pgrep -U "$PU")" ] && ok "nothing left running as $PU" || bad "processes left as $PU" "$(pgrep -U "$PU" | tr '\n' ' ')"
     fi
 elif [ "$TARGET" = macos-dev ]; then
     na "confinement from inside a helper" "dev mode has no confinement provider"
 fi
+
+case "$TARGET" in linux-system|macos-system)
+sec "trusted paths: the system runner refuses what non-root users could replace"
+    # check-config of the installed runner on copies of its configuration,
+    # as root (runner/tests/qual-dropin.sh trusted-paths): the pinned verifier
+    # placed in unsafe directories, a link into one, the configuration in
+    # one, and a control case.
+    if [ "$TARGET" = linux-system ]; then
+        sudo -n "${QUAL_DROPIN:-/usr/local/lib/hull-vm-qual/qual-dropin.sh}" trusted-paths /usr/local/lib/hull-vm/hull-vm-runner > "$W/trusted.out" 2>&1
+    else
+        bash "$TDIR/qual-dropin.sh" trusted-paths /Library/Hull-VM/hull-vm-runner > "$W/trusted.out" 2>&1
+    fi
+    nt=0
+    while IFS= read -r l; do case "$l" in
+        PASS:*) nt=$((nt+1)); ok "${l#PASS: }";;
+        FAIL:*) nt=$((nt+1)); bad "${l#FAIL: }";; esac; done < "$W/trusted.out"
+    [ "$nt" = 7 ] && ok "all 7 trusted-path cases ran" || bad "trusted-path cases run" "$nt of 7: $(tail -2 "$W/trusted.out" | tr '\n' ' ')"
+    ;;
+esac
 
 sec "grants cut live streams (revoke and expiry)"
 hvy run "$W/pkg-stream" > "$W/run3.out" 2>/dev/null; R3=$(field run "$W/run3.out"); U3=$(field url "$W/run3.out")
