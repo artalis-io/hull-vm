@@ -4,7 +4,7 @@
 |---|---|---|
 | 1. Linux x86-64, KVM, Firecracker | **qualified**; regression-qualified again at `f23f697` and `044ccab` | `0896ca9`, `f23f697`, `044ccab` |
 | 2. Linux ARM64, KVM, Firecracker | **qualified** on DGX Spark GB10 with the vendor 7.0 kernel (see "Milestone 2"); re-qualified at `044ccab` | `f23f697`, `044ccab` |
-| 3. macOS ARM64, Virtualization.framework | **qualified** for a single-operator launchd install on an M1 Max, macOS 26.6.2: 92/0/3 with the confinement checks from inside a helper; the helper's own memory and CPU are not capped (see "Milestone 3") | `057416f` |
+| 3. macOS ARM64, Virtualization.framework | **requires remediation and re-qualification**: qualified at `057416f` for a single-operator launchd install on an M1 Max, macOS 26.6.2 (92/0/3), then affected by a High finding of the 2026-12-17 audit (under private review; see "Milestone 3") | `057416f` (superseded) |
 | 4. Windows 11 x86-64 | not started | |
 
 VM qualification means `runner/tests/e2e_kvm.sh` on real KVM hardware, against a system install.
@@ -692,10 +692,25 @@ bound. The lifecycle assertions therefore hold on runs that exercise reuse, not 
 
 ## Milestone 3: macOS ARM64, Virtualization.framework
 
-**Status: QUALIFIED on 2026-12-17, at commit `057416f`**, for a single-operator launchd install
-(`packaging/macos`) on an Apple M1 Max with macOS 26.6.2. The result and its limits are in
-"Qualification run" at the end of this section. The subsections before it record the steps on
-the way, in order.
+**Status: REQUIRES REMEDIATION AND RE-QUALIFICATION.** It was qualified on 2026-12-17 at
+commit `057416f` for a single-operator launchd install (`packaging/macos`) on an Apple M1 Max
+with macOS 26.6.2. The C audit of the same day (`docs/audits/2026-12-17-c-audit.md`, H1) then
+found a High issue that affects that install. Its details are withheld while it is under private
+review. Until a fixed candidate is qualified, do not rely on the existing macOS system install as
+qualified. The re-qualification covers:
+- a fresh install of the fixed candidate;
+- an upgrade from the existing layout;
+- the new negative tests;
+- macOS system acceptance;
+- both Linux KVM suites, because the fix touches shared runner code.
+
+The earlier result and its limits are in "Qualification run" at the end of this section. The
+subsections before it record the steps on the way, in order.
+
+**Sanitizers on macOS:** blocked. The ASan runtime of the installed Command Line Tools deadlocks
+during its own start-up on macOS 26.6.2, before any test code runs, so `make -C runner asan`
+cannot complete on this Mac. The ASan + UBSan results on Linux (CI, and `make asan` on the KVM
+hosts) stand.
 
 **The first step, below: development mode only** (`mode: "dev"`, `isolation: "none"`): no
 confinement provider and no system install yet. Those results established that the runner
