@@ -1212,3 +1212,49 @@ The merged tree adds only this record, the audit note, and the comments in the t
 files, which are not shipped. `packaging/macos/pinned.sha256` ships in the macOS bundle, so it
 is left as qualified, including its "pending that record" comment line; the next change to
 that file updates it.
+
+## Release 0.5.0 (`4878ac2`)
+
+The release workflow built the bundles from the signed tag `v0.5.0`
+(`4878ac25430339a5fbb1969c4f161204f7d75362`, which is main) and made a draft. The tag's sources
+differ from the qualified `1199d5b` only in the version strings (`cli/app.ts`,
+`runner/src/hv.h`), the changelog, docs, and a comment in `packaging/macos/pinned.sha256`.
+The draft's own files were qualified before it was published, staged and checked as in the
+round above: copied into a root-owned directory, checked there against the full digests below,
+installed with the draft's `install.sh --from DIR --trust WORK/trust.json` over the qualified dev
+install (an upgrade on every platform), compared byte for byte with the bundle, and run through
+the full suite. The suite, `qual-dropin.sh` and the sample came from the tag.
+
+| Asset | SHA-256 |
+|---|---|
+| `hull-vm-0.5.0-linux-x86_64.tar.gz` | `eb340c4cc316361e85d3549deac5fe5f0190d817e3e076c9eef52b6ba0229704` |
+| `hull-vm-0.5.0-linux-aarch64.tar.gz` | `f13ebd734255b0e3eb94f164fa106c4e51dd79e16b006f737a6b2219d35c3d43` |
+| `hull-vm-0.5.0-darwin-arm64.tar.gz` | `bcb0d5be342233c8f5d3729fede14d77492d8f2ff628dd36f5b39dfbf419acfd` |
+| `install.sh` | `8f7323b084e1fba4b0d44dbf38e0ac8a40204601071c49c89665e66d109afa52` |
+| `SHA256SUMS` | `4e954b8de40c446d75ad428f93458b8cdb536cd9835ce5eb271e256465707c69` |
+
+All five carry GitHub build provenance (`gh attestation verify`). The guest images, `hull`,
+Firecracker, the jailer, e2fsprogs, `hull-vm-vz` and `hull-vm-sandbox` are the `1199d5b` files,
+byte for byte. The runner and CLI are new builds (the version string); a pinned build of the tag
+on each platform gave the same bytes:
+
+| | x86-64 (core-1) | ARM64 (spark-3eb0) | macOS ARM64 (M1 Max, 26.6.2) |
+|---|---|---|---|
+| runner | `1e7817a3c66e4f94b8f57b7f54a5aa5b58739320ca5f48dde98942b594bb4143` | `5e0d86b0b7c30a57cc2598948977bdbdd332ff93bcce38787162b18a6dd70a5a` | `43996af7a8848ea7df1df75372a0384a28db12067ee562ad77c95bd6554b5118` |
+| CLI | `5a6193e4b838269c4e617cfac9f318fd9f2f11590ec0ed475aee6f921d7022c6` | `47d5a9ee069eca268c3be11c5b9869bfae785fb7504cd64db170460fa384b0c7` | `7382f625408d249124dcab4f17383f7911a504c6ef27ecda09fe3a64200fdb8b` |
+| Installed files = bundle | yes | yes | yes (13 files, the trust file included) |
+| Acceptance | KVM suite **85 passed, 0 failed** | KVM suite **85 passed, 0 failed** | **105 passed, 0 failed**, 3 not applicable; exit status 0 |
+| `e2e_process.sh` | 42/42 | 42/42 | |
+
+Linux ran `RESTART=1 CRASH=1 REAPER=1 GUEST_EXIT=1 DUP_LABEL=1` with a development Hull, under
+the hardened unit: the unit's journal from the install on shows no SIGSYS or seccomp line (only
+the two SIGKILLs of the CRASH checks), and the kernel log has no seccomp audit record (type
+1326) on either host. macOS ran `HV_TARGET=macos-system RESTART=1 CRASH=1 GUEST_EXIT=1
+DUP_LABEL=1` with root's `PATH` limited to the system directories. The clean clones were
+unchanged before and after.
+
+Published on 2026-12-18 unchanged: the public URLs, `releases/latest/download/install.sh`
+included, were downloaded again afterwards and are the files above, byte for byte.
+
+**Not qualification evidence:** the published-URL install (`curl -fsSL …/releases/latest/download/install.sh
+| sudo bash`), a smoke test after publication, on Linux too.
