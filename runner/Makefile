@@ -56,6 +56,10 @@ else
   # and modification time. Strip the checkout path, and zero the times.
   LDFLAGS  += -Wl,-oso_prefix,$(abspath ..)/
   export ZERO_AR_DATE := 1
+  # The oldest macOS the binaries run on, stated rather than taken from the
+  # build host's OS (clang, ld, swiftc and Keel's make all read it). The
+  # release's compiler and SDK: packaging/release/macos-toolchain.
+  export MACOSX_DEPLOYMENT_TARGET := 15.0
 endif
 
 SRCS       := $(wildcard src/*.c)

@@ -24,8 +24,8 @@ die() { echo "build-linux: $*" >&2; exit 10; }
 # shellcheck source=guest/images/deps.lock
 . "$repo/guest/images/deps.lock"
 case "$(uname -s)-$(uname -m)" in
-    Linux-x86_64)        PLAT=linux-x86_64 ;;
-    Linux-aarch64)       PLAT=linux-aarch64 ;;
+    Linux-x86_64)        PLAT=linux-x86_64;  LOCK=debs.lock ;;
+    Linux-aarch64)       PLAT=linux-aarch64; LOCK=debs.arm64.lock ;;
     *) die "build on Linux x86-64 or ARM64" ;;
 esac
 HULLB=$(cd "$(dirname "$HULLB")" && pwd -P)/$(basename "$HULLB")
@@ -47,4 +47,6 @@ docker run --rm --network=none -e U="$(id -u)" -e G="$(id -g)" \
     make -s -C runner -j\$(nproc) HULL=hull
     make -s -C runner test HULL=hull | grep -E \"PASSED|FAILED\"
     cd cli && hull build -o hull-vm . >/dev/null"'
+# What built them, for bundle.sh: the digest of the locked toolchain rows.
+grep '^tool' "$repo/guest/images/$LOCK" | sha256sum | cut -d' ' -f1 > "$repo/runner/build/$PLAT/toolchain"
 ( cd "$repo" && sha256sum "runner/build/$PLAT/hull-vm-runner" cli/hull-vm )

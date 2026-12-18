@@ -1,0 +1,8 @@
+# The macOS release toolchain: the release workflow builds with this Xcode
+# (DEVELOPER_DIR), and packaging/release/check-macos-toolchain.sh refuses any
+# other compiler, Swift or SDK, in the workflow and in bundle.sh. A Mac with the
+# Command Line Tools of the same release builds the same bytes.
+xcode   26.3
+clang   clang-1700.6.4.2
+swift   6.2.4
+sdk     26.2
