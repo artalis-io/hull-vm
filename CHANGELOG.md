@@ -1,6 +1,16 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 (2026-12-18)
+
+- **Hardened builds and service, the same qualified platforms.** Every binary and both root
+  filesystems change; Linux x86-64, Linux ARM64 and macOS ARM64 were re-qualified on `1199d5b`
+  with CI's own bundles, and this release's bundles are qualified through `install.sh` before it
+  is published.
+- Releases are reproducible: the compilers are pinned on every platform.
+
+See `docs/qualification.md`.
+
+### Changes
 
 - Hardening. The runner, Keel, the sandbox wrapper and the guest init are built with Hull's
   release hardening set (`_FORTIFY_SOURCE=3`, stack clash protection, zeroed automatic
