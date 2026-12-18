@@ -31,11 +31,12 @@ cd "$tmp/src"
 # so the binaries depend on nothing outside the macOS system libraries.
 # Reproducible: the deployment target the runner states (runner/Makefile), no
 # build path in the debug map or the objects, and no archive member times.
+# Hardened as the runner: debugfs reads guest-written drives (as the VM's account).
 export MACOSX_DEPLOYMENT_TARGET=15.0 ZERO_AR_DATE=1
 ./configure --quiet --disable-nls --disable-fuse2fs --disable-defrag \
     --disable-imager --disable-resizer --disable-e2initrd-helper --disable-uuidd \
     --disable-tdb --disable-backtrace \
-    CFLAGS="-O2 -ffile-prefix-map=$tmp/src=." LDFLAGS="-Wl,-oso_prefix,$tmp/src/" >"$tmp/configure.log" 2>&1 ||
+    CFLAGS="-O2 -ffile-prefix-map=$tmp/src=. -fstack-protector-strong -D_FORTIFY_SOURCE=3 -ftrivial-auto-var-init=zero" LDFLAGS="-Wl,-oso_prefix,$tmp/src/" >"$tmp/configure.log" 2>&1 ||
     { tail -20 "$tmp/configure.log"; exit 1; }
 make -j"$(sysctl -n hw.ncpu)" libs >"$tmp/make.log" 2>&1 || { tail -30 "$tmp/make.log"; exit 1; }
 make -C misc mke2fs >>"$tmp/make.log" 2>&1 || { tail -30 "$tmp/make.log"; exit 1; }

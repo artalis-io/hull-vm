@@ -81,10 +81,17 @@ install -m 0755 "$tmp/hull/hull" "$OUT/hull"
 echo "== guest init (static, compiled in the pinned base image with the locked toolchain)"
 mkdir -p "$tmp/init" "$tmp/tool"
 "$here/fetch-toolchain.sh" "$tmp/tool"
-docker run --rm --network=none -v "$repo/guest:/g:ro" -v "$tmp/init:/w" -v "$tmp/tool:/tool:ro" "$BASE_IMAGE" bash -euc '
+# Hardened as the runner (runner/Makefile HARDEN), and a static PIE: PID 1 in
+# every guest gets ASLR too. CET on x86-64, BTI and PAC on ARM64.
+case "$ARCH" in x86_64) cf=-fcf-protection=full ;; aarch64) cf=-mbranch-protection=standard ;; esac
+docker run --rm --network=none -e CF="$cf" -v "$repo/guest:/g:ro" -v "$tmp/init:/w" -v "$tmp/tool:/tool:ro" "$BASE_IMAGE" bash -euc '
   dpkg -i /tool/*.deb >/dev/null
-  gcc -std=c11 -static -O2 -Wall -Wextra -Wshadow -Wformat=2 -Werror -o /w/hull-vm-init /g/init/hull-vm-init.c
+  gcc -std=c11 -static-pie -fPIE -O2 -Wall -Wextra -Wshadow -Wformat=2 -Werror \
+      -fstack-protector-strong -D_FORTIFY_SOURCE=3 -fstack-clash-protection -ftrivial-auto-var-init=zero \
+      -fzero-call-used-regs=used-gpr "$CF" -Wl,-z,relro,-z,now,-z,noexecstack,-z,separate-code \
+      -o /w/hull-vm-init /g/init/hull-vm-init.c
   chown '"$(id -u):$(id -g)"' /w/hull-vm-init'
+"$repo/packaging/release/check-hardening.sh" "$tmp/init/hull-vm-init"
 
 echo "== packages ($(basename "$LOCK"), $DEB_BASE)"
 mkdir -p "$tmp/debs"

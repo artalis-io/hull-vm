@@ -40,17 +40,28 @@ SANFLAGS   ?=
 # No build directory in the binaries (debug info, __FILE__): the same tree gives
 # the same runner wherever it is checked out.
 PREFIX_MAP := -ffile-prefix-map=$(abspath ..)/=
-# -U first: the compiler may predefine _FORTIFY_SOURCE (as 0 under ASan).
-CFLAGS     := $(OPT) $(SANFLAGS) $(PREFIX_MAP) -std=c11 $(WARN) -D_GNU_SOURCE -D_DARWIN_C_SOURCE -fstack-protector-strong \
-              -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=2 -fPIE \
+# Hardening: the set Hull's release build uses (mk/hardening.mk at HULL_VERSION),
+# so the runner's objects match libhull's. Each flag is kept only if the
+# compiler accepts it without a warning (Apple clang rejects some; on x86-64
+# -fcf-protection, on ARM64 -mbranch-protection): with the pinned release
+# toolchains the set is fixed. -U first: the compiler may predefine
+# _FORTIFY_SOURCE (as 0 under ASan).
+hv_cflag    = $(shell printf 'int main(void){return 0;}\n' | $(CC) -Werror $(1) -x c -c -o /dev/null - >/dev/null 2>&1 && echo '$(1)')
+HARDEN     := -fstack-protector-strong -fPIE -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=3 \
+              $(call hv_cflag,-fstack-clash-protection) $(call hv_cflag,-fno-plt) \
+              $(call hv_cflag,-fno-common) $(call hv_cflag,-ftrivial-auto-var-init=zero) \
+              $(call hv_cflag,-fzero-call-used-regs=used-gpr) \
+              $(call hv_cflag,-fcf-protection=full) $(call hv_cflag,-mbranch-protection=standard)
+CFLAGS     := $(OPT) $(SANFLAGS) $(PREFIX_MAP) -std=c11 $(WARN) -D_GNU_SOURCE -D_DARWIN_C_SOURCE $(HARDEN) \
               -Isrc -Ithird_party/hull/include -I$(KEEL)/include \
               -Ithird_party/hull/mbedtls/include -Ithird_party/hull/mbedtls \
               -DMBEDTLS_CONFIG_FILE='"hull_config.h"'
 LDLIBS     := -lm -lpthread
-# A position-independent executable with full RELRO and immediate binding,
-# explicitly rather than by the distribution's compiler defaults.
+# A position-independent executable with full RELRO and immediate binding, a
+# non-executable stack and code in pages of its own, explicitly rather than by
+# the distribution's compiler defaults (packaging/release/check-hardening.sh).
 ifneq ($(UNAME_S),Darwin)
-  LDFLAGS  += -pie -Wl,-z,relro,-z,now
+  LDFLAGS  += -pie -Wl,-z,relro,-z,now -Wl,-z,noexecstack -Wl,-z,separate-code
 else
   # The same on macOS: ld64's debug map records each object's absolute path
   # and modification time. Strip the checkout path, and zero the times.
@@ -73,7 +84,7 @@ all: $(BUILD)/hull-vm-runner $(BUILD)/hull-vm-build
 # The build guest's steps (compiled into the guest init), standalone for the
 # test-only process backend: the same code the build guest runs.
 $(BUILD)/hull-vm-build: ../guest/build/hull-vm-build.c | $(BUILD)
-	$(CC) $(OPT) $(SANFLAGS) $(PREFIX_MAP) -std=c11 $(WARN) -D_GNU_SOURCE -D_DARWIN_C_SOURCE -DHV_BUILD_MAIN -o $@ $<
+	$(CC) $(OPT) $(SANFLAGS) $(PREFIX_MAP) -std=c11 $(WARN) -D_GNU_SOURCE -D_DARWIN_C_SOURCE $(HARDEN) -DHV_BUILD_MAIN $(LDFLAGS) -o $@ $<
 
 # macOS: the Virtualization.framework VMM helper (backend_vz.c execs it), signed
 # ad hoc with the virtualization entitlement it needs. The target and the
@@ -89,7 +100,7 @@ $(BUILD)/hull-vm-vz: vz/hull-vm-vz.swift vz/vz.entitlements | $(BUILD)
 # Compiled to an object in $(BUILD) first: a one-step compile and link records
 # a random temporary object path in the debug map, so no two builds match.
 $(BUILD)/hull-vm-sandbox.o: vz/hull-vm-sandbox.c | $(BUILD)
-	$(CC) $(OPT) $(SANFLAGS) $(PREFIX_MAP) -std=c11 $(WARN) -c -o $@ $<
+	$(CC) $(OPT) $(SANFLAGS) $(PREFIX_MAP) -std=c11 $(WARN) $(HARDEN) -c -o $@ $<
 $(BUILD)/hull-vm-sandbox: $(BUILD)/hull-vm-sandbox.o
 	$(CC) $(LDFLAGS) $(SANFLAGS) -o $@ $<
 # A test program, never installed: e2e_kvm.sh runs it through the wrapper in
@@ -109,12 +120,12 @@ $(BUILD)/%.o: src/%.c src/hv.h | $(BUILD)
 
 # Keel's mbedTLS adapter: libhull's TLS transport links against it.
 $(GLUE): $(KEEL)/integrations/tls/mbedtls/tls_mbedtls.c | $(BUILD)
-	$(CC) -std=c11 -O2 $(PREFIX_MAP) -I$(KEEL)/include -I$(KEEL)/src -I$(KEEL)/integrations/tls/mbedtls \
+	$(CC) -std=c11 -O2 $(PREFIX_MAP) $(HARDEN) -I$(KEEL)/include -I$(KEEL)/src -I$(KEEL)/integrations/tls/mbedtls \
 	  -Ithird_party/hull/mbedtls/include -Ithird_party/hull/mbedtls \
 	  -DMBEDTLS_CONFIG_FILE='"hull_config.h"' -c -o $@ $<
 
 $(LIBKEEL):
-	$(MAKE) -C $(KEEL) libkeel.a KEEL_EXTRA_CFLAGS="$(PREFIX_MAP)"
+	$(MAKE) -C $(KEEL) libkeel.a KEEL_EXTRA_CFLAGS="$(PREFIX_MAP) $(HARDEN)"
 
 $(BUILD):
 	mkdir -p $@

@@ -29,13 +29,36 @@ Delegate=yes
 DelegateSubgroup=runner
 TimeoutStopSec=30
 UMask=0077
-NoNewPrivileges=no
 ProtectHome=read-only
 ProtectSystem=full
 ReadWritePaths=/var/lib/hull-vm /srv/hull-vm /run/hull-vm /sys/fs/cgroup
 RuntimeDirectory=hull-vm
 RuntimeDirectoryMode=0755
 PrivateTmp=yes
+# Containment of the root runner itself (and of the jailer and the VMMs it
+# starts, which inherit it). Not set, because the runner needs what they take
+# away: PrivateDevices, DevicePolicy and ProtectClock (/dev/kvm and the
+# jailer's device nodes), ProtectControlGroups (the per-VM cgroups),
+# ProtectKernelTunables (it would make /sys/fs/cgroup read-only),
+# RestrictNamespaces (the jailer's mount namespace), PrivateNetwork (the
+# broker), ProtectProc (the reaper reads its VMMs' /proc entries).
+# Nothing the runner execs is setuid: it drops privileges with setuid() itself.
+NoNewPrivileges=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+# The API and vsock sockets, the broker's and ingress's TCP, and the resolver's
+# netlink queries.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallFilter=~@clock @cpu-emulation @debug @module @obsolete @raw-io @reboot @swap
+CapabilityBoundingSet=~CAP_SYS_MODULE CAP_SYS_RAWIO CAP_SYS_BOOT CAP_SYS_TIME CAP_WAKE_ALARM \
+    CAP_SYS_PTRACE CAP_SYS_PACCT CAP_SYS_TTY_CONFIG CAP_SYSLOG CAP_LINUX_IMMUTABLE CAP_BLOCK_SUSPEND \
+    CAP_MAC_ADMIN CAP_MAC_OVERRIDE CAP_AUDIT_CONTROL CAP_AUDIT_READ CAP_AUDIT_WRITE CAP_BPF \
+    CAP_PERFMON CAP_NET_RAW CAP_LEASE CAP_IPC_OWNER
 
 [Install]
 WantedBy=multi-user.target

@@ -59,7 +59,8 @@ esac
 case "$PLAT" in
     linux-*)
         [ "$(cat "$build/toolchain" 2>/dev/null)" = "$(grep '^tool' "$repo/guest/images/$lock" | sha | cut -d' ' -f1)" ] ||
-            die "the runner and CLI were not built by packaging/release/build-linux.sh with the current toolchain lock" ;;
+            die "the runner and CLI were not built by packaging/release/build-linux.sh with the current toolchain lock"
+        "$here/check-hardening.sh" "$build/hull-vm-runner" "$repo/cli/hull-vm" || die "a binary lacks its hardening" ;;
     darwin-arm64)
         "$here/check-macos-toolchain.sh" || die "not the pinned macOS toolchain"
         [ "$(cat "$build/toolchain" 2>/dev/null)" = "$(sha "$here/macos-toolchain" | cut -d' ' -f1)" ] ||
