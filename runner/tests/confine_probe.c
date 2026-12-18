@@ -37,6 +37,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/sysctl.h>
 #include <sys/stat.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -190,6 +191,21 @@ static int try_udp_send(const char *ip, int port)
     return r == 1 ? 0 : -1;
 }
 
+/* Reading a sysctl's size is enough: the sandbox checks the name either way. */
+static int try_sysctl_name(const char *name)
+{
+    size_t len = 0;
+    return sysctlbyname(name, NULL, &len, NULL, 0);
+}
+
+/* kern.proc: every process on the host, with its uid and command (C audit L2). */
+static int try_list_processes(void)
+{
+    int mib[3] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL};
+    size_t len = 0;
+    return sysctl(mib, 3, NULL, &len, NULL, 0);
+}
+
 static int try_fork(void)
 {
     pid_t p = fork();
@@ -265,6 +281,9 @@ int main(int argc, char **argv)
     report("a TCP listener on 127.0.0.1: bind and listen", 0, try_tcp_listen(), errno);
 
     /* Processes and privilege. */
+    report("sysctl kern.hv_support (Virtualization.framework reads it): read", 1,
+           try_sysctl_name("kern.hv_support"), errno);
+    report("sysctl kern.proc (every host process): read", 0, try_list_processes(), errno);
     report("fork", 0, try_fork(), errno);
     report("setuid(0)", 0, setuid(0), errno);
     report("seteuid(0)", 0, seteuid(0), errno);

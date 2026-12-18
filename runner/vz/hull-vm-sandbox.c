@@ -24,7 +24,7 @@
  * The profile allows only what Virtualization.framework was found to need
  * (Milestone 3 spike, runner/vz/spike/RESULTS.md on branch
  * spike-macos-sandbox): its VM service and the disk-image service, system
- * libraries, sysctl reads, /dev/null, the VM's own root, and the two vsock
+ * libraries, nine named sysctls, /dev/null, the VM's own root, and the two vsock
  * relay sockets in it. No network, IOKit, fork, exec or other daemons.
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
@@ -62,7 +62,13 @@ static const char PROFILE[] =
      * behind VZDiskImageStorageDeviceAttachment */
     "(allow mach-lookup (xpc-service-name-prefix \"com.apple.Virtualization\")\n"
     "                   (xpc-service-name \"com.apple.diskimagescontroller\"))\n"
-    "(allow sysctl-read)\n"
+    /* the sysctls Virtualization.framework reads to configure, start and stop
+     * a VM (found by denying the rest; C audit L2), and no others: not
+     * kern.proc, the host's process list */
+    "(allow sysctl-read (sysctl-name \"hw.memsize\" \"hw.ephemeral_storage\"\n"
+    "                    \"kern.hv_support\" \"kern.bootargs\" \"kern.osproductversion\"\n"
+    "                    \"kern.osvariant_status\" \"kern.iossupportversion\"\n"
+    "                    \"kern.maxfilesperproc\" \"security.mac.lockdown_mode_state\"))\n"
     "(allow file-read* file-write-data (literal \"/dev/null\"))\n"
     "(allow file-read-metadata (literal \"/etc\") (literal \"/var\") (literal \"/tmp\"))\n"
     "(allow file-read* (subpath \"/usr/share/icu\"))\n"
