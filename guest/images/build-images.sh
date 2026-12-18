@@ -78,11 +78,11 @@ curl -fsSL https://gethull.dev/install.sh | HULL_VERSION="$HULL_VERSION" HULL_PR
 install -m 0755 "$tmp/hull/hull" "$OUT/hull"
 "$OUT/hull" version
 
-echo "== guest init (static, compiled in the pinned base image)"
-mkdir -p "$tmp/init"
-docker run --rm --network=bridge -v "$repo/guest:/g:ro" -v "$tmp/init:/w" "$BASE_IMAGE" bash -euc '
-  export DEBIAN_FRONTEND=noninteractive
-  apt-get update -qq && apt-get install -y -qq --no-install-recommends gcc libc6-dev >/dev/null
+echo "== guest init (static, compiled in the pinned base image with the locked toolchain)"
+mkdir -p "$tmp/init" "$tmp/tool"
+"$here/fetch-toolchain.sh" "$tmp/tool"
+docker run --rm --network=none -v "$repo/guest:/g:ro" -v "$tmp/init:/w" -v "$tmp/tool:/tool:ro" "$BASE_IMAGE" bash -euc '
+  dpkg -i /tool/*.deb >/dev/null
   gcc -std=c11 -static -O2 -Wall -Wextra -Wshadow -Wformat=2 -Werror -o /w/hull-vm-init /g/init/hull-vm-init.c
   chown '"$(id -u):$(id -g)"' /w/hull-vm-init'
 

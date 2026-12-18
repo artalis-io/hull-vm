@@ -1,0 +1,6 @@
+#
+# The host build toolchain (image "tool"): gcc, libc6-dev and make with what the
+# pinned BASE_IMAGE lacks, for the release runner, the CLI link and the guest
+# init. Installed with dpkg in BASE_IMAGE by packaging/release/build-linux.sh and
+# build-images.sh, never put in a guest. Fetched from UBUNTU_PORTS_FILES
+# (Launchpad) by file name. Written by guest/images/lock-toolchain.sh.

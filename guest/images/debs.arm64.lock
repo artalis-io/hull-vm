@@ -33,3 +33,51 @@ build libsframe1                 2.42-4ubuntu2.11         9af2aeec32f64c7759e700
 build libjansson4                2.14-2build2             a9d513eae76f4efb1c7370413bd21634fcfc0955e103d26af95f298af6c90abd  pool/main/j/jansson/libjansson4_2.14-2build2_arm64.deb
 build libzstd1                   1.5.5+dfsg2-2ubuntu0.1   6d62f40da7c3602f0faf0d375954f4e18bdb99ce635943b5d7c664bec567fb19  pool/main/libz/libzstd/libzstd1_1.5.5+dfsg2-2ubuntu0.1_arm64.deb
 build zlib1g                     1:1.3.dfsg-3.1ubuntu2.3  84536bcf440cf0f988899b24b6c7df32cb9ff9f0dfa97d5e7efcc2dc088d15dc  pool/main/z/zlib/zlib1g_1.3.dfsg-3.1ubuntu2.3_arm64.deb
+#
+# The host build toolchain (image "tool"): gcc, libc6-dev and make with what the
+# pinned BASE_IMAGE lacks, for the release runner, the CLI link and the guest
+# init. Installed with dpkg in BASE_IMAGE by packaging/release/build-linux.sh and
+# build-images.sh, never put in a guest. Fetched from UBUNTU_PORTS_FILES
+# (Launchpad) by file name. Written by guest/images/lock-toolchain.sh.
+tool  gcc-14-base                14.2.0-4ubuntu2~24.04.2  dc4d9e2f176ecaf3ee801ba3e34a8ebb8b2e0e832c4157cb8fdc970243b588aa pool/main/g/gcc-14/gcc-14-base_14.2.0-4ubuntu2%7e24.04.2_arm64.deb
+tool  libgcc-s1                  14.2.0-4ubuntu2~24.04.2  4523d90c86019f5c8c2306694e9406af7e52c77b4ec49712e6a289206bbfd26f pool/main/g/gcc-14/libgcc-s1_14.2.0-4ubuntu2%7e24.04.2_arm64.deb
+tool  libstdc++6                 14.2.0-4ubuntu2~24.04.2  6ddb542639adfbdc851585c20e6bf26c3df8ef5d05f250859fff0d2892348d20 pool/main/g/gcc-14/libstdc%2b%2b6_14.2.0-4ubuntu2%7e24.04.2_arm64.deb
+tool  libc6                      2.39-0ubuntu8.13         c8440b6380f1a4a541cab5f7b9beac779f8d60a783aa2f93e54e217da6d6f1b8 pool/main/g/glibc/libc6_2.39-0ubuntu8.13_arm64.deb
+tool  libc-bin                   2.39-0ubuntu8.13         bdb5bfe4254bb1b901ddc7becd560546172f2077754267920673e1a51cc262a2 pool/main/g/glibc/libc-bin_2.39-0ubuntu8.13_arm64.deb
+tool  libjansson4                2.14-2build2             a9d513eae76f4efb1c7370413bd21634fcfc0955e103d26af95f298af6c90abd pool/main/j/jansson/libjansson4_2.14-2build2_arm64.deb
+tool  binutils-common            2.42-4ubuntu2.12         0f30edfb2f803e8f12f1f2570c3e79fd27e313b2945cd81a96e943f01e832f6c pool/main/b/binutils/binutils-common_2.42-4ubuntu2.12_arm64.deb
+tool  libsframe1                 2.42-4ubuntu2.12         deaa6ff115d1f621fde1e1442098beb915d2d60ee18feaa89bca374d374e5901 pool/main/b/binutils/libsframe1_2.42-4ubuntu2.12_arm64.deb
+tool  libbinutils                2.42-4ubuntu2.12         9c6c5b0552fce18a1f50e1877b0e2fa9a494c3be29a62b80ab1b8fc6ffb4abe0 pool/main/b/binutils/libbinutils_2.42-4ubuntu2.12_arm64.deb
+tool  libctf-nobfd0              2.42-4ubuntu2.12         f246c34b5529fc2970bab93cb3db5961d96e3f21c6c74d5675e1631b1e8f5bdf pool/main/b/binutils/libctf-nobfd0_2.42-4ubuntu2.12_arm64.deb
+tool  libctf0                    2.42-4ubuntu2.12         e3a46c24f66f18f5dbd2524786024aab504bf2e0c62ac803f03185abf76a6a3a pool/main/b/binutils/libctf0_2.42-4ubuntu2.12_arm64.deb
+tool  libgprofng0                2.42-4ubuntu2.12         166bc520209e3dcd2df05366344ff5da5ccd872315a4856f5d939797deaed21c pool/main/b/binutils/libgprofng0_2.42-4ubuntu2.12_arm64.deb
+tool  binutils-aarch64-linux-gnu 2.42-4ubuntu2.12         bfef959ed1988ebe49f0537314e15a0593b9c7f7637b078e6801289097b957dd pool/main/b/binutils/binutils-aarch64-linux-gnu_2.42-4ubuntu2.12_arm64.deb
+tool  binutils                   2.42-4ubuntu2.12         ec1a1cd81981dd01b9477d5ab166b09dc79c3c0c28d4b1e7a2c94f2f29bf1a09 pool/main/b/binutils/binutils_2.42-4ubuntu2.12_arm64.deb
+tool  gcc-13-base                13.3.0-6ubuntu2~24.04.2  0c97aa675e7583ec57ec03d2645a24835e31ba11dd433d8980836d9c4c552232 pool/main/g/gcc-13/gcc-13-base_13.3.0-6ubuntu2%7e24.04.2_arm64.deb
+tool  libisl23                   0.26-3build1.1           250bff60f1405c2fa7cd8cdd839f83105c7fec9b42ed6cb5f62e1bcda709bbc2 pool/main/i/isl/libisl23_0.26-3build1.1_arm64.deb
+tool  libmpfr6                   4.2.1-1build1.1          83517e4377082a35dcce66ec5310881a848486279f64d737919d1819b7884201 pool/main/m/mpfr4/libmpfr6_4.2.1-1build1.1_arm64.deb
+tool  libmpc3                    1.3.1-1build1.1          efc4a44fb7382db33bf3adbfd0058201fd73d0e56fd48662d653e9a93f6139da pool/main/m/mpclib3/libmpc3_1.3.1-1build1.1_arm64.deb
+tool  cpp-13-aarch64-linux-gnu   13.3.0-6ubuntu2~24.04.2  f99c9af64d739946b2ddb8ab650eda35844ae6b6c2895ec76ec8a1ecc5d4431f pool/main/g/gcc-13/cpp-13-aarch64-linux-gnu_13.3.0-6ubuntu2%7e24.04.2_arm64.deb
+tool  cpp-13                     13.3.0-6ubuntu2~24.04.2  9130db97ba31cf99596dc0615635a36204793434ccfb379ea121c04dd41ff38d pool/main/g/gcc-13/cpp-13_13.3.0-6ubuntu2%7e24.04.2_arm64.deb
+tool  cpp-aarch64-linux-gnu      4:13.2.0-7ubuntu1        52822e3b33c0ccf29b86c6366683ebf61549973b02eda0643437a1fe8a099b9a pool/main/g/gcc-defaults/cpp-aarch64-linux-gnu_13.2.0-7ubuntu1_arm64.deb
+tool  cpp                        4:13.2.0-7ubuntu1        133d40380f18509cf137347f7c470d87ccaf75fd1fa488c3b42b7d6ca3c09d30 pool/main/g/gcc-defaults/cpp_13.2.0-7ubuntu1_arm64.deb
+tool  libcc1-0                   14.2.0-4ubuntu2~24.04.2  67644444af0d5f38797c57f376058bce8a188fbc77b3517ec74499b423b81a98 pool/main/g/gcc-14/libcc1-0_14.2.0-4ubuntu2%7e24.04.2_arm64.deb
+tool  libgomp1                   14.2.0-4ubuntu2~24.04.2  ded4e23c71dee7cd1a582e7ccfb27ee97dcbbb90c7f7670a9bd3e6f090ea26e8 pool/main/g/gcc-14/libgomp1_14.2.0-4ubuntu2%7e24.04.2_arm64.deb
+tool  libitm1                    14.2.0-4ubuntu2~24.04.2  74f2ca8092b2717866bd77669ec92b48ab3edc4cfb52f97816deb2e627c32ef2 pool/main/g/gcc-14/libitm1_14.2.0-4ubuntu2%7e24.04.2_arm64.deb
+tool  libatomic1                 14.2.0-4ubuntu2~24.04.2  35d7ecdc48adf16588aaff2e502e1ad524adc122bdeb2a77671582b33f6ef5e6 pool/main/g/gcc-14/libatomic1_14.2.0-4ubuntu2%7e24.04.2_arm64.deb
+tool  libasan8                   14.2.0-4ubuntu2~24.04.2  ec567fa7633add1150d10adbfbbb4fd4f5f5fe2aef914c3e5ddf629af70bff48 pool/main/g/gcc-14/libasan8_14.2.0-4ubuntu2%7e24.04.2_arm64.deb
+tool  liblsan0                   14.2.0-4ubuntu2~24.04.2  417eb0a6f42ee3d282babb857aa01263ec214dc988bd2abbff9b844ddcedda34 pool/main/g/gcc-14/liblsan0_14.2.0-4ubuntu2%7e24.04.2_arm64.deb
+tool  libtsan2                   14.2.0-4ubuntu2~24.04.2  82176fa5fc999228616153e1b4240e9bc43e9432f1bd138337c1c9940cd5610f pool/main/g/gcc-14/libtsan2_14.2.0-4ubuntu2%7e24.04.2_arm64.deb
+tool  libubsan1                  14.2.0-4ubuntu2~24.04.2  934b2a8ff834306ee99533538825f0e45f004d9d519ce32645f945aca71e331a pool/main/g/gcc-14/libubsan1_14.2.0-4ubuntu2%7e24.04.2_arm64.deb
+tool  libhwasan0                 14.2.0-4ubuntu2~24.04.2  f985b053bf20f18cf1b049ec53811b60519cc209234be52bac48933e1b883952 pool/main/g/gcc-14/libhwasan0_14.2.0-4ubuntu2%7e24.04.2_arm64.deb
+tool  libgcc-13-dev              13.3.0-6ubuntu2~24.04.2  adca1bc1b7e050e438768a0d5c3c1ceee1823ae7d9ee2e1ec1ae98255a943eeb pool/main/g/gcc-13/libgcc-13-dev_13.3.0-6ubuntu2%7e24.04.2_arm64.deb
+tool  gcc-13-aarch64-linux-gnu   13.3.0-6ubuntu2~24.04.2  3c7bf5f4636487fc60ce0875068fb7ab9b3f2b93d2e738dc6179ad6382c47cd0 pool/main/g/gcc-13/gcc-13-aarch64-linux-gnu_13.3.0-6ubuntu2%7e24.04.2_arm64.deb
+tool  gcc-13                     13.3.0-6ubuntu2~24.04.2  dfddae200282ff6aa0223e775ffdce7f6c83cc66166d953ed31722828beadc2e pool/main/g/gcc-13/gcc-13_13.3.0-6ubuntu2%7e24.04.2_arm64.deb
+tool  gcc-aarch64-linux-gnu      4:13.2.0-7ubuntu1        14bd5f429f7e91c23fcae70ddc1acf1438adfe246fa3078273f5a0629f64e2dc pool/main/g/gcc-defaults/gcc-aarch64-linux-gnu_13.2.0-7ubuntu1_arm64.deb
+tool  gcc                        4:13.2.0-7ubuntu1        11dec7614bba0bd5b7cfad6a9890a4680dac5de6908ae625dd07105679bad67c pool/main/g/gcc-defaults/gcc_13.2.0-7ubuntu1_arm64.deb
+tool  libc-dev-bin               2.39-0ubuntu8.13         e25c391ebbb2d79b3212eec7c8b4d1bcda2777f395987d8c0092fd0809c26d90 pool/main/g/glibc/libc-dev-bin_2.39-0ubuntu8.13_arm64.deb
+tool  linux-libc-dev             6.8.0-155.155            4fa314d1a031cdb27b3a14d437cc777bd40a3a037aac79d99196cedd7ffe0b77 pool/main/l/linux/linux-libc-dev_6.8.0-155.155_arm64.deb
+tool  libcrypt-dev               1:4.4.36-4build1         cadcc00021aa1082a8cb5cd1c2686b25b7a4d396f2029eaa1b12159ca46f1766 pool/main/libx/libxcrypt/libcrypt-dev_4.4.36-4build1_arm64.deb
+tool  rpcsvc-proto               1.4.2-0ubuntu7           ae527152fc2bf9c1a645c2620d802b0849db32c8aa48328b4ae94c59cc57bcc9 pool/main/r/rpcsvc-proto/rpcsvc-proto_1.4.2-0ubuntu7_arm64.deb
+tool  libc6-dev                  2.39-0ubuntu8.13         36fa41ee151b706365f87075c58a531d80dded104d453d1c4d1d759a2ccbf667 pool/main/g/glibc/libc6-dev_2.39-0ubuntu8.13_arm64.deb
+tool  make                       4.3-4.1build2            3bbbf5d426bc68fc232fc4e20f135aaf3eb76a514839acf82eeffa0dce9c81d4 pool/main/m/make-dfsg/make_4.3-4.1build2_arm64.deb
