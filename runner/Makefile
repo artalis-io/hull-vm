@@ -76,12 +76,14 @@ $(BUILD)/hull-vm-build: ../guest/build/hull-vm-build.c | $(BUILD)
 	$(CC) $(OPT) $(SANFLAGS) $(PREFIX_MAP) -std=c11 $(WARN) -D_GNU_SOURCE -D_DARWIN_C_SOURCE -DHV_BUILD_MAIN -o $@ $<
 
 # macOS: the Virtualization.framework VMM helper (backend_vz.c execs it), signed
-# ad hoc with the virtualization entitlement it needs.
+# ad hoc with the virtualization entitlement it needs. The target and the
+# signature's page size are stated: codesign's default differs between Xcode
+# and the Command Line Tools, and either changes the bytes.
 ifeq ($(UNAME_S),Darwin)
 all: $(BUILD)/hull-vm-vz $(BUILD)/hull-vm-sandbox $(BUILD)/hull-vm-confine-probe
 $(BUILD)/hull-vm-vz: vz/hull-vm-vz.swift vz/vz.entitlements | $(BUILD)
-	swiftc -O -swift-version 5 -o $@ vz/hull-vm-vz.swift
-	codesign -s - --force --entitlements vz/vz.entitlements $@
+	swiftc -O -swift-version 5 -target arm64-apple-macos$(MACOSX_DEPLOYMENT_TARGET) -o $@ vz/hull-vm-vz.swift
+	codesign -s - --force --pagesize 16384 --entitlements vz/vz.entitlements $@
 # The "sandbox" confinement provider's exec wrapper (confine.c): run by the
 # root runner, it drops to the VM's pool account and applies the profile.
 # Compiled to an object in $(BUILD) first: a one-step compile and link records

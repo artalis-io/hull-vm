@@ -205,9 +205,23 @@ files as workflow artifacts, versioned `X.Y.Z-dev.<sha>`.
   is bundled.
 - The macOS bundle is built on a macOS runner with the ARM64 images from the Linux build.
   Those images must match `packaging/macos/pinned.sha256`, and so must the pinned `hull`.
+- The compilers are pinned, so any host builds a commit's release binaries byte for byte
+  (below). `bundle.sh` refuses binaries built any other way.
 - The publish job writes `install.sh` with the bundles' SHA-256s, lists everything in
   `SHA256SUMS`, and attests the bundles and `install.sh` with GitHub build provenance. Check one
   with `gh attestation verify FILE --repo artalis-io/hull-vm`.
+
+**Pinned toolchains.** On Linux, `packaging/release/build-linux.sh HULL` builds the runner
+and the CLI in the digest-pinned base image (`BASE_IMAGE`, guest/images/deps.lock), offline,
+with gcc, binutils, libc6-dev and make locked by SHA-256 in the `tool` rows of
+guest/images/debs.lock (debs.arm64.lock on ARM64). The guest init is compiled with the same
+packages. `guest/images/lock-toolchain.sh` re-resolves them; a new lock changes the binaries.
+On macOS, `packaging/release/build-macos.sh HULL` builds with the clang, Swift and SDK in
+`packaging/release/macos-toolchain` (the release workflow uses that Xcode; a Mac with the
+Command Line Tools of the same release builds the same bytes) and the deployment target
+`runner/Makefile` states. A host build of the release commit can then be compared with the
+bundle's binaries, and a release whose binaries match a qualified build carries that
+qualification.
 
 A draft is published only after its install path is qualified: on each platform, download the
 draft's files (`gh release download vX.Y.Z`), run `sudo bash install.sh --from . --trust

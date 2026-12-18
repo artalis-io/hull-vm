@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The release compilers are pinned. Linux release binaries and the guest init are built in the
+  digest-pinned base image with a toolchain locked by SHA-256 (`packaging/release/build-linux.sh`);
+  macOS ones with a pinned Xcode, clang, Swift and SDK and a stated deployment target, macOS 15.0
+  (`packaging/release/build-macos.sh`). Any host can rebuild a release's binaries byte for byte.
 - `install.sh` no longer tells you to add trusted signers when it kept an existing trust file
   that already names some (an upgrade without `--trust`).
 
