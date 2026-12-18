@@ -1127,6 +1127,13 @@ appended was refused before anything changed (exit 10, "nothing was installed");
 `install.sh --uninstall` removed the service, `/usr/local/lib/hull-vm`, `/etc/hull-vm`, the CLI
 and the group, and the suite then ran on a fresh reinstall.
 
-**Not covered:** the `curl … | sudo bash` download itself (the draft's URLs are not public; the
-runs used `--from` with the draft's files, and the published URLs were checked by digest only);
-`--uninstall` on ARM64 and macOS; an upgrade over an existing install by `install.sh`.
+After publishing, the public one-liner (`curl -fsSL …/releases/latest/download/install.sh | sudo
+bash`) was run on the macOS host over the draft-installed 0.4.0: it downloaded the bundle, checked
+its digest (`45b28220…`), replaced every installed file with the bundle's bytes (compared again
+afterwards), kept the existing `/etc/hull-vm/trust.json` unchanged, and the runner came back on
+0.4.0. It also printed the "add the signers you trust" hint although the kept trust file names
+signers: a wording bug, fixed in `install.sh` after 0.4.0. The suite was not rerun after this
+upgrade (the binaries are the ones that passed above).
+
+**Not covered:** the `curl … | sudo bash` download on Linux; `--uninstall` on ARM64 and macOS; an
+upgrade by `install.sh` over a Linux install.

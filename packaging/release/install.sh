@@ -150,7 +150,8 @@ install -d -m 0755 "$CLI_DIR"
 install -m 0755 "$b/bin/hull-vm" "$CLI_DIR/hull-vm"
 
 say "Hull-VM $VERSION installed: the runner is running, the CLI is $CLI_DIR/hull-vm"
-if [ -z "$TRUST" ]; then
+# Without --trust an existing trust file is kept: point at it only when it names no signer.
+if [ -z "$TRUST" ] && ! grep -q '"public_key"' /etc/hull-vm/trust.json 2>/dev/null; then
     say "next: add the signers you trust to /etc/hull-vm/trust.json (docs/runbook.md, \"Install\"); until then every package is refused"
 fi
 say "remove it again with: sudo bash install.sh --uninstall"

@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `install.sh` no longer tells you to add trusted signers when it kept an existing trust file
+  that already names some (an upgrade without `--trust`).
+
 ## 0.4.0 (2026-12-17)
 
 - macOS ARM64 (Virtualization.framework) is **qualified** as a single-operator launchd system
