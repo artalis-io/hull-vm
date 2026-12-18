@@ -356,7 +356,7 @@ if [ -n "$SBX" ]; then
         while IFS= read -r l; do case "$l" in
             PASS:*) np=$((np+1)); ok "probe: ${l#PASS: }";;
             FAIL:*) np=$((np+1)); bad "probe: ${l#FAIL: }";; esac; done < "$W/probe.out"
-        [ "$np" = 22 ] && ok "the probe ran all 22 checks" || bad "probe checks run" "$np of 22, wrapper rc $prc: $(tail -1 "$W/probe.out")"
+        [ "$np" = 24 ] && ok "the probe ran all 24 checks" || bad "probe checks run" "$np of 24, wrapper rc $prc: $(tail -1 "$W/probe.out")"
         # The wrapper's own check (the backstop to the runner's): a helper in
         # a group-writable directory, or named through a link, is refused
         # (status 125) before it drops privileges or runs anything.

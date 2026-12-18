@@ -109,7 +109,7 @@ per-axis config keys (`config.c`) and the new files.
    directories), then re-qualify Milestone 3 on macOS. On Linux the same check is a regression
    run.
 2. **With it:** G20 (teardown on a worker), G21 (record the provider), C audit L1 and L3.
-3. **Later:** narrow `sysctl-read` (C audit L2) after a spike; a watchdog for the helper's own
+3. **Later:** narrow `sysctl-read` (C audit L2) after a spike (done in `f8cfcac`); a watchdog for the helper's own
    memory and CPU.
 
 ## 7. Changes made
