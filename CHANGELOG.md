@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- macOS: the VMM helper's sandbox allows only the nine sysctls Virtualization.framework reads,
+  no longer every sysctl. A compromised helper can no longer list the host's processes
+  (`kern.proc`); the confinement probe checks it (C audit L2).
 - The release compilers are pinned. Linux release binaries and the guest init are built in the
   digest-pinned base image with a toolchain locked by SHA-256 (`packaging/release/build-linux.sh`);
   macOS ones with a pinned Xcode, clang, Swift and SDK and a stated deployment target, macOS 15.0
