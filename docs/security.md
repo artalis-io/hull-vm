@@ -67,6 +67,45 @@ The runner itself parses only:
 - the TLS ClientHello prefix (`sni.c`, bounds-checked, with tests for every truncation and every
   inflated length).
 
+## Host hardening
+
+**Binaries.** The runner, Keel, the sandbox wrapper and the guest init are built with the set
+Hull's release build uses (`runner/Makefile` `HARDEN`; Hull's `mk/hardening.mk`):
+- stack canaries and `-fstack-clash-protection`;
+- `_FORTIFY_SOURCE=3`;
+- automatic variables zeroed, and call-used registers zeroed on return;
+- `-fcf-protection=full` on x86-64, `-mbranch-protection=standard` on ARM64;
+- `-fno-plt` and `-fno-common`;
+- on Linux, a PIE with full RELRO (`-z now`), a non-executable stack and separate code pages.
+
+The guest init is a static PIE with the same flags. On x86-64 the runner and the init carry
+the IBT and shadow-stack properties; on ARM64 the linker drops BTI because not every linked
+object has it. `packaging/release/check-hardening.sh` checks PIE, RELRO, `BIND_NOW`, the
+non-executable stack, the stack protector and FORTIFY on every Linux release binary
+(`bundle.sh`) and on the init (`build-images.sh`). macOS's e2fsprogs, whose `debugfs` reads
+guest-written drives, gets the subset Apple clang has.
+
+**The service (Linux).** systemd runs the runner with:
+- `NoNewPrivileges` (nothing it execs is setuid: it drops privileges itself);
+- `ProtectSystem=full`, `ProtectHome=read-only`, `PrivateTmp`, and only its own state, run and
+  cgroup directories writable;
+- kernel modules, kernel logs and the hostname protected;
+- no realtime scheduling, no set-uid files, a locked personality, native syscalls only;
+- address families: Unix, IPv4, IPv6 and netlink;
+- a syscall deny list (clock, debug, module, raw I/O, reboot, swap, CPU emulation, obsolete);
+- a bounding set without the capabilities it never uses (module loading, raw I/O, ptrace,
+  clock, audit, MAC, BPF, among others).
+
+The jailer and the VMMs inherit all of it. Left out, because the runner needs what they would
+take: `PrivateDevices`, `DevicePolicy` and `ProtectClock` (`/dev/kvm` and the jailer's device
+nodes), `ProtectControlGroups` and `ProtectKernelTunables` (the per-VM cgroups),
+`RestrictNamespaces` (the jailer), `PrivateNetwork` (the broker), `ProtectProc` (the reaper).
+
+**The root runner itself** is not confined by a sandbox of its own, on either platform: its
+work is privileged (jails, ownership, the jailer, killing VMMs), and its children inherit a
+sandbox. It is contained by doing little as root (above), the trusted-path check, and on
+Linux the unit. Everything that parses untrusted input runs unprivileged and sealed.
+
 ## Approval binding
 
 `review_digest = sha256({artifact, input, policy, signature})`. At launch the runner rebuilds all

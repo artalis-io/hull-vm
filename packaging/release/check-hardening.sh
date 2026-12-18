@@ -21,7 +21,8 @@ for f in "$@"; do
     miss=()
     h=$(readelf -hW "$f") || { echo "$f: not an ELF file"; bad=1; continue; }
     l=$(readelf -lW "$f"); d=$(readelf -dW "$f" 2>/dev/null || true)
-    syms=$( { readelf --dyn-syms -W "$f"; readelf -sW "$f"; } 2>/dev/null | awk '{print $8}')
+    # Symbol names without their version (__stack_chk_fail@GLIBC_2.4).
+    syms=$( { readelf --dyn-syms -W "$f"; readelf -sW "$f"; } 2>/dev/null | awk '{sub(/@.*/, "", $8); print $8}')
     grep -q 'Type:[[:space:]]*DYN' <<<"$h" || miss+=("PIE")
     grep -q 'GNU_RELRO' <<<"$l" || miss+=("RELRO")
     # A static PIE has no dynamic section to say BIND_NOW: its RELRO is applied

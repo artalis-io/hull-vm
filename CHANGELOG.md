@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Hardening. The runner, Keel, the sandbox wrapper and the guest init are built with Hull's
+  release hardening set (`_FORTIFY_SOURCE=3`, stack clash protection, zeroed automatic
+  variables, CET or BTI/PAC, `-z noexecstack`, among others); the init is a static PIE. Linux
+  release binaries are checked for it (`packaging/release/check-hardening.sh`). The systemd
+  unit sets `NoNewPrivileges` and restricts kernel access, syscalls, capabilities and address
+  families (docs/security.md, "Host hardening"). New image digests.
 - The release compilers are pinned. Linux release binaries and the guest init are built in the
   digest-pinned base image with a toolchain locked by SHA-256 (`packaging/release/build-linux.sh`);
   macOS ones with a pinned Xcode, clang, Swift and SDK and a stated deployment target, macOS 15.0
