@@ -12,8 +12,8 @@
 #   HULL_BIN    macOS only: hull-darwin-arm64 (checked against pinned.sha256)
 #
 # Expects the runner and the CLI (cli/hull-vm) built with the pinned toolchain:
-# on Linux by packaging/release/build-linux.sh (checked by its stamp), on macOS
-# by `make -C runner` with packaging/release/macos-toolchain (checked here). Writes
+# packaging/release/build-linux.sh or build-macos.sh (checked by their stamp,
+# and on macOS the active toolchain too). Writes
 # OUT_DIR/hull-vm-VERSION-PLATFORM.tar.gz, laid out as:
 #   bin/        hull-vm (the CLI), hull-vm-runner [, hull-vm-vz, hull-vm-sandbox]
 #   images/     the guest images [Linux: firecracker, jailer, hull, SHA256SUMS]
@@ -61,7 +61,9 @@ case "$PLAT" in
         [ "$(cat "$build/toolchain" 2>/dev/null)" = "$(grep '^tool' "$repo/guest/images/$lock" | sha | cut -d' ' -f1)" ] ||
             die "the runner and CLI were not built by packaging/release/build-linux.sh with the current toolchain lock" ;;
     darwin-arm64)
-        "$here/check-macos-toolchain.sh" || die "not the pinned macOS toolchain" ;;
+        "$here/check-macos-toolchain.sh" || die "not the pinned macOS toolchain"
+        [ "$(cat "$build/toolchain" 2>/dev/null)" = "$(sha "$here/macos-toolchain" | cut -d' ' -f1)" ] ||
+            die "the runner and CLI were not built by packaging/release/build-macos.sh" ;;
 esac
 # A release's binaries report its version (a dev build, X.Y.Z-dev.SHA, reports X.Y.Z).
 base=${VER%%[-+]*}
