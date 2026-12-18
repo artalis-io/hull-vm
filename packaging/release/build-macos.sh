@@ -19,7 +19,7 @@ here=$(cd "$(dirname "$0")" && pwd -P)
 repo=$(cd "$here/../.." && pwd -P)
 die() { echo "build-macos: $*" >&2; exit 10; }
 [ "$(uname -s)-$(uname -m)" = Darwin-arm64 ] || die "build on macOS on Apple silicon"
-want=$(awk '$2=="hull-darwin-arm64"{print $1}' "$repo/packaging/macos/pinned.sha256")
+want=$(awk '$1!~/^#/ && $2=="hull-darwin-arm64"{print $1}' "$repo/packaging/macos/pinned.sha256")
 [ "$(shasum -a 256 "$HULLB" | cut -d' ' -f1)" = "$want" ] || die "$HULLB is not the pinned hull ($want)"
 "$here/check-macos-toolchain.sh"
 MACOSX_DEPLOYMENT_TARGET=$(sed -n 's/^ *export MACOSX_DEPLOYMENT_TARGET := *//p' "$repo/runner/Makefile")

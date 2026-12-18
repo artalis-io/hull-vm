@@ -34,7 +34,7 @@ sha() { if command -v sha256sum >/dev/null; then sha256sum "$@"; else shasum -a 
 check_pins() { # pin-file dir names...: each named file in dir matches its pinned digest
     local pins=$1 dir=$2 n want got; shift 2
     for n in "$@"; do
-        want=$(awk -v n="$n" '$2==n{print $1}' "$pins")
+        want=$(awk -v n="$n" '$1!~/^#/ && $2==n{print $1}' "$pins")
         [ -n "$want" ] || die "$n has no digest in $pins"
         got=$(sha "$dir/$n" | cut -d' ' -f1)
         [ "$got" = "$want" ] || die "$dir/$n is $got, not the qualified $want ($pins)"
@@ -91,7 +91,7 @@ case "$PLAT" in
         cp -R "$repo/packaging/systemd" "$b/packaging/systemd" ;;
     darwin-arm64)
         check_pins "$repo/packaging/macos/pinned.sha256" "$IMG" vmlinux rootfs.ext4 build-rootfs.ext4
-        [ "$(sha "$HULLB" | cut -d' ' -f1)" = "$(awk '$2=="hull-darwin-arm64"{print $1}' "$repo/packaging/macos/pinned.sha256")" ] ||
+        [ "$(sha "$HULLB" | cut -d' ' -f1)" = "$(awk '$1!~/^#/ && $2=="hull-darwin-arm64"{print $1}' "$repo/packaging/macos/pinned.sha256")" ] ||
             die "$HULLB is not the pinned hull-darwin-arm64"
         for f in hull-vm-vz hull-vm-sandbox; do install -m 0755 "$build/$f" "$b/bin/$f"; done
         codesign -d --entitlements - "$b/bin/hull-vm-vz" 2>/dev/null | grep -q com.apple.security.virtualization ||

@@ -29,7 +29,7 @@ case "$(uname -s)-$(uname -m)" in
     *) die "build on Linux x86-64 or ARM64" ;;
 esac
 HULLB=$(cd "$(dirname "$HULLB")" && pwd -P)/$(basename "$HULLB")
-want=$(awk '$2=="hull"{print $1}' "$here/$PLAT.sha256")
+want=$(awk '$1!~/^#/ && $2=="hull"{print $1}' "$here/$PLAT.sha256")
 [ "$(sha256sum "$HULLB" | cut -d' ' -f1)" = "$want" ] || die "$HULLB is not the pinned hull ($want)"
 
 make -C "$repo/runner" deps HULL="$HULLB"

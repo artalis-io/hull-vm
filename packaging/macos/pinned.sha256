@@ -1,8 +1,8 @@
 # The qualified macOS arm64 set (docs/qualification.md, Milestone 3). Checked
 # by install-system.sh before anything is installed; a file that does not match
 # is refused. Update only with a qualification record naming the new digests.
-# rootfs.ext4 and build-rootfs.ext4: the hardened init (branch harden), pending
-# that record.
+# The two root filesystems: the hardened init (branch harden), pending that
+# record.
 #
 # Guest images: the Linux-built arm64 set (guest/images/build-images.sh on an
 # aarch64 host, reproducible since 044ccab; the same bytes as Milestone 2).

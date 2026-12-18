@@ -60,7 +60,7 @@ num() { case "$1" in ''|*[!0-9]*) return 1 ;; esac; }
 num "$POOL_UID" && num "$POOL_COUNT" && num "$VCPUS" && num "$MEM_MIB" || die "POOL_UID, POOL_COUNT, VCPUS and MEM_MIB are numbers"
 [ "$POOL_UID" -ge 500 ] && [ "$POOL_COUNT" -ge 1 ] && [ "$POOL_COUNT" -le 100 ] || die "POOL_UID >= 500, POOL_COUNT 1..100"
 sha() { shasum -a 256 "$1" | cut -d' ' -f1; }
-pinned() { awk -v n="$1" '$2==n{print $1}' "$here/pinned.sha256"; }
+pinned() { awk -v n="$1" '$1!~/^#/ && $2==n{print $1}' "$here/pinned.sha256"; }
 for f in vmlinux rootfs.ext4 build-rootfs.ext4; do
     [ -f "$IMG/$f" ] || die "$IMG/$f is missing"
     [ "$(sha "$IMG/$f")" = "$(pinned "$f")" ] || die "$IMG/$f does not match pinned.sha256"
