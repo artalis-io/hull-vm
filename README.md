@@ -63,8 +63,10 @@ real hardware. The suite covers:
 | macOS ARM64 (Apple M1 Max, macOS 26.6.2) | Virtualization.framework · sandbox + role accounts | **qualified**, single-operator launchd install | 103 passed, 0 failed (fresh install and upgrade) |
 | Windows 11 x86-64 | Hyper-V | planned | — |
 
-All three were qualified on the same commit, `77349d1`. The record names the exact tree, binary
-and image digests, kernel, and every check that does not apply on a platform:
+All three were qualified on the same commit, `77349d1`, and again on release 0.4.0: its own
+`install.sh` and bundles, installed on each platform and run through the full suite before the
+release was published. The record names the exact tree, binary and image digests, kernel, and
+every check that does not apply on a platform:
 [docs/qualification.md](docs/qualification.md).
 
 Qualification is per host and per configuration. On macOS, guest memory and vCPUs are hard
@@ -73,22 +75,21 @@ with the account pool as the cap on concurrent VMs.
 
 ## Quick start
 
-Linux, with KVM and cgroup v2:
+Linux (x86-64 or ARM64, with KVM, cgroup v2 and systemd 254 or later) or macOS on Apple silicon:
 
 ```sh
-git clone https://github.com/artalis-io/hull-vm.git && cd hull-vm
-git submodule update --init runner/vendor/keel
-make -C runner HULL=hull && make -C runner test
-guest/images/build-images.sh OUT          # pinned kernel, root filesystems, Firecracker, jailer
-sudo packaging/install-system.sh runner/build/linux-x86_64/hull-vm-runner OUT "$USER" trust.json
+curl -fsSL https://github.com/artalis-io/hull-vm/releases/latest/download/install.sh | sudo bash
 ```
 
-macOS, on Apple silicon:
+The installer knows the SHA-256 of its release's bundles and refuses anything else. It installs
+the runner as a system service and the CLI as `/usr/local/bin/hull-vm`, and adds you to group
+`hull-vm`. Pass `--trust trust.json` to install the signers you trust (until then every package
+is refused; through the pipe: `sudo bash -s -- --trust trust.json`), and `--uninstall` to remove
+it all again. To read it first:
 
 ```sh
-make -C runner                            # runner, VMM helper, sandbox wrapper
-packaging/macos/build-e2fsprogs.sh E2FS
-sudo packaging/macos/install-system.sh runner/build/darwin-arm64 IMAGES E2FS HULL "$USER" trust.json
+curl -fsSLO https://github.com/artalis-io/hull-vm/releases/latest/download/install.sh
+less install.sh && sudo bash install.sh --trust trust.json
 ```
 
 Then:
@@ -101,8 +102,9 @@ hull-vm status | logs RUN --follow | allow RUN ORIGIN --ttl 5m | revoke RUN ORIG
 ```
 
 The [runbook](docs/runbook.md) covers trust and policy files, the runner configuration, dev
-mode, upgrades and troubleshooting. Every download is pinned and checksum-verified. The arm64
-images for macOS are built on Linux and checked against `packaging/macos/pinned.sha256` at install.
+mode, upgrades, building from source and troubleshooting. Every download is pinned and
+checksum-verified, and each release's bundles carry GitHub build provenance
+(`gh attestation verify FILE --repo artalis-io/hull-vm`).
 
 ## How it works
 
@@ -156,7 +158,6 @@ hull-vm/
 - [Qualification record](docs/qualification.md) · [Audits](docs/audits/)
 - [References](docs/references.md) · [Changelog](CHANGELOG.md) · [Contributor guide](AGENTS.md)
 
-Version 0.3.0 is the latest release. `main` adds the qualified macOS system install and the
-trusted-path checks; see the [changelog](CHANGELOG.md).
+Version 0.4.0 is the latest release; see the [changelog](CHANGELOG.md).
 
 Licence: AGPL-3.0-or-later.

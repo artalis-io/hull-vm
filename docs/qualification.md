@@ -2,9 +2,9 @@
 
 | Milestone | Status | Commit |
 |---|---|---|
-| 1. Linux x86-64, KVM, Firecracker | **qualified**; regression-qualified again at `f23f697` and `044ccab` | `0896ca9`, `f23f697`, `044ccab` |
-| 2. Linux ARM64, KVM, Firecracker | **qualified** on DGX Spark GB10 with the vendor 7.0 kernel (see "Milestone 2"); re-qualified at `044ccab` | `f23f697`, `044ccab` |
-| 3. macOS ARM64, Virtualization.framework | **qualified** for a single-operator launchd install on an M1 Max, macOS 26.6.2: re-qualified at `77349d1` after the 2026-12-17 audit (fresh install and upgrade, 103/0/3 each; see "Milestone 3"). The install at `057416f` is superseded and must be upgraded | `77349d1` (`057416f` superseded) |
+| 1. Linux x86-64, KVM, Firecracker | **qualified**; regression-qualified again at `f23f697` and `044ccab`; release `v0.4.0` qualified through its installer (see "Release 0.4.0") | `0896ca9`, `f23f697`, `044ccab`, `a047b62` |
+| 2. Linux ARM64, KVM, Firecracker | **qualified** on DGX Spark GB10 with the vendor 7.0 kernel (see "Milestone 2"); re-qualified at `044ccab`; release `v0.4.0` qualified through its installer | `f23f697`, `044ccab`, `a047b62` |
+| 3. macOS ARM64, Virtualization.framework | **qualified** for a single-operator launchd install on an M1 Max, macOS 26.6.2: re-qualified at `77349d1` after the 2026-12-17 audit (fresh install and upgrade, 103/0/3 each; see "Milestone 3"). The install at `057416f` is superseded and must be upgraded. Release `v0.4.0` qualified through its installer | `77349d1`, `a047b62` (`057416f` superseded) |
 | 4. Windows 11 x86-64 | not started | |
 
 VM qualification means `runner/tests/e2e_kvm.sh` on real KVM hardware, against a system install.
@@ -1083,3 +1083,50 @@ The installed files and the qualification helper matched the clones byte for byt
 were clean before and after the runs. `make test` passed 24 tests on every host. CI was green at
 `7f73f06`. The macOS system install was not rerun for this change: the fix is in shared JSON
 encoding, covered on macOS by `make test` and CI only.
+
+## Release 0.4.0 (`a047b62`)
+
+The first release with per-platform bundles and a one-line `install.sh`. The release workflow
+built the bundles from the signed tag `v0.4.0` (`a047b62`, whose sources differ from the qualified
+`77349d1` only in the version strings, the release machinery and docs) and made a draft. The
+draft's own files were qualified before it was published: on each platform they were fetched from
+the draft (`gh release download v0.4.0`), installed with the draft's `install.sh --from DIR
+--trust WORK/trust.json`, compared byte for byte with the bundle, and run through the full suite
+with the installed CLI and runner. The test scripts and sample came from a clean clone at the tag.
+The published release is the same files: the public URLs were downloaded again after publishing
+and matched `SHA256SUMS`.
+
+| Asset | SHA-256 |
+|---|---|
+| `hull-vm-0.4.0-linux-x86_64.tar.gz` | `7b7376a24e8c8f96730f1df6534ddd44cc0299c9cd78feab1ffca32f61840e74` |
+| `hull-vm-0.4.0-linux-aarch64.tar.gz` | `8a8dacc0ae179780564e4162aa98aadc5f9d8da84616995c3d9d6355da6e273c` |
+| `hull-vm-0.4.0-darwin-arm64.tar.gz` | `45b2822076ecfb3697e20e5c062bc2d52859b2c500a6f2c10e1eb839c0fc0491` |
+| `install.sh` | `33585edd06a85ab1f05850a3077213d47b3efffd6f44fbb9d251c7d6117ce444` |
+| `SHA256SUMS` | `a5d3811bce8319d2fae7e17709ba06a74f9c66e9d053f2896e823b52ea25d02a` |
+
+The bundles and `install.sh` carry GitHub build provenance (`gh attestation verify`). The guest
+images, `hull`, Firecracker, the jailer, e2fsprogs, `hull-vm-vz` and `hull-vm-sandbox` are the
+qualified `77349d1` files, byte for byte. The runner and CLI are new builds (the version string):
+
+| | x86-64 (core-1) | ARM64 (spark-3eb0) | macOS ARM64 (M1 Max, 26.6.2) |
+|---|---|---|---|
+| runner | `124b75ee…` | `283773ea…` | `c975434b…` |
+| CLI | `6d853020…` | `61a84d37…` | `fc0e0540…` |
+| Same bytes from a local build of the tag | yes, both | no (toolchain differs) | no (toolchain differs) |
+| Install | after `uninstall-system.sh` of the `77349d1` install | after `uninstall-system.sh` | after `packaging/macos/uninstall-system.sh` |
+| Installed files = bundle | yes | yes | yes |
+| Acceptance | KVM suite **85 passed, 0 failed** | KVM suite **85 passed, 0 failed** | **103 passed, 0 failed**, 3 not applicable |
+| `e2e_process.sh` | 42/42 | 42/42 | |
+
+Linux ran `RESTART=1 CRASH=1 REAPER=1 GUEST_EXIT=1 DUP_LABEL=1` with a development Hull; macOS ran
+`HV_TARGET=macos-system RESTART=1 CRASH=1 GUEST_EXIT=1 DUP_LABEL=1` (the three checks not
+applicable are the Linux cgroup and systemd ones). The trees were clean before and after.
+
+The installer itself, beyond the install: on x86-64 and macOS a copy of the bundle with one byte
+appended was refused before anything changed (exit 10, "nothing was installed"); on x86-64
+`install.sh --uninstall` removed the service, `/usr/local/lib/hull-vm`, `/etc/hull-vm`, the CLI
+and the group, and the suite then ran on a fresh reinstall.
+
+**Not covered:** the `curl … | sudo bash` download itself (the draft's URLs are not public; the
+runs used `--from` with the draft's files, and the published URLs were checked by digest only);
+`--uninstall` on ARM64 and macOS; an upgrade over an existing install by `install.sh`.
