@@ -1137,3 +1137,78 @@ upgrade (the binaries are the ones that passed above).
 
 **Not covered:** the `curl … | sudo bash` download on Linux; `--uninstall` on ARM64 and macOS; an
 upgrade by `install.sh` over a Linux install.
+
+## Hardening and the narrowed macOS sysctls (`1199d5b`)
+
+The candidate `1199d5b6d3cbc7d701c15294e566c63ca6ce891f` (PR #20) is the compiler, linker and
+systemd hardening (`bd80b23`, `49c4399`, `ecafa50`) with the macOS sysctl narrowing (C audit L2,
+`f8cfcac`, `c052c92`, PR #19) merged in. It changes every runner binary and, through the hardened
+init, both root filesystems on both architectures, so all three platforms were qualified again.
+
+**The files qualified are CI's.** The release workflow built dev release `0.4.0-dev.bd76bcf`
+(run 50319377639) from GitHub's merge ref for PR #20, `bd76bcf94454edf1ed73d553f986bf93d9916227`,
+whose parents are main `49a1eb1` and the candidate. Main is an ancestor of the candidate, so the
+two commits have the same tree (`12901000d81b80dd71cb912b1a32994766201667`): the bundles were
+built from the candidate's sources. A pinned build of `1199d5b` (`build-linux.sh` on each Linux
+host, `build-macos.sh` on the Mac) gave CI's runner and CLI byte for byte on all three.
+
+| Asset | SHA-256 |
+|---|---|
+| `hull-vm-0.4.0-dev.bd76bcf-linux-x86_64.tar.gz` | `da9e8fbae2725a703b865f559276ec25b9d3363496ee65cdc2c5d6a153fa27d4` |
+| `hull-vm-0.4.0-dev.bd76bcf-linux-aarch64.tar.gz` | `313eb5296965e0a3e386035373976a8a85e3e6336fe72b366a9ae706e1368e4e` |
+| `hull-vm-0.4.0-dev.bd76bcf-darwin-arm64.tar.gz` | `30580c2eb39614e7a34c0b697dad62ab0006e7870ce46906e637264820f90b8e` |
+| `install.sh` | `673ea8f993fe1664d456559e3e6328fc6d3c5cd9dbd591677046694311d6f620` |
+| `SHA256SUMS` | `1c6bf940105e4f64704bcb533db3d83fb723e3c112e29df37edf6b3d9fd9033d` |
+
+| File | x86-64 | ARM64 | macOS ARM64 |
+|---|---|---|---|
+| runner | `d180ae5c5c36fa502604e22b6024c1e42e7f5b69bbd95f445f1bbb6b1c932a66` | `1c4a9ac35767e278ec9d165f807e8dc7e940578247e877e2a5872e42b0ae8bda` | `6991a5fd5b940220160f792e56c8c71310880125c897e58f0b192d6471f1c2cc` |
+| CLI (unchanged since the toolchain pin) | `d335521161ff75841085602ab8d0d9e15736b061a1ebaabb59201a989c7e9163` | `61a84d37c0955d544ae13f624a7445f0dfdc0da6c4d4ad3b074def845726420c` | `f01f937a7b1bc0ed294ca1d5725ad181e21c41f266d8ea6a6828dcdf2c7e2c34` |
+| `rootfs.ext4` | `bc8391206c7821faf199da3b89e4ae0d59af50cc4ce23fdd90076205feca4565` | `fa4634ba741b661feac20f09ba6b56250cc769f30f2d6d5b4d5ec057c3b81480` | the ARM64 file |
+| `build-rootfs.ext4` | `ffa86f44ce6415b49daa089d6c3498c0784020aafeb7e4a0473b7ad90f559264` | `c86079b02bf86e8cae6022c7bbb170b50dd6447c148eb07390f7c002ea93cd35` | the ARM64 file |
+| `hull-vm-sandbox` | | | `7e5c5e6ed0b75ef6593fe276beb1029340c14b9dcee408cc2989684ff8486065` (L2) |
+| `hull-vm-vz` (unchanged) | | | `c8a664e1d62beaaeff290d3120dc9fcd1d95e861b8b8c2939c61afa7053749a0` |
+| `mke2fs` / `debugfs` | | | `177361865af53da6ccd781851a9a08ec754fbb65a034354f743791d2f8fb0ae1` / `713851c58349cab388bbabf8948d22f8a8b5c48d748c339710f32b2eb78ede58` |
+
+`vmlinux`, Firecracker, the jailer and `hull` are unchanged. `check-hardening.sh` passed on
+both Linux runners and CLIs and on both inits (x86-64: IBT and SHSTK; ARM64: no BTI, see
+docs/security.md).
+
+**Staging.** Everything root ran was first copied into a root-owned directory whose ancestors
+only root can write (`/usr/local/lib/hull-vm-stage/` on Linux, `/Library/Hull-VM-Qual/` on
+macOS) and checked there against the full digests above, written into the commands rather
+than read from the copied `SHA256SUMS`: the installer, the bundle and the trust file; on
+macOS also the suite and `qual-dropin.sh` (a `git archive` of `1199d5b`, `8cd0a55c…`) and the
+confinement probe (`4b8123b2…`, from the pinned Mac build). The macOS suite ran as root with
+`PATH=/usr/bin:/bin:/usr/sbin:/sbin`. Its work directory stays the operator's (the CLI runs as
+SUDO_USER from it); root executes nothing from it. On Linux the suite runs as the user and
+reaches root only through the root-owned copies of `qual-dropin.sh` and the uninstaller, which
+matched the candidate.
+
+| | x86-64 (core-1) | ARM64 (spark-3eb0) | macOS ARM64 (M1 Max, 26.6.2) |
+|---|---|---|---|
+| Install | `install.sh --from` over the 0.4.0 install (an upgrade) | upgrade over 0.4.0, then `--uninstall` (no files, unit or group left), then a fresh install | `--uninstall` of 0.4.0 (no files, LaunchDaemon, pool accounts or group left), then a fresh install |
+| Installed files = bundle | yes (11 files) | yes (11 files) | yes (runner, helpers, CLI, `hull`, e2fsprogs, uninstaller, images, trust file) |
+| Acceptance | KVM suite **85 passed, 0 failed** | KVM suite **85 passed, 0 failed** | **105 passed, 0 failed**, 3 not applicable; exit status 0 |
+| `e2e_process.sh` | 42/42 | 42/42 | |
+
+Linux ran `RESTART=1 CRASH=1 REAPER=1 GUEST_EXIT=1 DUP_LABEL=1` with a development Hull
+against the hardened unit (`NoNewPrivileges=yes`, the syscall deny list, the address families
+and the bounding set active; `systemd-analyze security`: 5.4). The unit's journal from the
+install to the end of the suite shows no SIGSYS, seccomp or status=31 line on either host;
+the only abnormal exits are the two SIGKILLs the CRASH checks send. The kernel's seccomp
+audit records were not read (they need root). macOS ran `HV_TARGET=macos-system RESTART=1
+CRASH=1 GUEST_EXIT=1 DUP_LABEL=1`; the confinement probe's new checks passed: `kern.hv_support`
+readable, `kern.proc` (every host process) denied. The clean clones were unchanged before and
+after.
+
+This round closes two of the installer gaps left by 0.4.0: an upgrade by `install.sh` over a
+Linux install, and `--uninstall` on ARM64 and macOS.
+
+**Not qualification evidence:** the published-URL install (`curl … | sudo bash`). Dev releases
+are not published; it is a smoke test after the next release is published, on Linux too.
+
+The merged tree adds only this record, the audit note, and the comments in the two Linux pin
+files, which are not shipped. `packaging/macos/pinned.sha256` ships in the macOS bundle, so it
+is left as qualified, including its "pending that record" comment line; the next change to
+that file updates it.
