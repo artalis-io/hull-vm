@@ -155,6 +155,7 @@ hull-vm/
 - [Runbook](docs/runbook.md): build, install, use, qualify
 - [Design](docs/design.md) · [Security](docs/security.md) · [Permissions](docs/permissions.md)
 - [Architecture](docs/architecture.md) · [Backends](docs/backends.md)
+- [Guest jobs (`hull-vm-jobs/1`)](docs/jobs.md): the Forge job protocol, in progress
 - [Qualification record](docs/qualification.md) · [Audits](docs/audits/)
 - [References](docs/references.md) · [Changelog](CHANGELOG.md) · [Contributor guide](AGENTS.md)
 
