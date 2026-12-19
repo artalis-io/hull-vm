@@ -420,4 +420,4 @@ on which tree, and what is not verified: docs/qualification.md.
   `systemctl {start,stop,restart,status} hull-vm-runner` (removable afterwards).
 - Re-signing in the CLI now (H1); propose `hull sign` upstream.
 - Guest kernel built here: kernel.org 7.2.15 with Firecracker's CI config plus Landlock (H6, H7).
-- Licence: AGPL-3.0-or-later, as Hull and hscli.
+- Hull-VM is available under AGPL-3.0-or-later or a [commercial agreement](../LICENSING.md).
