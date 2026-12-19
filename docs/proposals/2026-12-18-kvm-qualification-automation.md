@@ -1,6 +1,7 @@
 # Proposal: automated KVM qualification on the Linux hosts
 
-Status: **proposed 2026-12-18**, for review. Nothing here is built yet.
+Status: **approved 2026-12-19** with the decisions at the end (ephemeral just-in-time runners:
+§4a). Nothing here is built yet.
 
 ## Why
 
@@ -93,7 +94,8 @@ Each host gets a dedicated account, `hvqual`:
 - not in `docker`, not in `adm`;
 - a member of `hull-vm`, which the suite needs to reach the runner socket.
 
-The Actions runner runs as `hvqual` (a systemd service, a fixed version, checked by digest).
+The Actions runner runs as `hvqual`: a fixed runner version, checked by digest, started fresh
+for every job (§4a).
 
 Root is reachable only through **one root-owned wrapper**,
 `/usr/local/lib/hull-vm-qual/qual-root`, which `hvqual` may run with `sudo -n` and nothing else.
@@ -117,6 +119,37 @@ checked by digest. A change to either is a new one-time `sudo` step, as today.
 `e2e_kvm.sh` gets a `QUAL_ROOT=` mode that calls the wrapper instead of the individual `sudo -n`
 commands and Docker. The current mode stays for manual runs.
 
+## 4a. Ephemeral runners and the token that makes them
+
+Each job gets a fresh runner, registered just in time and gone when the job ends. A JIT
+registration needs a GitHub credential that can manage the organisation's self-hosted
+runners. A compromised job must not be able to read that credential, or it could register
+runners of its own, so it never reaches `hvqual`:
+
+- **The credential:** a GitHub App installed on the organisation with one permission,
+  self-hosted runners (read and write), and access to this repository only. Its private key is
+  `/etc/hull-vm-qual/app.pem` (root's, 0400). Nothing else on the host uses it.
+- **The minter:** a root-owned systemd service, `hull-vm-qual-mint`. In a loop, it:
+  - waits until no runner is running;
+  - signs a short-lived App token;
+  - calls `generate-jitconfig` for the runner group of §3, with the host's label and a unique
+    name;
+  - writes the returned one-time config to a fresh `0600` file owned by `hvqual`;
+  - starts the runner as `hvqual` (`systemd-run --uid=hvqual`, with the unit's sandboxing)
+    with `--jitconfig`;
+  - when the runner exits (one job, or a 1-hour idle timeout), removes the runner's home and
+    workspace (`/var/lib/hull-vm-qual/runner`, recreated empty) and loops.
+- **What a job can reach:** its own one-time config, already spent. It never sees the App key
+  or the App token. The minter takes no input from the job.
+- **Cleanup between jobs:**
+  - every file the runner account wrote outside the per-run evidence directory (§5) is
+    removed;
+  - any process left behind by `hvqual` is killed (`loginctl terminate-user hvqual`);
+  - the qualification install itself is reset by the next job's `install`.
+
+The minter uses `curl` and `openssl` from the system, and the runner tarball is checked
+against a pinned digest. The App key is the operator's to create and rotate (§7).
+
 ## 5. Evidence and what leaves the host
 
 - **Stays on the host:** the full suite log, the qualification log and the work directory, in
@@ -137,11 +170,13 @@ operator runs the suite. The Linux automation does not wait for it.
 ## 7. One-time setup (the operator, with `sudo`, per host)
 
 1. Create `hvqual` and add it to `hull-vm`.
-2. Install the Actions runner as `hvqual` (registration token from the repository settings),
-   with labels `self-hosted, linux, kvm-<arch>`, in the runner group of §3.
-3. Install `qual-root`, `qual-dropin.sh` and the pinned `gh` root-owned under
-   `/usr/local/lib/hull-vm-qual/`, and the sudoers rule. A script in `packaging/qual/` does this
-   from a reviewed commit and prints the digests.
+2. Create the GitHub App (organisation; self-hosted runners read and write; this repository
+   only), once for both hosts. Put its key at `/etc/hull-vm-qual/app.pem` (0400, root) on
+   each host. Create the runner group of §3.
+3. Install `qual-root`, `qual-dropin.sh`, the pinned `gh`, the pinned runner tarball and the
+   minter root-owned under `/usr/local/lib/hull-vm-qual/`, plus the sudoers rule and the
+   minter's unit. A script in `packaging/qual/` does this from a reviewed commit and prints the
+   digests.
 4. Remove the old per-command NOPASSWD rules from the operator accounts.
 5. Create the `kvm-qualification` environment and its reviewer in the repository settings.
 
@@ -155,15 +190,11 @@ operator runs the suite. The Linux automation does not wait for it.
 4. The second host. Then `docs/runbook.md` ("Qualify") describes the automated path first and
    the manual one for macOS.
 
-## Decisions for the operator
+## Decisions (operator, 2026-12-19)
 
-1. **Approval:** a click for every run (recommended at first), or tag-triggered runs start
-   without one?
-2. **Runner lifetime:** a persistent runner that wipes its workspace per job (simpler,
-   recommended), or ephemeral just-in-time runners (each job a fresh registration; needs a
-   token-minting service on the host)?
-3. **Host rebuild:** keep the optional pinned rebuild on the hosts (rootless Docker for
-   `hvqual`), or rely on the hosted runners' reproducible builds and the attestation
-   (recommended: keep it optional, off by default)?
-4. **PR candidates:** qualify branches through `release`'s `workflow_dispatch` (attested, as
-   above; recommended), or also attest same-repository `pull_request` builds?
+1. **Approval:** a click for every run, tag-triggered ones included.
+2. **Runner lifetime:** ephemeral just-in-time runners, minted on the host (§4a).
+3. **Host rebuild:** optional and off by default. CI's reproducible builds and the attestation
+   carry the byte identity; `rebuild: true` needs rootless Docker for `hvqual`.
+4. **Candidates:** a branch is qualified through `release`'s `workflow_dispatch` (attested).
+   Pull-request builds stay unattested.
