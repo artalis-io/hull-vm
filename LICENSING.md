@@ -14,6 +14,10 @@ For proprietary embedding, distribution or hosting under different terms, contac
 
 Commercial rights apply only under a separate agreement with Artalis. The agreement identifies the covered components and permissions. Until then, the open source terms apply to the code offered here.
 
+## Contributions
+
+Read the [contributor terms](CONTRIBUTING.md) before submitting changes. They cover assignment to Artalis Ltd., patent rights and commit sign-off.
+
 ## Other components
 
 Third-party code retains its own terms and notices. A commercial agreement for Hull-VM does not automatically cover other projects or dependencies.

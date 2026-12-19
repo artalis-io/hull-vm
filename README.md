@@ -160,6 +160,10 @@ hull-vm/
 
 Version 0.4.0 is the latest release; see the [changelog](CHANGELOG.md).
 
+## Contributing
+
+Read the [contributor terms](CONTRIBUTING.md) before submitting changes. Each contribution requires a commit sign-off acknowledging copyright assignment to Artalis Ltd.
+
 ## License
 
 Hull-VM is available under [AGPL-3.0-or-later](LICENSE) or a separate commercial agreement with Artalis. See [licensing options and component scope](LICENSING.md) or contact <licensing+site@artalis.io>.
