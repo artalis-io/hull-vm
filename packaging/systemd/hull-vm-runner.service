@@ -5,8 +5,9 @@
 # that uid before exec'ing Firecracker), killing VMMs, and removing jails. The
 # runner touches no network configuration (guests have no network device),
 # mounts nothing, and reads callers' files only from a child that has dropped to
-# the caller's uid. Untrusted input (package.sig, build output) is parsed by
-# Hull's verifier and by debugfs running as the unprivileged helper user.
+# the caller's uid. Untrusted input is parsed by sealed, unprivileged workers:
+# package.sig by the parse worker and Hull's verifier as the helper user, a
+# build's output by debugfs and the parse worker as that build's own slot uid.
 [Unit]
 Description=Hull-VM runner (Firecracker microVMs for signed Hull apps)
 After=local-fs.target

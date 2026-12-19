@@ -61,9 +61,12 @@ Untrusted input is parsed by unprivileged or sealed processes:
   those, by hash. Intermediates are removed before the slot is released.
 
 The runner itself parses only:
-- its own API's JSON (sh_json, with bounded bodies);
+- its own API's JSON (sh_json, with bounded bodies), including the caller's developer-signed
+  `package.sig` text when a build is signed;
 - its own state files;
-- the parse worker's summaries;
+- the parse worker's summaries. They carry the document re-encoded by our own writer, never
+  the original bytes. Signing a build compares the caller's document with the build's
+  `package.sig` as re-encoded at extraction; root never reads the guest-written file;
 - the TLS ClientHello prefix (`sni.c`, bounds-checked, with tests for every truncation and every
   inflated length).
 

@@ -206,6 +206,8 @@ typedef struct Build {
     char dir[600];
     char source_stage[32], source_artifact[72];
     HvFileSet files;           /* built package files (incl. package.sig) */
+    char *sig_doc;             /* the build's package.sig, as the parse worker's summary
+                                * re-encoded it: what signing compares against */
     uint64_t created_ms;
     int pins;
     struct Build *next;
@@ -326,6 +328,7 @@ static void gc_builds(HvManager *m)
             *pp = b->next;
             rmtree_async(b->dir);
             hv_files_free(&b->files);
+            free(b->sig_doc);
             free(b);
         } else {
             pp = &b->next;
@@ -1879,7 +1882,8 @@ static void build_extract_done(void *ud)
     b->st->pins--;
     reply_finish(b->reply, 200, hv_buf_take(&o));
     hv_logsink_free(b->sink);
-    free(b->sig_text);
+    rec->sig_doc = b->sig_text;    /* kept for signing (never re-read from built/) */
+    b->sig_text = NULL;
     free(b->result_text);
     free(b);
 }
@@ -1943,13 +1947,11 @@ static void sign_work(void *ud)
     HvErr *e = &j->err;
     char built[700], p[900];
     snprintf(built, sizeof built, "%s/built", j->b->dir);
-    snprintf(p, sizeof p, "%s/package.sig", built);
-    char *old_text = NULL;
-    size_t on = 0;
     SHArena *a1 = NULL, *a2 = NULL;
     ShJsonValue *old = NULL, *nw = NULL;
-    if (hv_read_file(p, 4u << 20, &old_text, &on) == 0) old = hv_json_parse(old_text, on, &a1);
-    free(old_text);
+    /* The build guest wrote built/package.sig: root never parses it. Compare
+     * with the document the parse worker re-encoded at extraction instead. */
+    if (j->b->sig_doc) old = hv_json_parse(j->b->sig_doc, strlen(j->b->sig_doc), &a1);
     nw = hv_json_parse(j->sig_text, strlen(j->sig_text), &a2);
     static const char *const top_skip[] = {"signature", "public_key", "platform", NULL};
     static const char *const plat_skip[] = {"signature", "public_key", NULL};
@@ -2019,6 +2021,14 @@ static void sign_work(void *ud)
             goto out;
         }
         nf->size = (int64_t)sz;
+        /* Bound to the extraction: every file but package.sig (now the caller's)
+         * must be byte for byte what was extracted alongside sig_doc. */
+        if (strcmp(nf->name, "package.sig") != 0 &&
+            strcasecmp(nf->sha256, j->b->files.f[i].sha256) != 0) {
+            hv_err_set(e, HV_VERIFY, "build_binding", "%s changed since the build was extracted", nf->name);
+            hv_files_free(&set);
+            goto out;
+        }
     }
     hv_files_sort(&set);
     st->files = set;
