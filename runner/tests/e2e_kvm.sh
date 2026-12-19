@@ -74,6 +74,10 @@
 # Writes WORK_DIR/qualification.log: every command and its observed result.
 # SPDX-License-Identifier: AGPL-3.0-or-later
 set -u
+# Hull refuses keys, caches and build stores under group-writable directories
+# (a umask of 002 breaks every build), and nothing here may wait on a prompt.
+umask 022
+exec </dev/null
 TDIR=$(cd "$(dirname "$0")" && pwd -P)     # this script's directory (qual-dropin.sh)
 W=${1:?usage: e2e_kvm.sh WORK_DIR}
 mkdir -p "$W"; W=$(cd "$W" && pwd -P); chmod 700 "$W"
@@ -234,7 +238,13 @@ setup() {
     fi
 }
 
-[ -n "${SETUP_ONLY:-}" ] && { setup; echo "trust file: $W/trust.json"; exit 0; }
+if [ -n "${SETUP_ONLY:-}" ]; then
+    setup
+    for d in pkg pkg-other pkg-stream chg-a chg-b crash ${HULL_DEV:+devh}; do
+        [ -f "$W/$d/package.sig" ] || { echo "setup: $d was not built (see $W/build-$d.log, if any)"; exit 1; }
+    done
+    echo "trust file: $W/trust.json"; exit 0
+fi
 : > "$LOG"
 if [ "$TARGET" = linux-system ]; then
     setup
