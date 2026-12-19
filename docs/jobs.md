@@ -37,7 +37,7 @@ Until those land, capabilities list only the routes that exist.
 | `unsupported_protocol` | protocol header missing, unknown major, or the body disagrees |
 | `unsupported_profile` | no such profile on this host |
 | `limit_not_enforceable` | a `mandatory` limit this host does not enforce |
-| `limit_over_ceiling` | a requested limit above the profile's or host's maximum (an addition to the agreed list) |
+| `limit_over_ceiling` | a requested limit above the profile's or host's maximum: a distinct reason, never folded into another (an addition to the agreed list, for Forge to acknowledge) |
 | `over_quota` | inputs, input bytes or operation records exhausted |
 | `op_conflict` | the op id was used with a different verb or payload |
 | `not_found` | unknown, or another caller's: never disclosed |
@@ -57,7 +57,8 @@ Every mutation carries `op`: 16 to 64 characters of `[A-Za-z0-9_-]`, chosen by t
 **Rules:**
 - **Same uid, op, verb and digest:** the original operation. A pending one answers `202` with
   its state, and a finished one returns its original receipt and status. Nothing is done
-  again.
+  again. A done one's reply also says `cleaned_up` (true or false), with the `cleanup` note
+  once its object is gone.
 - **Same uid and op, another verb or digest:** `409 op_conflict`, and nothing happens.
 - **Another uid** has its own namespace.
 
@@ -76,10 +77,22 @@ Records live in `state/ops/<uid>/<op>.json` (0600). Each caller may hold at most
 - inputs don't survive a restart, so a `done` input's record keeps its receipt and gains
   `cleanup: {"reason":"runner_restarted"}`.
 
+**A recorded success is not an available object.** The original result is preserved, so a
+retry after a restart (or after expiry) still returns `ok: true` and the old `input` id, with
+`cleaned_up: true` and the `cleanup` note. Every success carries `cleaned_up`: false while the
+object exists. A client that sees `cleaned_up: true` stages the input again under a **fresh**
+op id, and gets a new input. Re-sending the old op only replays the old result. Client
+contract tests must cover this sequence:
+1. stage an input (op A): `ok`, input I1, `cleaned_up: false`;
+2. restart the runner;
+3. retry op A: `ok`, input I1, `cleaned_up: true`; `GET /v1/operations/A` agrees;
+4. stage again under op B: a new input I2, `cleaned_up: false`.
+
 A record stays for 24 hours after its object is cleaned up, or after it failed.
 
 `GET /v1/operations/{op}` returns
-`{op, state, verb, request_digest, object?, input?, receipt?, cleanup?}`, or `404 not_found`.
+`{op, state, verb, request_digest, object?, input?, cleaned_up, receipt?, cleanup?}`, or
+`404 not_found`.
 `404` means the runner never recorded the operation, and only then may the client resend, with
 the same op.
 
@@ -149,7 +162,7 @@ and removes everything staged.
 - `files` and `bytes`;
 - `profile`, the effective `limits`, `mandatory`, `enforcement` for every limit, and
   `import_cap_bytes`;
-- `expires_in_s`.
+- `expires_in_s`, and `cleaned_up: false`.
 
 An input is immutable, private to its caller, and expires after one hour. Job admission will
 check steps 1–8 again and refuse a job whose profile or limits differ from its input's binding.

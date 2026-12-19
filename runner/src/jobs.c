@@ -411,9 +411,33 @@ static char *op_json(const Op *o)
         sh_json_write_kv_string(&j.w, "object", o->object);
         if (!strncmp(o->object, "i-", 2)) sh_json_write_kv_string(&j.w, "input", o->object);
     }
+    /* Explicit, so a recorded success is never read as an available object. */
+    sh_json_write_kv_bool(&j.w, "cleaned_up", o->cleanup != NULL);
     if (o->receipt) member_raw(&j.w, "receipt", o->receipt);
     if (o->cleanup) member_raw(&j.w, "cleanup", o->cleanup);
     sh_json_write_object_end(&j.w);
+    return hv_json_take(&j);
+}
+
+/* A done operation's original receipt, with "cleaned_up" (and the cleanup
+ * note once its object is gone) added: the receipt's members are unchanged. */
+static char *done_replay_json(const Op *o)
+{
+    SHArena *a = NULL;
+    ShJsonValue *v = o->receipt ? hv_json_parse(o->receipt, strlen(o->receipt), &a) : NULL;
+    HvJson j;
+    hv_json_init(&j);
+    sh_json_write_object_start(&j.w);
+    for (size_t i = 0; v && sh_json_type(v) == SH_JSON_OBJECT && i < v->u.object_val.count; i++) {
+        const char *k = v->u.object_val.members[i].key;
+        if (!strcmp(k, "cleaned_up") || !strcmp(k, "cleanup")) continue;
+        sh_json_write_key(&j.w, k);
+        hv_json_write_value(&j.w, v->u.object_val.members[i].value);
+    }
+    sh_json_write_kv_bool(&j.w, "cleaned_up", o->cleanup != NULL);
+    if (o->cleanup) member_raw(&j.w, "cleanup", o->cleanup);
+    sh_json_write_object_end(&j.w);
+    if (a) sh_arena_free(a);
     return hv_json_take(&j);
 }
 
@@ -449,6 +473,7 @@ static void replay(KlHttpResponse *res, const Op *o, const char *verb, const cha
         return respond_err(res, &e);
     }
     if (o->state == OP_PENDING) return respond(res, 202, op_json(o));
+    if (o->state == OP_DONE) return respond(res, o->status, done_replay_json(o));
     respond(res, o->status, hv_strdup(o->receipt ? o->receipt : "{}"));
 }
 
@@ -668,6 +693,7 @@ static char *input_receipt(const InputJob *j, const Input *in)
     write_enforcement(w);
     sh_json_write_kv_int(w, "import_cap_bytes", (int64_t)j->caps.max_bytes);
     sh_json_write_kv_int(w, "expires_in_s", (int64_t)(INPUT_TTL_MS / 1000));
+    sh_json_write_kv_bool(w, "cleaned_up", false);
     sh_json_write_object_end(w);
     return hv_json_take(&x);
 }

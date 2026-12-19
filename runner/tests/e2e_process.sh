@@ -299,7 +299,8 @@ IN1=$(echo "$r" | jq -r '.input // empty')
 # The same request with its keys reordered and spaced: the same operation.
 b1r=$(echo "$b1" | jq -S . )
 r=$(japi -d "$b1r" http://x/v1/inputs)
-[ "$(echo "$r" | jq -r .input)" = "$IN1" ] && ok "jobs: a replay (canonically equal) returns the original receipt" || bad "jobs: replay" "$r"
+[ "$(echo "$r" | jq -r .input)" = "$IN1" ] && [ "$(echo "$r" | jq -r .cleaned_up)" = false ] \
+    && ok "jobs: a replay (canonically equal) returns the original receipt, cleaned_up false" || bad "jobs: replay" "$r"
 [ "$(ls "$W/state/inputs" | wc -l | tr -d ' ')" = 1 ] && ok "jobs: the replay staged nothing" || bad "jobs: replay staged" "$(ls "$W/state/inputs")"
 r=$(japi -d "$(echo "$b1" | jq -c '.limits.wall_ms=1000')" http://x/v1/inputs)
 [ "$(echo "$r" | jq -r .reason)" = op_conflict ] && ok "jobs: the same op with another payload: op_conflict" || bad "jobs: conflict" "$r"
@@ -357,7 +358,19 @@ r=$(japi -d "$(jreq "$OPC" '{}')" http://x/v1/inputs)
 [ -z "$(ls "$W/state/inputs")" ] && ok "jobs: nothing the operation began remains (no input survives a restart)" || bad "jobs: inputs after restart" "$(ls "$W/state/inputs")"
 r=$(japi "http://x/v1/operations/$OP1")
 [ "$(echo "$r" | jq -r .receipt.input)" = "$IN1" ] && [ "$(echo "$r" | jq -r .cleanup.reason)" = runner_restarted ] \
-    && ok "jobs: a done input's record keeps its receipt and notes the cleanup" || bad "jobs: done after restart" "$r"
+    && [ "$(echo "$r" | jq -r .cleaned_up)" = true ] \
+    && ok "jobs: lookup after restart: the original receipt, cleaned_up true" || bad "jobs: done after restart" "$r"
+# The client contract: a replayed success after a restart says cleaned_up; the
+# client stages the input again under a fresh op and gets a new input.
+r=$(japi -d "$b1" http://x/v1/inputs)
+[ "$(echo "$r" | jq -r .input)" = "$IN1" ] && [ "$(echo "$r" | jq -r .ok)" = true ] && [ "$(echo "$r" | jq -r .cleaned_up)" = true ] \
+    && [ "$(echo "$r" | jq -r .cleanup.reason)" = runner_restarted ] \
+    && ok "jobs: retry after restart: the original result, cleaned_up true (not an available input)" || bad "jobs: retry cleaned" "$r"
+[ ! -e "$W/state/inputs/$IN1" ] && ok "jobs: and that input is really gone" || bad "jobs: input still present"
+r=$(japi -d "$(echo "$b1" | jq -c '.op="e2e-input-restage-0001"')" http://x/v1/inputs)
+IN2=$(echo "$r" | jq -r '.input // empty')
+[ -n "$IN2" ] && [ "$IN2" != "$IN1" ] && [ "$(echo "$r" | jq -r .cleaned_up)" = false ] && [ -f "$W/state/inputs/$IN2/tree/app.ts" ] \
+    && ok "jobs: staged again under a fresh op: a new, available input ($IN2)" || bad "jobs: restage" "$r"
 grep -q '"operations":1' "$W/runner.out" && ok "jobs: the runner reports the failed operation at startup" || bad "jobs: startup report"
 
 # Every run's persisted state is valid JSON, finished runs included (their VM
