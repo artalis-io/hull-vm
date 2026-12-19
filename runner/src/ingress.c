@@ -22,11 +22,11 @@
 #define GUEST_INGRESS_PORT 80
 
 /* A host-initiated stream to a guest port: the backend's transport (it owns
- * any handshake); cb gets a connected fd, or -1. */
-static int guest_dial(KlEventCtx *ev, const HvBackend *be, HvVm *vm, uint32_t port, int timeout_ms,
-                      HvDialCb cb, void *ud)
+ * any handshake), reached through the privileged side; cb gets a connected
+ * fd, or -1. */
+static int guest_dial(KlEventCtx *ev, HvVm *vm, uint32_t port, int timeout_ms, HvDialCb cb, void *ud)
 {
-    return be->stream_connect(ev, vm, port, timeout_ms, cb, ud);
+    return hv_priv_dial(ev, vm, port, timeout_ms, cb, ud);
 }
 
 /* ── readiness probe ────────────────────────────────────────────────────── */
@@ -95,7 +95,7 @@ static void probe_dialled(int fd, void *ud)
     }
 }
 
-int hv_probe_start(KlEventCtx *ev, const HvBackend *be, HvVm *vm, int timeout_ms, HvProbeCb cb,
+int hv_probe_start(KlEventCtx *ev, HvVm *vm, int timeout_ms, HvProbeCb cb,
                    void *ud)
 {
     Probe *p = calloc(1, sizeof *p);
@@ -108,7 +108,7 @@ int hv_probe_start(KlEventCtx *ev, const HvBackend *be, HvVm *vm, int timeout_ms
     p->ud = ud;
     /* The dial has its own deadline and always calls back; the read timer is
      * armed only once it has, so nothing can free the probe under the dial. */
-    if (guest_dial(ev, be, vm, GUEST_INGRESS_PORT, timeout_ms, probe_dialled, p) != 0)
+    if (guest_dial(ev, vm, GUEST_INGRESS_PORT, timeout_ms, probe_dialled, p) != 0)
         p->timer = kl_timer_add(ev, 0, probe_timeout, p);   /* report on the loop */
     return 0;
 }
@@ -125,7 +125,6 @@ typedef struct Pair {
 
 struct HvIngress {
     KlEventCtx *ev;
-    const HvBackend *be;
     HvVm *vm;
     int lfd;
     Pair *pairs;
@@ -194,7 +193,7 @@ static void on_accept(KlSocketHandle lfd, KlEventMask ready, void *ud)
         p->next = in->pairs;
         in->pairs = p;
         in->npairs++;
-        if (guest_dial(in->ev, in->be, in->vm, GUEST_INGRESS_PORT, 5000, pair_dialled, p) != 0) {
+        if (guest_dial(in->ev, in->vm, GUEST_INGRESS_PORT, 5000, pair_dialled, p) != 0) {
             pair_unlink(p);
             close(fd);
             free(p);
@@ -202,12 +201,11 @@ static void on_accept(KlSocketHandle lfd, KlEventMask ready, void *ud)
     }
 }
 
-HvIngress *hv_ingress_new(KlEventCtx *ev, const HvBackend *be, HvVm *vm)
+HvIngress *hv_ingress_new(KlEventCtx *ev, HvVm *vm)
 {
     HvIngress *in = calloc(1, sizeof *in);
     if (!in) return NULL;
     in->ev = ev;
-    in->be = be;
     in->vm = vm;
     in->lfd = -1;
     return in;

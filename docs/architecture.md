@@ -129,6 +129,9 @@ The runner core is the product logic above the VM interface: staging, verificati
 binding, policy, the broker, ingress, lifecycle, logs, quotas and recovery.
 - It names no VMM, confinement, transport or disk format.
 - It never parses untrusted input as root (AGENTS.md).
+- It reaches every privileged operation through `priv.c` (`hv_priv_*`): workers as another
+  uid, the backend's VM operations, recovery. `tests/check_priv_boundary.sh` enforces this
+  on the core's files.
 - It re-checks trust on the staged bytes at launch.
 
 ### 2.8 Guest contract

@@ -146,6 +146,7 @@ TESTS      := $(wildcard tests/test_*.c)
 TEST_BINS  := $(TESTS:tests/%.c=$(BUILD)/%)
 
 test: $(TEST_BINS) $(BUILD)/hull-vm-runner
+	@sh tests/check_priv_boundary.sh
 	@for t in $(TEST_BINS); do echo "== $$t"; $$t || exit 1; done
 
 $(BUILD)/test_%: tests/test_%.c $(LIB_OBJS) $(GLUE) $(LIBHULL) $(LIBKEEL)

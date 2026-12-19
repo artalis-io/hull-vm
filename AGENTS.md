@@ -20,8 +20,13 @@ runner/tests/e2e_process.sh               # runner end to end without a VM (test
 - **Trust and policy decisions stay in the runner**, re-checked on the staged bytes at launch.
   The CLI only displays and approves. Never add a path where approval can override a signature
   result.
-- **Never open a caller path with the runner's own authority.** Use `hv_copy_in` (the sealed stage
-  worker, run as the caller).
+- **Never open a caller path with the runner's own authority.** Use `hv_priv_stage` (the sealed
+  stage worker, run as the caller).
+- **The core reaches privileged operations only through `priv.c`** (`hv_priv_*`): workers as
+  another uid, the backend's VM operations, recovery. `make -C runner test` runs
+  `tests/check_priv_boundary.sh`, which refuses direct calls from the core's files. This is the
+  seam the privilege split (docs/proposals/2026-12-19-runner-privilege-split.md) moves into a
+  root helper.
 - **Untrusted input is parsed unprivileged or sealed:** `package.sig` and guest output go to the
   helper uid or the stage worker, never to root code.
 - **New backends implement `HvBackend` only.** Do not move staging, verification, policy, the

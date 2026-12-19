@@ -380,7 +380,7 @@ typedef struct { HvManager *m; HvVm vm; } StopReq;
 static void stop_req_work(void *ud)
 {
     StopReq *s = ud;
-    s->m->be->request_stop(&s->vm);
+    hv_priv_stop(&s->vm);
 }
 
 static void stop_req_done(void *ud) { free(ud); }
@@ -407,7 +407,7 @@ static void request_stop_async(HvManager *m, const HvVm *vm)
     s->m = m;
     s->vm = *vm;
     s->vm.console_fd = -1;
-    if (m->be->stream_connect(m->ev, &s->vm, CONTROL_PORT, 2000, stop_ctl_dialled, s) != 0)
+    if (hv_priv_dial(m->ev, &s->vm, CONTROL_PORT, 2000, stop_ctl_dialled, s) != 0)
         stop_ctl_dialled(-1, s);
 }
 
@@ -638,7 +638,7 @@ static void run_write(Run *r, ShJsonWriter *w, int with_backend, const HvBackend
     hv_broker_write_grants(r->broker, w);
     if (with_backend) {
         sh_json_write_key(w, "backend");
-        if (r->vm_started) be->meta_json(&r->vm, w);
+        if (r->vm_started) hv_priv_record(&r->vm, w);
         else sh_json_write_null(w);
         sh_json_write_kv_int(w, "slot", r->slot);
     }
@@ -823,8 +823,8 @@ static void prune_to_signed(const HvConfig *c, Stage *st)
     char p[800];
     snprintf(p, sizeof p, "%s/package.sig", st->pkg);
     HvErr pe = {0};
-    if (hv_parse_untrusted(c, "sig", p, c->helper_uid, c->helper_gid,
-                           c->system && geteuid() == 0, &a, &sig, &pe) != 0)
+    if (hv_priv_parse("sig", p, c->helper_uid, c->helper_gid, c->system && geteuid() == 0, &a, &sig,
+                      &pe) != 0)
         hv_err_clear(&pe);
     const ShJsonValue *valid = sig ? sh_json_get(sig, "valid") : NULL;
     const ShJsonValue *files = valid && sh_json_type(valid) == SH_JSON_BOOL && valid->u.bool_val
@@ -863,7 +863,7 @@ static void evaluate_package(HvManager *m, Stage *st, HvErr *e)
     HvLocalPolicy lp;
     if (hv_trust_load(m->c, &t, e) != 0) return;
     if (hv_policy_load(m->c, &lp, e) != 0) return;
-    if (hv_verify_decide(m->c, &t, st->pkg, &st->sig, e) != 0) {
+    if (hv_priv_verify(&t, st->pkg, &st->sig, e) != 0) {
         hv_policy_free(&lp);
         return;
     }
@@ -898,8 +898,8 @@ static void stage_work(void *ud)
     }
     chmod(st->dir, 0711);
     int drop = m->c->system && j->uid != geteuid();
-    if (hv_copy_in(m->c, j->path, 0, st->pkg, j->uid, j->gid, drop, SOURCE_SKIP, &st->files,
-                   &j->err) != 0)
+    if (hv_priv_stage(j->path, 0, st->pkg, j->uid, j->gid, drop, SOURCE_SKIP, &st->files,
+                      &j->err) != 0)
         return;
     classify_prune(st, j->as, &j->err);
     if (j->err.code) return;
@@ -908,7 +908,7 @@ static void stage_work(void *ud)
         char idir[700];
         snprintf(idir, sizeof idir, "%s/input", st->dir);
         HvFileSet in = {0};
-        if (hv_copy_in(m->c, j->input, 1, idir, j->uid, j->gid, drop, NULL, &in, &j->err) != 0)
+        if (hv_priv_stage(j->input, 1, idir, j->uid, j->gid, drop, NULL, &in, &j->err) != 0)
             return;
         if (in.n != 1 || strchr(in.f[0].name, '/') || !in.f[0].name[0]) {
             hv_files_free(&in);
@@ -919,13 +919,13 @@ static void stage_work(void *ud)
         snprintf(st->input_name, sizeof st->input_name, "%s", in.f[0].name);
         snprintf(st->input_sha, sizeof st->input_sha, "%s", in.f[0].sha256);
         st->input_size = in.f[0].size;
-        hv_seal_tree(idir, &in, (gid_t)-1, 1, &j->err);
+        hv_priv_seal(idir, &in, (gid_t)-1, 1, &j->err);
         hv_files_free(&in);
         if (j->err.code) return;
     }
     /* Packages are verified by the helper uid, so its group may read them. A
      * source tree is never handed to the helper: private. */
-    if (hv_seal_tree(st->pkg, &st->files,
+    if (hv_priv_seal(st->pkg, &st->files,
                      m->c->system && st->is_package ? m->c->helper_gid : (gid_t)-1,
                      st->is_package ? 0 : 1, &j->err) != 0)
         return;
@@ -983,7 +983,7 @@ static void finalize(HvManager *m, Run *r)
     r->finalized = 1;
     if (r->kill_timer >= 0) kl_timer_cancel(m->ev, r->kill_timer);
     r->kill_timer = -1;
-    if (r->vm_started) m->be->cleanup(m->c, &r->vm);
+    if (r->vm_started) hv_priv_remove(&r->vm);
     const char *names[] = {"drives", "pkg-tree", "private", NULL};
     for (int i = 0; names[i]; i++) {
         char p[800];
@@ -1032,7 +1032,7 @@ static void teardown(HvManager *m, Run *r, const char *why)
     if (r->broker) hv_broker_close(r->broker);
     r->url[0] = 0;
     if (r->vm_started && !r->vm_gone) {
-        m->be->kill(&r->vm);
+        hv_priv_kill(&r->vm);
         if (r->kill_timer >= 0) kl_timer_cancel(m->ev, r->kill_timer);
         r->kill_timer = kl_timer_add(m->ev, 10000, on_kill_timeout, r);
         return;          /* finalize when the child exit is seen */
@@ -1107,7 +1107,7 @@ static void on_probe(int ok, void *ud)
         return;
     }
     HvErr e = {0};
-    r->ingress = hv_ingress_new(m->ev, m->be, &r->vm);
+    r->ingress = hv_ingress_new(m->ev, &r->vm);
     int port = 0;
     if (!r->ingress || hv_ingress_listen(r->ingress, &port, &e) != 0) {
         if (!e.code) hv_err_set(&e, HV_FAILED, "ingress", "cannot publish the guest service");
@@ -1117,7 +1117,7 @@ static void on_probe(int ok, void *ud)
     snprintf(r->url, sizeof r->url, "http://127.0.0.1:%d/", port);
     snprintf(r->status, sizeof r->status, "ready");
     r->ready_at = hv_wall();
-    if (m->be->ready) m->be->ready(m->c, &r->vm);
+    hv_priv_expose(&r->vm);
     run_eventf(r, "ready", "\"url\":\"%s\"", r->url);
     run_persist(m, r);
     if (r->launch_reply) {
@@ -1131,7 +1131,7 @@ static void probe_again(void *ud)
     Run *r = ud;
     r->probe_timer = -1;
     if (r->torn_down) return;
-    if (hv_probe_start(g_m->ev, g_m->be, &r->vm, 2000, on_probe, r) == 0) r->probing = 1;
+    if (hv_probe_start(g_m->ev, &r->vm, 2000, on_probe, r) == 0) r->probing = 1;
     else on_probe(0, r);     /* counts as a failed probe: retry, or the boot deadline */
 }
 
@@ -1171,7 +1171,7 @@ static void launch_work(void *ud)
     /* 2. Signature and trust again, on that tree, with the current trust file. */
     HvTrust t;
     if (hv_trust_load(m->c, &t, e) != 0) return;
-    if (hv_verify_decide(m->c, &t, tree, &j->sig, e) != 0) return;
+    if (hv_priv_verify(&t, tree, &j->sig, e) != 0) return;
     if (strcmp(j->sig.status, "trusted")) {
         hv_err_set(e, HV_VERIFY, "signature_refused", "launch refused: the signature is %s (%s)",
                    j->sig.status, j->sig.reason);
@@ -1363,7 +1363,7 @@ out:
 static void launch_prepare_work(void *ud)
 {
     LaunchJob *j = ud;
-    if (j->m->be->prepare(j->m->c, &j->r->vm, &j->err) != 0) j->prepare_failed = 1;
+    if (hv_priv_prepare(&j->r->vm, &j->err) != 0) j->prepare_failed = 1;
 }
 
 static void launch_prepare_done(void *ud)
@@ -1383,7 +1383,7 @@ static void launch_prepare_done(void *ud)
     }
     /* The broker endpoint exists before the guest boots. */
     r->broker = hv_broker_new(m->ev, m->dns_pool, m->c, r->id, run_event, r);
-    int lfd = r->broker ? m->be->stream_listen(m->c, &r->vm, EGRESS_PORT, e) : -1;
+    int lfd = r->broker ? hv_priv_listen(&r->vm, EGRESS_PORT, e) : -1;
     if (lfd < 0 || hv_broker_listen(r->broker, lfd, e) != 0) {
         if (!e->code) hv_err_set(e, HV_FAILED, "broker", "cannot prepare the broker endpoint");
         r->vm_started = 1;
@@ -1391,7 +1391,7 @@ static void launch_prepare_done(void *ud)
         fail_launch(m, r, e);
         goto out;
     }
-    if (m->be->start(m->c, &r->vm, e) != 0) {
+    if (hv_priv_start(&r->vm, e) != 0) {
         r->vm_started = 1;
         r->vm_gone = 1;
         fail_launch(m, r, e);
@@ -1523,7 +1523,6 @@ static void build_prep_work(void *ud)
 static void build_extract_work(void *ud)
 {
     BuildJob *b = ud;
-    HvManager *m = b->m;
     HvErr *e = &b->err;
     char out[800], pkg[900], built[800];
     /* Only what signing needs leaves the guest-written drive, each file under
@@ -1537,8 +1536,7 @@ static void build_extract_work(void *ud)
     snprintf(out, sizeof out, "%s/out-files", b->dir);
     uid_t xuid = 0;
     gid_t xgid = 0;
-    if (m->be->disk_extract(m->c, &b->vm, "out", b->dir, gpaths, gnames, gcaps, 3, out, &xuid,
-                            &xgid, e) != 0)
+    if (hv_priv_extract(&b->vm, "out", b->dir, gpaths, gnames, gcaps, 3, out, &xuid, &xgid, e) != 0)
         return;
     char rp[900];
     snprintf(rp, sizeof rp, "%s/result.json", out);
@@ -1549,7 +1547,7 @@ static void build_extract_work(void *ud)
         SHArena *ra = NULL;
         ShJsonValue *rv = NULL;
         HvErr pe = {0};
-        if (hv_parse_untrusted(m->c, "result", rp, xuid, xgid, xdrop, &ra, &rv, &pe) != 0) {
+        if (hv_priv_parse("result", rp, xuid, xgid, xdrop, &ra, &rv, &pe) != 0) {
             hv_err_clear(&pe);
             if (ra) sh_arena_free(ra);
             hv_err_set(e, HV_FAILED, "build_failed", "the build guest reported no result");
@@ -1583,8 +1581,7 @@ static void build_extract_work(void *ud)
     snprintf(pkg, sizeof pkg, "%s", out);
     snprintf(built, sizeof built, "%s/built", b->dir);
     /* The stage worker reads guest output as that uid too. */
-    if (hv_copy_in(m->c, pkg, 0, built, xuid, xgid, xdrop, NULL,
-                   &b->built, e) != 0)
+    if (hv_priv_stage(pkg, 0, built, xuid, xgid, xdrop, NULL, &b->built, e) != 0)
         return;
     if (hv_files_find(&b->built, "app") < 0) {
         hv_err_set(e, HV_FAILED, "build_unsigned", "the build produced no app");
@@ -1627,7 +1624,7 @@ static void build_extract_work(void *ud)
     ShJsonValue *sig = NULL;
     {
         HvErr pe = {0};
-        if (hv_parse_untrusted(m->c, "sig", sp, xuid, xgid, xdrop, &a, &sig, &pe) != 0) {
+        if (hv_priv_parse("sig", sp, xuid, xgid, xdrop, &a, &sig, &pe) != 0) {
             hv_err_clear(&pe);
             hv_err_set(e, HV_FAILED, "build_unsigned", "the build produced no readable package.sig");
             goto done;
@@ -1691,7 +1688,7 @@ static void build_persist_vm(BuildJob *b)
 {
     HvJson j;
     hv_json_init(&j);
-    b->m->be->meta_json(&b->vm, &j.w);
+    hv_priv_record(&b->vm, &j.w);
     char *t = hv_json_take(&j);
     char p[700];
     snprintf(p, sizeof p, "%s/vm-record.json", b->dir);
@@ -1706,7 +1703,7 @@ static void build_timeout(void *ud)
     b->timer = -1;
     hv_err_set(&b->err, HV_TIMEOUT, "build_timeout", "the build guest did not finish in %ds",
                b->m->c->vm.build_timeout_s);
-    b->m->be->kill(&b->vm);
+    hv_priv_kill(&b->vm);
 }
 
 static void build_extract_done(void *ud);
@@ -1747,7 +1744,7 @@ static void build_prep_done(void *ud)
 static void build_prepare_vm_work(void *ud)
 {
     BuildJob *b = ud;
-    if (b->m->be->prepare(b->m->c, &b->vm, &b->err) != 0 && !b->err.code)
+    if (hv_priv_prepare(&b->vm, &b->err) != 0 && !b->err.code)
         hv_err_set(&b->err, HV_FAILED, "prepare", "cannot prepare the build VM");
 }
 
@@ -1755,7 +1752,7 @@ static void build_start_vm(void *ud)
 {
     BuildJob *b = ud;
     HvManager *m = b->m;
-    if (b->err.code || m->be->start(m->c, &b->vm, &b->err) != 0) {
+    if (b->err.code || hv_priv_start(&b->vm, &b->err) != 0) {
         b->vm_started = 1;      /* so cleanup removes what prepare made */
         build_fail(b, 0);
         return;
@@ -1796,7 +1793,7 @@ static void build_cleanup_vm(BuildJob *b)
             *pp = b->next_live;
             break;
         }
-    if (b->vm_started) b->m->be->cleanup(b->m->c, &b->vm);
+    if (b->vm_started) hv_priv_remove(&b->vm);
     b->vm_started = 0;
     char vj[700];
     snprintf(vj, sizeof vj, "%s/vm-record.json", b->dir);
@@ -2033,7 +2030,7 @@ static void sign_work(void *ud)
     hv_files_sort(&set);
     st->files = set;
     prune_to_signed(m->c, st);
-    if (hv_seal_tree(st->pkg, &st->files, m->c->system ? m->c->helper_gid : (gid_t)-1, 0, e) != 0)
+    if (hv_priv_seal(st->pkg, &st->files, m->c->system ? m->c->helper_gid : (gid_t)-1, 0, e) != 0)
         goto out;
     hv_files_digest(&st->files, st->artifact);
     HvJson pj;
@@ -2875,6 +2872,7 @@ HvManager *hv_manager_new(HvConfig *c, const HvBackend *be, KlHttpServer *srv, K
     HvManager *m = hv_xcalloc(1, sizeof *m);
     m->c = c;
     m->be = be;
+    hv_priv_init(c, be);
     m->srv = srv;
     m->ev = kl_http_server_event_ctx(srv);
     m->pool = pool;
@@ -2897,9 +2895,9 @@ HvManager *hv_manager_new(HvConfig *c, const HvBackend *be, KlHttpServer *srv, K
  * Returns 1 if a live VMM was killed. */
 static int reap_record(HvManager *m, const ShJsonValue *meta, const char *what)
 {
-    const char *bn = meta && sh_json_type(meta) == SH_JSON_OBJECT ? hv_json_str(meta, "backend") : NULL;
-    const HvBackend *rb = hv_backend_named(bn, m->c->system);
-    if (rb) return rb->reap_stale(m->c, meta) > 0;
+    (void)m;
+    int r = hv_priv_reap(meta);
+    if (r >= 0) return r;
     if (meta)
         hv_log("cannot reap a VM left by another backend; ending it only", "\"id\":\"%s\"", what);
     return 0;
@@ -3009,7 +3007,7 @@ int hv_manager_recover(HvManager *m, int *reaped)
     if (d) closedir(d);
     /* Nothing is live yet: whatever the backend could have left (jails,
      * per-VM cgroups and any process still in them) goes, recorded or not. */
-    if (m->be->sweep) *reaped += m->be->sweep(m->c);
+    *reaped += hv_priv_sweep();
     return aborted;
 }
 
@@ -3042,11 +3040,11 @@ void hv_manager_shutdown(HvManager *m)
         BuildJob *b = m->live_builds;
         m->live_builds = b->next_live;
         if (b->vm_started && !b->vm.exited) {
-            m->be->kill(&b->vm);
+            hv_priv_kill(&b->vm);
             int st;
             hv_reap_bounded(b->vm.pid, 0, &st, hv_now_ms() + 5000);
         }
-        if (b->vm_started) m->be->cleanup(m->c, &b->vm);
+        if (b->vm_started) hv_priv_remove(&b->vm);
         b->vm_started = 0;
     }
 }
