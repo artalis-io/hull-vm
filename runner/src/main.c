@@ -2,7 +2,7 @@
  * main.c - hull-vm-runner.
  *
  * usage: hull-vm-runner [--config PATH] [serve | check-config | version]
- *        hull-vm-runner stage-worker dir|file PATH [--skip NAME]...   (internal)
+ *        hull-vm-runner stage-worker dir|file < PATH NUL [SKIP NUL]...   (internal)
  *
  *   serve         end what a previous runner left running (grants are never
  *                 persisted, so none survive), then serve the local API on the
