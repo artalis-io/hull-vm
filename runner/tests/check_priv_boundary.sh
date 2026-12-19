@@ -11,10 +11,10 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 set -eu
 cd "$(dirname "$0")/../src"
-CORE="manager.c ingress.c verify.c broker.c relay.c policy.c logsink.c sni.c slots.c"
+CORE="manager.c jobs.c ingress.c verify.c broker.c relay.c policy.c logsink.c sni.c slots.c"
 PAT='hv_run\(|\b(l|f)?chown\(|\bkill\(|set(e|re|res)?[ug]id\(|setgroups\(|confiner->|hv_cgroup_'
 PAT="$PAT"'|be->(prepare|start|stream_listen|stream_connect|request_stop|kill|cleanup|disk_extract|reap_stale|sweep|ready|meta_json)\b'
-PAT="$PAT"'|hv_copy_in\(|hv_parse_untrusted\(|hv_hull_verify_run\(|hv_seal_tree\('
+PAT="$PAT"'|hv_copy_in(_capped)?\(|hv_stage_read_frames[a-z_]*\(|hv_parse_untrusted\(|hv_hull_verify_run\(|hv_seal_tree\('
 # shellcheck disable=SC2086
 if grep -nE "$PAT" $CORE; then
     echo "check_priv_boundary: the core calls a privileged operation directly (use priv.c)" >&2

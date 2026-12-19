@@ -82,6 +82,8 @@ void hv_rmtree_deferred(const char *path, const char *trash);
 void hv_close_from3(void);                           /* in a forked child */
 int  hv_read_file(const char *path, size_t max, char **out, size_t *len);
 int  hv_write_file(const char *path, const void *d, size_t n, mode_t mode);  /* atomic */
+/* hv_write_file, then the file and its directory synced: a journal step. */
+int  hv_write_file_sync(const char *path, const void *d, size_t n, mode_t mode);
 int  hv_move_file(const char *src, const char *dst);   /* rename, or copy+unlink across filesystems */
 int  hv_path_join(char *out, size_t n, const char *a, const char *b);
 int  hv_is_abs_clean(const char *p);    /* absolute, no "." / ".." / "//" components */
@@ -113,6 +115,9 @@ ShJsonValue *hv_json_parse(const char *s, size_t n, SHArena **arena_out);
 const char *hv_json_str(const ShJsonValue *obj, const char *key);   /* NULL if absent / not a string */
 /* Re-serialise a parsed value (object keys in document order). */
 int hv_json_write_value(ShJsonWriter *w, const ShJsonValue *v);
+/* Canonical form: object keys sorted bytewise, no whitespace, numbers as
+ * hv_json_write_value writes them. -1 if an object repeats a key. */
+int hv_json_write_canonical(ShJsonWriter *w, const ShJsonValue *v);
 /* Splice pre-encoded members ("\"k\":v,...") or items ("a","b") into the
  * current object/array with the writer's own comma bookkeeping. */
 int hv_json_splice(ShJsonWriter *w, const char *s, size_t n);
@@ -189,6 +194,10 @@ typedef struct {
      * (find_label: EEXIST). The regression test for duplicate-label refusal,
      * which the bounded proof (formal/drive-label) does not cover. 0 = off. */
     int test_dup_label;
+    /* Tests only, dev mode: HULL_VM_TEST_INPUT_HOLD_S holds each input's
+     * staging that many seconds after its operation is recorded, so a crash
+     * between J1 and J2 can be tested. Refused in system mode. 0 = off. */
+    int test_input_hold_s;
     char hypervisor[64];              /* probed at startup, for reporting ("kvm (x86_64)") */
     char deprecated[512];             /* deprecated config keys seen, for a startup warning */
 } HvConfig;
@@ -267,6 +276,14 @@ int hv_parse_untrusted(const HvConfig *c, const char *kind, const char *path, ui
 int hv_hull_verify_run(const HvConfig *c, const char *pkg, const char *app, const char *key_hex,
                        int *status, char **out, size_t *outn, HvErr *e);
 int hv_stage_read_frames(int fd, int dfd, HvFileSet *out, HvErr *e);
+/* Caps the reading side enforces on one staging (the worker runs as the
+ * caller, so its own caps are advisory): total bytes, entries, path depth.
+ * Going over stops the read with "too_large". NULL or 0: the defaults. */
+typedef struct { uint64_t max_bytes; unsigned max_files, max_depth; } HvStageCaps;
+int hv_stage_read_frames_capped(int fd, int dfd, const HvStageCaps *caps, HvFileSet *out, HvErr *e);
+int hv_copy_in_capped(const HvConfig *c, const char *src, int is_file, const char *dest_dir,
+                      uid_t uid, gid_t gid, int drop, const char *const *skip,
+                      const HvStageCaps *caps, HvFileSet *out, HvErr *e);
 int hv_seal_tree(const char *root, HvFileSet *fs, gid_t group, int private_, HvErr *e);
 int hv_rehash(const char *root, const HvFileSet *want, char digest_out[72], HvErr *e);
 
@@ -520,6 +537,38 @@ HvAdmit hv_admit_run(int mine, int all, int max_per_user, int max_total);
  * owner's build limit (the opposite order to runs; kept as it was). */
 HvAdmit hv_admit_build(int all, int mine_builds, int max_total, int max_builds_per_user);
 
+/* What this host enforces, as the privileged side reports it (hv_priv_facts):
+ * the core decides from these facts, never from backend names. */
+typedef struct {
+    int guest_vm;              /* the backend boots a VM (guest RAM, vCPUs, fixed-size drives) */
+    int vmm_caps;              /* the confinement caps the VMM process's memory, CPU and pids */
+    int guest_mem_mib, guest_vcpus;   /* the build guest's configured size */
+} HvHostFacts;
+
+/* hull-vm-jobs/1 limits (docs/jobs.md). Valued limits come first; the rest
+ * can only be named in "mandatory". */
+enum {
+    HV_LIM_WALL_MS, HV_LIM_MEM_MIB, HV_LIM_VCPUS, HV_LIM_DISK_MIB, HV_LIM_STDOUT_BYTES,
+    HV_LIM_STDERR_BYTES, HV_LIM_EXPORT_BYTES,
+    HV_LIM_VALUED,                       /* count of the valued limits */
+    HV_LIM_VMM_MEMORY = HV_LIM_VALUED, HV_LIM_VMM_CPU, HV_LIM_VMM_PIDS, HV_LIM_GUEST_PIDS,
+    HV_LIM_COUNT
+};
+typedef enum { HV_ENF_UNSUPPORTED, HV_ENF_GUEST, HV_ENF_HOST } HvEnforce;
+const char *hv_limit_name(int lim);
+int hv_limit_index(const char *name);            /* -1 if unknown */
+const char *hv_enforce_name(HvEnforce e);
+HvEnforce hv_limit_enforcement(const HvHostFacts *f, int lim);
+/* A profile's ceilings and defaults for the valued limits (0 = from facts). */
+typedef struct {
+    int64_t def[HV_LIM_VALUED], max[HV_LIM_VALUED];
+} HvLimitTable;
+/* Steps 6 and 7 of the pre-staging checks: every mandatory limit is
+ * host-enforced (else "limit_not_enforceable"), and each requested value
+ * (req_set[i] nonzero) is within 1..max (else "limit_over_ceiling"). The
+ * effective values (requested or default) go to eff. Pure. */
+int hv_admit_limits(const HvHostFacts *f, const HvLimitTable *t, const int64_t *req,
+                    const int *req_set, const int *mandatory, int64_t *eff, HvErr *e);
 /* ── privileged operations (priv.c) ─────────────────────────────────────── */
 /* The only way the core (manager.c, ingress.c) reaches anything that needs
  * root in system mode; runner/tests/check_priv_boundary.sh enforces it. In
@@ -554,6 +603,10 @@ int  hv_priv_stage_extracted(HvVmRef ref, const char *src, const char *dest_dir,
 int  hv_priv_record(HvVmRef ref, ShJsonWriter *w);
 int  hv_priv_reap(const ShJsonValue *meta);   /* 1 killed a live VMM, 0 none, -1 unknown backend */
 int  hv_priv_sweep(void);                     /* VMMs killed */
+/* hv_priv_stage with caps the reading (privileged) side enforces. */
+int  hv_priv_stage_capped(const char *src, int is_file, const char *dest_dir, uid_t uid, gid_t gid,
+                          int drop, const HvStageCaps *caps, HvFileSet *out, HvErr *e);
+void hv_priv_facts(HvHostFacts *f);           /* what this host enforces */
 
 typedef struct HvManager HvManager;
 HvManager *hv_manager_new(HvConfig *c, const HvBackend *be, KlHttpServer *srv,
@@ -561,5 +614,23 @@ HvManager *hv_manager_new(HvConfig *c, const HvBackend *be, KlHttpServer *srv,
 int  hv_manager_recover(HvManager *m, int *reaped);   /* returns runs ended; *reaped = live VMMs killed */
 void hv_manager_shutdown(HvManager *m);
 int  hv_api_register(KlHttpServer *srv, HvManager *m);
+
+/* Manager services for the jobs module (jobs.c). */
+const HvConfig *hv_manager_config(HvManager *m);
+const HvBackend *hv_manager_backend(HvManager *m);
+/* The caller, by peer credentials, if it may use the API. */
+int  hv_api_caller(HvManager *m, KlHttpRequest *req, uid_t *uid, gid_t *gid, HvErr *e);
+char *hv_api_err_json(const HvErr *e);       /* {"ok":false,...}; caller frees */
+int  hv_manager_submit(HvManager *m, void (*work)(void *), void (*done)(void *), void *job);
+typedef struct Reply HvReply;
+/* Suspend a request; its eventual reply carries header (name: value) if set. */
+HvReply *hv_reply_suspend(HvManager *m, KlHttpRequest *req, const char *hname, const char *hvalue);
+void hv_reply_finish(HvReply *r, int status, char *body /* taken */);
+
+/* hull-vm-jobs/1 (jobs.c): capability discovery, operation records, inputs. */
+void hv_jobs_init(HvManager *m);
+int  hv_jobs_recover(void);                   /* before the API serves; operations failed */
+void hv_jobs_gc(void);
+int  hv_jobs_register(KlHttpServer *srv);
 
 #endif /* HV_H */

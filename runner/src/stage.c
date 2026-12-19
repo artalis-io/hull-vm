@@ -505,6 +505,21 @@ static int spawn_worker(const HvConfig *c, const char *src, int is_file, uid_t u
  * checked here again. 0 once the end frame arrives; -1 with e set. */
 int hv_stage_read_frames(int fd, int dfd, HvFileSet *out, HvErr *e)
 {
+    return hv_stage_read_frames_capped(fd, dfd, NULL, out, e);
+}
+
+static unsigned path_depth(const char *name)
+{
+    unsigned d = 1;
+    for (const char *p = name; *p; p++) d += *p == '/';
+    return d;
+}
+
+int hv_stage_read_frames_capped(int fd, int dfd, const HvStageCaps *caps, HvFileSet *out, HvErr *e)
+{
+    uint64_t max_bytes = caps && caps->max_bytes && caps->max_bytes < MAX_BYTES ? caps->max_bytes : MAX_BYTES;
+    unsigned max_files = caps && caps->max_files && caps->max_files < MAX_FILES ? caps->max_files : MAX_FILES;
+    unsigned max_depth = caps && caps->max_depth && caps->max_depth < MAX_DEPTH ? caps->max_depth : MAX_DEPTH;
     uint64_t total = 0;
     unsigned entries = 0;
     int ended = 0;
@@ -537,8 +552,12 @@ int hv_stage_read_frames(int fd, int dfd, HvFileSet *out, HvErr *e)
             hv_err_set(e, HV_REFUSED, "bad_entry", "unsafe entry name");
             return -1;
         }
-        if (++entries > MAX_FILES) {
-            hv_err_set(e, HV_REFUSED, "too_large", "staging limit exceeded");
+        if (++entries > max_files) {
+            hv_err_set(e, HV_REFUSED, "too_large", "more than %u entries", max_files);
+            return -1;
+        }
+        if (path_depth(name) > max_depth) {
+            hv_err_set(e, HV_REFUSED, "too_large", "a path deeper than %u", max_depth);
             return -1;
         }
         if (t == 'D') {
@@ -551,8 +570,9 @@ int hv_stage_read_frames(int fd, int dfd, HvFileSet *out, HvErr *e)
         uint8_t ex;
         uint64_t size;
         if (r_all(fd, &ex, 1) || r_u64(fd, &size)) break;
-        if (size > MAX_BYTES - total) {
-            hv_err_set(e, HV_REFUSED, "too_large", "staging limit exceeded");
+        if (size > max_bytes - total) {
+            hv_err_set(e, HV_REFUSED, "too_large", "more than %llu bytes",
+                       (unsigned long long)max_bytes);
             return -1;
         }
         total += size;
@@ -612,6 +632,13 @@ int hv_copy_in(const HvConfig *c, const char *src, int is_file, const char *dest
                uid_t uid, gid_t gid, int drop, const char *const *skip, HvFileSet *out,
                HvErr *e)
 {
+    return hv_copy_in_capped(c, src, is_file, dest_dir, uid, gid, drop, skip, NULL, out, e);
+}
+
+int hv_copy_in_capped(const HvConfig *c, const char *src, int is_file, const char *dest_dir,
+                      uid_t uid, gid_t gid, int drop, const char *const *skip,
+                      const HvStageCaps *caps, HvFileSet *out, HvErr *e)
+{
     memset(out, 0, sizeof *out);
     if (!hv_is_abs_clean(src)) {
         hv_err_set(e, HV_USAGE, "path_not_absolute", "paths must be absolute: %s", src);
@@ -633,7 +660,7 @@ int hv_copy_in(const HvConfig *c, const char *src, int is_file, const char *dest
         hv_err_set(e, HV_FAILED, "spawn_failed", "cannot start the staging worker");
         return -1;
     }
-    int rc = hv_stage_read_frames(fd, dfd, out, e) == 0 ? 0 : -1;
+    int rc = hv_stage_read_frames_capped(fd, dfd, caps, out, e) == 0 ? 0 : -1;
     close(fd);
     close(dfd);
     int st = 0;
