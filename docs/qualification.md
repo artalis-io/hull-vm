@@ -1406,3 +1406,24 @@ candidate's own suite, before the merge (`d9ef7eb`).
 | Installed CLI | `5a6193e4…` | `47d5a9ee…` |
 | KVM suite (every hook, development Hull v0.30.3 built on the host) | **85 passed, 0 failed**, 0 not applicable | **85 passed, 0 failed**, 0 not applicable |
 | Syscall denials since the install | journal 0, kernel 0 | journal 0, kernel 0 |
+
+## `hull-vm-jobs/1` capabilities, operations and inputs (#35, `6e2e028`)
+
+The first guest-jobs change ([docs/jobs.md](jobs.md)). The new API and its restart behaviour
+are covered by the process suite. This run checks that the shared privileged staging path,
+now with caps enforced by the reading side (`hv_copy_in_capped`), still works in the installed
+KVM configuration. [Run 50554489338](https://github.com/artalis-io/hull-vm/actions/runs/50554489338)
+qualified the attested candidate from `refs/heads/jobs-v1` (release run 50553390147), with the
+candidate's own suite, before the merge (`34a29cf`).
+
+| | x86-64 (core-1) | ARM64 (spark-3eb0) |
+|---|---|---|
+| Version | `0.5.0-dev.6e2e028` | `0.5.0-dev.6e2e028` |
+| Attestation | `release.yml`, `refs/heads/jobs-v1` | `release.yml`, `refs/heads/jobs-v1` |
+| Bundle | `b7fa7218405f8f465b327693e4e74e9b65c6c1e269a62de995d7ce128a30ec94` | `63beb04cd87b68d212f115cc31d2c612e02ce7e7f0ae57b8c9cb3b3c32b68dcb` |
+| `install.sh`, `SHA256SUMS` | `8d704132…`, `c4545ed4…` | `8d704132…`, `c4545ed4…` |
+| Installed files = bundle | 11 of 11 | 11 of 11 |
+| Installed runner | `1470c6db…` | `2eb2f512…` |
+| Installed CLI | `5a6193e4…` | `47d5a9ee…` |
+| KVM suite (every hook, development Hull v0.30.3 built on the host) | **85 passed, 0 failed**, 0 not applicable | **85 passed, 0 failed**, 0 not applicable |
+| Syscall denials since the install | journal 0, kernel 0 | journal 0, kernel 0 |
