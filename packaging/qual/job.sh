@@ -21,6 +21,8 @@
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
 set -uo pipefail
+umask 022   # Hull refuses group-writable key, cache and build directories
+exec </dev/null
 export LC_ALL=C
 W=${1:?usage: job.sh WORK}
 : "${RELEASE_RUN:?}" "${CANDIDATE_SHA:?}" "${GH_TOKEN:?}" "${GITHUB_RUN_ID:?}" "${GITHUB_RUN_ATTEMPT:?}"
