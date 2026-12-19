@@ -19,9 +19,9 @@
 # (/etc/hull-vm-qual/app.pem, root, 0400) and /etc/hull-vm-qual/mint.conf
 # (APP_ID=, INSTALLATION_ID=; root, 0600). Then:
 #   sudo systemctl enable --now hull-vm-qual-mint
-# Re-running it replaces the files with this checkout's. It does not remove
-# the operator's own per-command qualification rules: do that by hand once the
-# automated path is qualified.
+# Re-running it replaces the files with this checkout's. It replaces
+# /etc/sudoers.d/hull-vm-qual whole: any other rule kept in that file (such as
+# the manual method's per-command rules) is gone afterwards.
 #
 # SPDX-License-Identifier: AGPL-3.0-or-later
 set -euo pipefail
