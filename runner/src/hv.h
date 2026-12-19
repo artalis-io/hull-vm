@@ -335,6 +335,10 @@ typedef struct HvVm {
     HvVmPriv be;                            /* backend-private */
 } HvVm;
 
+/* A VM on the privileged side: its slot, and a generation that changes each
+ * time the slot is prepared, so a stale reference is refused. */
+typedef struct { int slot; uint32_t gen; } HvVmRef;
+
 /* Confinement of the VMM process (confine.c; docs/architecture.md §2.3). */
 typedef struct HvConfiner {
     const char *name;                                       /* "jailer" | "sandbox" | "none" */
@@ -464,14 +468,14 @@ void hv_broker_close(HvBroker *b);   /* ends all grants, aborts streams, stops l
 void hv_broker_free(HvBroker *b);
 
 typedef struct HvIngress HvIngress;
-HvIngress *hv_ingress_new(KlEventCtx *ev, HvVm *vm);
+HvIngress *hv_ingress_new(KlEventCtx *ev, HvVmRef vm);
 int  hv_ingress_listen(HvIngress *in, int *port_out, HvErr *e);
 void hv_ingress_close(HvIngress *in);
 void hv_ingress_free(HvIngress *in);
 
 /* readiness: one HTTP probe over the guest ingress port; cb(ok) on the loop. */
 typedef void (*HvProbeCb)(int ok, void *ud);
-int hv_probe_start(KlEventCtx *ev, HvVm *vm, int timeout_ms,
+int hv_probe_start(KlEventCtx *ev, HvVmRef vm, int timeout_ms,
                    HvProbeCb cb, void *ud);
 
 /* ── cgroups (system mode) ──────────────────────────────────────────────── */
@@ -526,18 +530,19 @@ int  hv_priv_parse(const char *kind, const char *path, uid_t uid, gid_t gid, int
                    SHArena **arena, ShJsonValue **out, HvErr *e);
 int  hv_priv_verify(const HvTrust *t, const char *pkg_dir, HvSigReport *r, HvErr *e);
 int  hv_priv_seal(const char *root, HvFileSet *fs, gid_t group, int private_, HvErr *e);
-int  hv_priv_prepare(HvVm *vm, HvErr *e);
-int  hv_priv_listen(HvVm *vm, uint32_t port, HvErr *e);
-int  hv_priv_start(HvVm *vm, HvErr *e);
-int  hv_priv_dial(KlEventCtx *ev, HvVm *vm, uint32_t port, int timeout_ms, HvDialCb cb, void *ud);
-int  hv_priv_stop(HvVm *vm);
-int  hv_priv_kill(HvVm *vm);
-int  hv_priv_remove(HvVm *vm);
-void hv_priv_expose(HvVm *vm);
-int  hv_priv_extract(HvVm *vm, const char *drive, const char *scratch, const char *const *guest_paths,
+int  hv_priv_prepare(const HvVmSpec *spec, HvVmRef *ref, HvErr *e);   /* spec->slot */
+int  hv_priv_listen(HvVmRef ref, uint32_t port, HvErr *e);
+int  hv_priv_start(HvVmRef ref, pid_t *pid, int *console_fd, HvErr *e);
+int  hv_priv_dial(KlEventCtx *ev, HvVmRef ref, uint32_t port, int timeout_ms, HvDialCb cb, void *ud);
+int  hv_priv_stop(HvVmRef ref);
+int  hv_priv_kill(HvVmRef ref);
+void hv_priv_exited(HvVmRef ref);              /* the VMM was reaped: never signal it again */
+int  hv_priv_remove(HvVmRef ref);              /* the slot's entry is free afterwards */
+void hv_priv_expose(HvVmRef ref);
+int  hv_priv_extract(HvVmRef ref, const char *drive, const char *scratch, const char *const *guest_paths,
                      const char *const *names, const uint64_t *caps, int n, const char *dest,
                      uid_t *uid_out, gid_t *gid_out, HvErr *e);
-int  hv_priv_record(HvVm *vm, ShJsonWriter *w);
+int  hv_priv_record(HvVmRef ref, ShJsonWriter *w);
 int  hv_priv_reap(const ShJsonValue *meta);   /* 1 killed a live VMM, 0 none, -1 unknown backend */
 int  hv_priv_sweep(void);                     /* VMMs killed */
 

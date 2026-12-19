@@ -14,15 +14,21 @@
  */
 #include "hv.h"
 
+#include <pthread.h>
+#include <string.h>
+
 static struct {
     const HvConfig *c;
     const HvBackend *be;
 } P;
 
+static void vm_table_init(int n);
+
 void hv_priv_init(const HvConfig *c, const HvBackend *be)
 {
     P.c = c;
     P.be = be;
+    vm_table_init(c->vm.slots);
 }
 
 /* ── workers as another uid ─────────────────────────────────────────────── */
@@ -51,57 +57,174 @@ int hv_priv_seal(const char *root, HvFileSet *fs, gid_t group, int private_, HvE
 
 /* ── VMs ────────────────────────────────────────────────────────────────── */
 
-int hv_priv_prepare(HvVm *vm, HvErr *e)
+/* One entry per slot: the VM's spec and its backend state live here, not in
+ * the core. The core holds an HvVmRef (slot plus generation): an operation on
+ * a reference whose VM was removed, or whose slot now holds another VM, is
+ * refused, so a late stop or kill can never reach the next VM in that slot.
+ * Each operation works on a copy taken under the lock (a stop may block for
+ * seconds on a worker) and writes back only what it changed, only if the
+ * entry is still the same VM. */
+enum { VM_FREE, VM_PREPARED, VM_STARTED };
+typedef struct {
+    int state;
+    uint32_t gen;
+    HvVm vm;
+} VmEntry;
+static VmEntry *V;
+static int NV;
+static uint32_t GEN;
+static pthread_mutex_t VL = PTHREAD_MUTEX_INITIALIZER;
+
+static void vm_table_init(int n)
 {
-    return P.be->prepare(P.c, vm, e);
+    NV = n > 0 ? n : 0;
+    V = hv_xcalloc((size_t)(NV ? NV : 1), sizeof *V);
 }
 
-int hv_priv_listen(HvVm *vm, uint32_t port, HvErr *e)
+/* A copy of the live entry ref names, or -1. */
+static int vm_get(HvVmRef ref, HvVm *out)
 {
-    return P.be->stream_listen(P.c, vm, port, e);
+    int rc = -1;
+    pthread_mutex_lock(&VL);
+    if (ref.slot >= 0 && ref.slot < NV && V[ref.slot].state != VM_FREE && V[ref.slot].gen == ref.gen) {
+        *out = V[ref.slot].vm;
+        rc = 0;
+    }
+    pthread_mutex_unlock(&VL);
+    return rc;
 }
 
-int hv_priv_start(HvVm *vm, HvErr *e)
+/* Write back vm (and state, if >= 0) if ref still names the entry. */
+static void vm_put(HvVmRef ref, const HvVm *vm, int state)
 {
-    return P.be->start(P.c, vm, e);
+    pthread_mutex_lock(&VL);
+    if (ref.slot >= 0 && ref.slot < NV && V[ref.slot].state != VM_FREE && V[ref.slot].gen == ref.gen) {
+        V[ref.slot].vm = *vm;
+        if (state >= 0) V[ref.slot].state = state;
+    }
+    pthread_mutex_unlock(&VL);
 }
 
-int hv_priv_dial(KlEventCtx *ev, HvVm *vm, uint32_t port, int timeout_ms, HvDialCb cb, void *ud)
+int hv_priv_prepare(const HvVmSpec *spec, HvVmRef *ref, HvErr *e)
 {
-    return P.be->stream_connect(ev, vm, port, timeout_ms, cb, ud);
+    ref->slot = -1;
+    ref->gen = 0;
+    int slot = spec->slot;
+    pthread_mutex_lock(&VL);
+    if (slot < 0 || slot >= NV || V[slot].state != VM_FREE) {
+        pthread_mutex_unlock(&VL);
+        hv_err_set(e, HV_FAILED, "prepare", "slot %d is not free", slot);
+        return -1;
+    }
+    /* Taken even if prepare fails: remove must still undo what it made. */
+    V[slot].state = VM_PREPARED;
+    V[slot].gen = ++GEN ? GEN : ++GEN;
+    memset(&V[slot].vm, 0, sizeof V[slot].vm);
+    V[slot].vm.spec = *spec;
+    V[slot].vm.console_fd = -1;
+    ref->slot = slot;
+    ref->gen = V[slot].gen;
+    HvVm vm = V[slot].vm;
+    pthread_mutex_unlock(&VL);
+    int rc = P.be->prepare(P.c, &vm, e);
+    vm_put(*ref, &vm, -1);
+    return rc;
 }
 
-int hv_priv_stop(HvVm *vm)
+int hv_priv_listen(HvVmRef ref, uint32_t port, HvErr *e)
 {
-    return P.be->request_stop(vm);
+    HvVm vm;
+    if (vm_get(ref, &vm) != 0) {
+        hv_err_set(e, HV_FAILED, "stream_listen", "no such VM");
+        return -1;
+    }
+    return P.be->stream_listen(P.c, &vm, port, e);
 }
 
-int hv_priv_kill(HvVm *vm)
+int hv_priv_start(HvVmRef ref, pid_t *pid, int *console_fd, HvErr *e)
 {
-    return P.be->kill(vm);
+    HvVm vm;
+    *pid = -1;
+    *console_fd = -1;
+    if (vm_get(ref, &vm) != 0) {
+        hv_err_set(e, HV_FAILED, "start", "no such VM");
+        return -1;
+    }
+    int rc = P.be->start(P.c, &vm, e);
+    *pid = vm.pid;
+    *console_fd = vm.console_fd;
+    vm.console_fd = -1;           /* the caller's now */
+    vm_put(ref, &vm, rc == 0 ? VM_STARTED : -1);
+    return rc;
 }
 
-int hv_priv_remove(HvVm *vm)
+int hv_priv_dial(KlEventCtx *ev, HvVmRef ref, uint32_t port, int timeout_ms, HvDialCb cb, void *ud)
 {
-    return P.be->cleanup(P.c, vm);
+    HvVm vm;
+    if (vm_get(ref, &vm) != 0) return -1;
+    return P.be->stream_connect(ev, &vm, port, timeout_ms, cb, ud);
 }
 
-void hv_priv_expose(HvVm *vm)
+int hv_priv_stop(HvVmRef ref)
 {
-    if (P.be->ready) P.be->ready(P.c, vm);
+    HvVm vm;
+    if (vm_get(ref, &vm) != 0) return -1;
+    return P.be->request_stop(&vm);
 }
 
-int hv_priv_extract(HvVm *vm, const char *drive, const char *scratch, const char *const *guest_paths,
+int hv_priv_kill(HvVmRef ref)
+{
+    HvVm vm;
+    if (vm_get(ref, &vm) != 0) return -1;
+    return P.be->kill(&vm);
+}
+
+void hv_priv_exited(HvVmRef ref)
+{
+    pthread_mutex_lock(&VL);
+    if (ref.slot >= 0 && ref.slot < NV && V[ref.slot].state != VM_FREE && V[ref.slot].gen == ref.gen)
+        V[ref.slot].vm.exited = 1;
+    pthread_mutex_unlock(&VL);
+}
+
+int hv_priv_remove(HvVmRef ref)
+{
+    HvVm vm;
+    if (vm_get(ref, &vm) != 0) return 0;
+    int rc = P.be->cleanup(P.c, &vm);
+    pthread_mutex_lock(&VL);
+    if (V[ref.slot].gen == ref.gen) {
+        V[ref.slot].state = VM_FREE;
+        memset(&V[ref.slot].vm, 0, sizeof V[ref.slot].vm);
+    }
+    pthread_mutex_unlock(&VL);
+    return rc;
+}
+
+void hv_priv_expose(HvVmRef ref)
+{
+    HvVm vm;
+    if (P.be->ready && vm_get(ref, &vm) == 0) P.be->ready(P.c, &vm);
+}
+
+int hv_priv_extract(HvVmRef ref, const char *drive, const char *scratch, const char *const *guest_paths,
                     const char *const *names, const uint64_t *caps, int n, const char *dest,
                     uid_t *uid_out, gid_t *gid_out, HvErr *e)
 {
-    return P.be->disk_extract(P.c, vm, drive, scratch, guest_paths, names, caps, n, dest,
+    HvVm vm;
+    if (vm_get(ref, &vm) != 0) {
+        hv_err_set(e, HV_FAILED, "extract", "no such VM");
+        return -1;
+    }
+    return P.be->disk_extract(P.c, &vm, drive, scratch, guest_paths, names, caps, n, dest,
                               uid_out, gid_out, e);
 }
 
-int hv_priv_record(HvVm *vm, ShJsonWriter *w)
+int hv_priv_record(HvVmRef ref, ShJsonWriter *w)
 {
-    return P.be->meta_json(vm, w);
+    HvVm vm;
+    if (vm_get(ref, &vm) != 0) return -1;
+    return P.be->meta_json(&vm, w);
 }
 
 /* ── recovery ───────────────────────────────────────────────────────────── */

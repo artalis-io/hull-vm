@@ -182,7 +182,9 @@ typedef struct Run {
     char *signer_json, *provenance, *effective, *manifest_text;
     SHArena *manifest_arena;
     ShJsonValue *manifest;
-    HvVm vm;
+    HvVmSpec spec;             /* what the core asks for */
+    HvVmRef vm;                /* the VM on the privileged side */
+    pid_t vm_pid;
     int vm_started, vm_gone;
     HvBroker *broker;
     HvIngress *ingress;
@@ -375,12 +377,12 @@ static int active(const char *status)
  * worker, on a copy of the VM descriptor, so the run may end meanwhile. The
  * stop grace timer kills the VMM if the request does not work. */
 static int submit(HvManager *m, void (*work)(void *), void (*done)(void *), void *job);
-typedef struct { HvManager *m; HvVm vm; } StopReq;
+typedef struct { HvManager *m; HvVmRef vm; } StopReq;
 
 static void stop_req_work(void *ud)
 {
     StopReq *s = ud;
-    hv_priv_stop(&s->vm);
+    hv_priv_stop(s->vm);
 }
 
 static void stop_req_done(void *ud) { free(ud); }
@@ -401,13 +403,12 @@ static void stop_ctl_dialled(int fd, void *ud)
     if (submit(s->m, stop_req_work, stop_req_done, s) != 0) free(s);   /* the grace kill remains */
 }
 
-static void request_stop_async(HvManager *m, const HvVm *vm)
+static void request_stop_async(HvManager *m, HvVmRef vm)
 {
     StopReq *s = hv_xcalloc(1, sizeof *s);
     s->m = m;
-    s->vm = *vm;
-    s->vm.console_fd = -1;
-    if (hv_priv_dial(m->ev, &s->vm, CONTROL_PORT, 2000, stop_ctl_dialled, s) != 0)
+    s->vm = vm;
+    if (hv_priv_dial(m->ev, s->vm, CONTROL_PORT, 2000, stop_ctl_dialled, s) != 0)
         stop_ctl_dialled(-1, s);
 }
 
@@ -638,7 +639,7 @@ static void run_write(Run *r, ShJsonWriter *w, int with_backend, const HvBackend
     hv_broker_write_grants(r->broker, w);
     if (with_backend) {
         sh_json_write_key(w, "backend");
-        if (r->vm_started) hv_priv_record(&r->vm, w);
+        if (r->vm_started) hv_priv_record(r->vm, w);
         else sh_json_write_null(w);
         sh_json_write_kv_int(w, "slot", r->slot);
     }
@@ -983,7 +984,7 @@ static void finalize(HvManager *m, Run *r)
     r->finalized = 1;
     if (r->kill_timer >= 0) kl_timer_cancel(m->ev, r->kill_timer);
     r->kill_timer = -1;
-    if (r->vm_started) hv_priv_remove(&r->vm);
+    if (r->vm_started) hv_priv_remove(r->vm);
     const char *names[] = {"drives", "pkg-tree", "private", NULL};
     for (int i = 0; names[i]; i++) {
         char p[800];
@@ -1032,7 +1033,7 @@ static void teardown(HvManager *m, Run *r, const char *why)
     if (r->broker) hv_broker_close(r->broker);
     r->url[0] = 0;
     if (r->vm_started && !r->vm_gone) {
-        hv_priv_kill(&r->vm);
+        hv_priv_kill(r->vm);
         if (r->kill_timer >= 0) kl_timer_cancel(m->ev, r->kill_timer);
         r->kill_timer = kl_timer_add(m->ev, 10000, on_kill_timeout, r);
         return;          /* finalize when the child exit is seen */
@@ -1069,7 +1070,7 @@ static void on_vm_exit(pid_t pid, int status, void *ud)
     Run *r = ud;
     HvManager *m = g_m;
     r->vm_gone = 1;
-    r->vm.exited = 1;
+    hv_priv_exited(r->vm);
     r->has_exit = 1;
     r->exit_code = status < 0 ? -1 : (WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status));
     run_eventf(r, "vmm_exited", "\"code\":%d", r->exit_code);
@@ -1107,7 +1108,7 @@ static void on_probe(int ok, void *ud)
         return;
     }
     HvErr e = {0};
-    r->ingress = hv_ingress_new(m->ev, &r->vm);
+    r->ingress = hv_ingress_new(m->ev, r->vm);
     int port = 0;
     if (!r->ingress || hv_ingress_listen(r->ingress, &port, &e) != 0) {
         if (!e.code) hv_err_set(&e, HV_FAILED, "ingress", "cannot publish the guest service");
@@ -1117,7 +1118,7 @@ static void on_probe(int ok, void *ud)
     snprintf(r->url, sizeof r->url, "http://127.0.0.1:%d/", port);
     snprintf(r->status, sizeof r->status, "ready");
     r->ready_at = hv_wall();
-    hv_priv_expose(&r->vm);
+    hv_priv_expose(r->vm);
     run_eventf(r, "ready", "\"url\":\"%s\"", r->url);
     run_persist(m, r);
     if (r->launch_reply) {
@@ -1131,7 +1132,7 @@ static void probe_again(void *ud)
     Run *r = ud;
     r->probe_timer = -1;
     if (r->torn_down) return;
-    if (hv_probe_start(g_m->ev, &r->vm, 2000, on_probe, r) == 0) r->probing = 1;
+    if (hv_probe_start(g_m->ev, r->vm, 2000, on_probe, r) == 0) r->probing = 1;
     else on_probe(0, r);     /* counts as a failed probe: retry, or the boot deadline */
 }
 
@@ -1321,7 +1322,7 @@ static void launch_done(void *ud)
         fail_launch(m, r, e);
         goto out;
     }
-    HvVmSpec *sp = &r->vm.spec;
+    HvVmSpec *sp = &r->spec;
     snprintf(sp->run_id, sizeof sp->run_id, "%s", r->id);
     snprintf(sp->kind, sizeof sp->kind, "run");
     snprintf(sp->kernel, sizeof sp->kernel, "%s", m->c->vm.kernel);
@@ -1363,7 +1364,7 @@ out:
 static void launch_prepare_work(void *ud)
 {
     LaunchJob *j = ud;
-    if (hv_priv_prepare(&j->r->vm, &j->err) != 0) j->prepare_failed = 1;
+    if (hv_priv_prepare(&j->r->spec, &j->r->vm, &j->err) != 0) j->prepare_failed = 1;
 }
 
 static void launch_prepare_done(void *ud)
@@ -1383,7 +1384,7 @@ static void launch_prepare_done(void *ud)
     }
     /* The broker endpoint exists before the guest boots. */
     r->broker = hv_broker_new(m->ev, m->dns_pool, m->c, r->id, run_event, r);
-    int lfd = r->broker ? hv_priv_listen(&r->vm, EGRESS_PORT, e) : -1;
+    int lfd = r->broker ? hv_priv_listen(r->vm, EGRESS_PORT, e) : -1;
     if (lfd < 0 || hv_broker_listen(r->broker, lfd, e) != 0) {
         if (!e->code) hv_err_set(e, HV_FAILED, "broker", "cannot prepare the broker endpoint");
         r->vm_started = 1;
@@ -1391,17 +1392,17 @@ static void launch_prepare_done(void *ud)
         fail_launch(m, r, e);
         goto out;
     }
-    if (hv_priv_start(&r->vm, e) != 0) {
+    int cfd = -1;
+    if (hv_priv_start(r->vm, &r->vm_pid, &cfd, e) != 0) {
         r->vm_started = 1;
         r->vm_gone = 1;
         fail_launch(m, r, e);
         goto out;
     }
     r->vm_started = 1;
-    hv_logsink_attach(r->sink, r->vm.console_fd);
-    r->vm.console_fd = -1;
-    hv_children_watch(r->vm.pid, on_vm_exit, r);
-    run_eventf(r, "vmm_started", "\"pid\":%d,\"backend\":\"%s\"", (int)r->vm.pid, m->be->name);
+    hv_logsink_attach(r->sink, cfd);
+    hv_children_watch(r->vm_pid, on_vm_exit, r);
+    run_eventf(r, "vmm_started", "\"pid\":%d,\"backend\":\"%s\"", (int)r->vm_pid, m->be->name);
     run_persist(m, r);
     r->boot_deadline = hv_now_ms() + (uint64_t)m->c->vm.boot_timeout_s * 1000u;
     r->probe_timer = kl_timer_add(m->ev, 300, probe_again, r);
@@ -1452,7 +1453,6 @@ static Run *run_new(HvManager *m, Stage *st, uid_t owner)
     hv_mkdirs(r->dir, 0711);
     chmod(r->dir, 0711);
     snprintf(r->log, sizeof r->log, "%s/run.log", r->dir);
-    r->vm.console_fd = -1;
     r->sink = hv_logsink_new(m->ev, r->log, (uint64_t)m->c->vm.max_log_mib << 20);
     snprintf(r->status, sizeof r->status, "starting");
     r->created = hv_wall();
@@ -1478,7 +1478,10 @@ typedef struct BuildJob {
     uid_t uid;
     char id[32], dir[600];
     int phase;                 /* 0 prep, 1 extract */
-    HvVm vm;
+    HvVmSpec spec;
+    HvVmRef vm;
+    pid_t vm_pid;
+    int vm_exited;
     int slot, vm_started;
     int64_t timer;
     HvFileSet built;
@@ -1500,7 +1503,7 @@ static void build_prep_work(void *ud)
     if (hv_rehash(tree, &b->st->files, got, e) != 0) return;
     int64_t bytes = 0;
     for (int i = 0; i < b->st->files.n; i++) bytes += b->st->files.f[i].size;
-    HvDrive *d = b->vm.spec.drives;
+    HvDrive *d = b->spec.drives;
     char ddir[800];
     snprintf(ddir, sizeof ddir, "%s/drives", b->dir);
     if (hv_mkdirs(ddir, 0700) != 0) {
@@ -1517,7 +1520,7 @@ static void build_prep_work(void *ud)
     if (m->be->drive_from_tree(m->c, NULL, base, "out", 0, 1024, 1000, d[1].host_path,
                                sizeof d[1].host_path, e) != 0)
         return;
-    b->vm.spec.ndrives = 2;
+    b->spec.ndrives = 2;
 }
 
 static void build_extract_work(void *ud)
@@ -1536,7 +1539,7 @@ static void build_extract_work(void *ud)
     snprintf(out, sizeof out, "%s/out-files", b->dir);
     uid_t xuid = 0;
     gid_t xgid = 0;
-    if (hv_priv_extract(&b->vm, "out", b->dir, gpaths, gnames, gcaps, 3, out, &xuid, &xgid, e) != 0)
+    if (hv_priv_extract(b->vm, "out", b->dir, gpaths, gnames, gcaps, 3, out, &xuid, &xgid, e) != 0)
         return;
     char rp[900];
     snprintf(rp, sizeof rp, "%s/result.json", out);
@@ -1688,7 +1691,7 @@ static void build_persist_vm(BuildJob *b)
 {
     HvJson j;
     hv_json_init(&j);
-    hv_priv_record(&b->vm, &j.w);
+    hv_priv_record(b->vm, &j.w);
     char *t = hv_json_take(&j);
     char p[700];
     snprintf(p, sizeof p, "%s/vm-record.json", b->dir);
@@ -1703,7 +1706,7 @@ static void build_timeout(void *ud)
     b->timer = -1;
     hv_err_set(&b->err, HV_TIMEOUT, "build_timeout", "the build guest did not finish in %ds",
                b->m->c->vm.build_timeout_s);
-    hv_priv_kill(&b->vm);
+    hv_priv_kill(b->vm);
 }
 
 static void build_extract_done(void *ud);
@@ -1724,7 +1727,7 @@ static void build_prep_done(void *ud)
         build_fail(b, 0);
         return;
     }
-    HvVmSpec *sp = &b->vm.spec;
+    HvVmSpec *sp = &b->spec;
     snprintf(sp->run_id, sizeof sp->run_id, "%s", b->id);
     snprintf(sp->kind, sizeof sp->kind, "build");
     snprintf(sp->kernel, sizeof sp->kernel, "%s", m->c->vm.kernel);
@@ -1744,7 +1747,7 @@ static void build_prep_done(void *ud)
 static void build_prepare_vm_work(void *ud)
 {
     BuildJob *b = ud;
-    if (hv_priv_prepare(&b->vm, &b->err) != 0 && !b->err.code)
+    if (hv_priv_prepare(&b->spec, &b->vm, &b->err) != 0 && !b->err.code)
         hv_err_set(&b->err, HV_FAILED, "prepare", "cannot prepare the build VM");
 }
 
@@ -1752,7 +1755,8 @@ static void build_start_vm(void *ud)
 {
     BuildJob *b = ud;
     HvManager *m = b->m;
-    if (b->err.code || hv_priv_start(&b->vm, &b->err) != 0) {
+    int cfd = -1;
+    if (b->err.code || hv_priv_start(b->vm, &b->vm_pid, &cfd, &b->err) != 0) {
         b->vm_started = 1;      /* so cleanup removes what prepare made */
         build_fail(b, 0);
         return;
@@ -1761,9 +1765,8 @@ static void build_start_vm(void *ud)
     b->next_live = m->live_builds;
     m->live_builds = b;
     build_persist_vm(b);
-    hv_logsink_attach(b->sink, b->vm.console_fd);
-    b->vm.console_fd = -1;
-    hv_children_watch(b->vm.pid, build_vm_exit, b);
+    hv_logsink_attach(b->sink, cfd);
+    hv_children_watch(b->vm_pid, build_vm_exit, b);
     b->timer = kl_timer_add(m->ev, (uint64_t)m->c->vm.build_timeout_s * 1000u, build_timeout, b);
 }
 
@@ -1772,7 +1775,8 @@ static void build_vm_exit(pid_t pid, int status, void *ud)
     (void)pid;
     (void)status;
     BuildJob *b = ud;
-    b->vm.exited = 1;
+    b->vm_exited = 1;
+    hv_priv_exited(b->vm);
     hv_logsink_close(b->sink);
     if (b->timer >= 0) kl_timer_cancel(b->m->ev, b->timer);
     b->timer = -1;
@@ -1793,7 +1797,7 @@ static void build_cleanup_vm(BuildJob *b)
             *pp = b->next_live;
             break;
         }
-    if (b->vm_started) hv_priv_remove(&b->vm);
+    if (b->vm_started) hv_priv_remove(b->vm);
     b->vm_started = 0;
     char vj[700];
     snprintf(vj, sizeof vj, "%s/vm-record.json", b->dir);
@@ -2399,7 +2403,6 @@ static void h_build(KlHttpRequest *req, KlHttpResponse *res, void *ud)
     hv_state(m->c, b->dir, sizeof b->dir, "builds", b->id);
     hv_mkdirs(b->dir, 0711);
     chmod(b->dir, 0711);
-    b->vm.console_fd = -1;
     {
         char lp[700];
         snprintf(lp, sizeof lp, "%s/build.log", b->dir);
@@ -2781,7 +2784,7 @@ static void h_stop(KlHttpRequest *req, KlHttpResponse *res, void *ud)
             hv_err_set(&e, HV_REFUSED, "stopped", "the run was stopped during startup");
             fail_launch(m, r, &e);
         } else if (r->vm_started && !r->vm_gone) {
-            request_stop_async(m, &r->vm);
+            request_stop_async(m, r->vm);
             if (r->kill_timer >= 0) kl_timer_cancel(m->ev, r->kill_timer);
             r->kill_timer = kl_timer_add(m->ev, (uint64_t)m->c->vm.stop_grace_s * 1000u,
                                          on_stop_grace, r);
@@ -3029,7 +3032,7 @@ void hv_manager_shutdown(HvManager *m)
         if (r->finalized) continue;
         if (r->vm_started && !r->vm_gone) {
             int st;
-            while (waitpid(r->vm.pid, &st, WNOHANG) != r->vm.pid && hv_now_ms() < deadline)
+            while (waitpid(r->vm_pid, &st, WNOHANG) != r->vm_pid && hv_now_ms() < deadline)
                 usleep(50000);
             r->vm_gone = 1;
         }
@@ -3039,12 +3042,12 @@ void hv_manager_shutdown(HvManager *m)
     while (m->live_builds) {
         BuildJob *b = m->live_builds;
         m->live_builds = b->next_live;
-        if (b->vm_started && !b->vm.exited) {
-            hv_priv_kill(&b->vm);
+        if (b->vm_started && !b->vm_exited) {
+            hv_priv_kill(b->vm);
             int st;
-            hv_reap_bounded(b->vm.pid, 0, &st, hv_now_ms() + 5000);
+            hv_reap_bounded(b->vm_pid, 0, &st, hv_now_ms() + 5000);
         }
-        if (b->vm_started) hv_priv_remove(&b->vm);
+        if (b->vm_started) hv_priv_remove(b->vm);
         b->vm_started = 0;
     }
 }

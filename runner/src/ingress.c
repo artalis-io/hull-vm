@@ -24,7 +24,7 @@
 /* A host-initiated stream to a guest port: the backend's transport (it owns
  * any handshake), reached through the privileged side; cb gets a connected
  * fd, or -1. */
-static int guest_dial(KlEventCtx *ev, HvVm *vm, uint32_t port, int timeout_ms, HvDialCb cb, void *ud)
+static int guest_dial(KlEventCtx *ev, HvVmRef vm, uint32_t port, int timeout_ms, HvDialCb cb, void *ud)
 {
     return hv_priv_dial(ev, vm, port, timeout_ms, cb, ud);
 }
@@ -95,7 +95,7 @@ static void probe_dialled(int fd, void *ud)
     }
 }
 
-int hv_probe_start(KlEventCtx *ev, HvVm *vm, int timeout_ms, HvProbeCb cb,
+int hv_probe_start(KlEventCtx *ev, HvVmRef vm, int timeout_ms, HvProbeCb cb,
                    void *ud)
 {
     Probe *p = calloc(1, sizeof *p);
@@ -125,7 +125,7 @@ typedef struct Pair {
 
 struct HvIngress {
     KlEventCtx *ev;
-    HvVm *vm;
+    HvVmRef vm;
     int lfd;
     Pair *pairs;
     int npairs;
@@ -201,7 +201,7 @@ static void on_accept(KlSocketHandle lfd, KlEventMask ready, void *ud)
     }
 }
 
-HvIngress *hv_ingress_new(KlEventCtx *ev, HvVm *vm)
+HvIngress *hv_ingress_new(KlEventCtx *ev, HvVmRef vm)
 {
     HvIngress *in = calloc(1, sizeof *in);
     if (!in) return NULL;
