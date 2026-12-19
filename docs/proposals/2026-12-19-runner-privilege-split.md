@@ -1,7 +1,13 @@
-# Proposal: split the runner into an unprivileged front and a small root helper
+# Proposal: contain the runner's parsers and relays in an unprivileged front, behind a narrow root protocol
 
-Status: **draft for review** (2026-12-19). Nothing here is built. Roadmap item 3, after the
-0.5.0 release and the automated KVM qualification.
+Status: **decisions made 2026-12-19** (end of this document); revised for review. Nothing here
+is built. Step 0 is PR #31. Roadmap item 3, after the 0.5.0 release and the automated KVM
+qualification.
+
+**The milestone:** a compromise of any code that handles caller requests, guest streams or
+package contents stays inside an unprivileged process. That process can reach root only
+through a narrow privileged protocol, and every verb of that protocol is specified below by
+what it lets root do. Qualification tests that boundary (§9).
 
 ## Why
 
@@ -43,7 +49,7 @@ guest ◀──vsock fds── front                                            
                                                               jailer / sandbox wrapper ◀┘
 ```
 
-**The front**, `hull-vm-runner front`, runs as a dedicated system account (§3). It does
+**The front**, `hull-vm-runner front`, runs as a dedicated system account (§5). It does
 everything that does not need root:
 - **The API:** authorization (`SO_PEERCRED` works unprivileged), every handler, state files,
   log serving and garbage collection.
@@ -51,193 +57,286 @@ everything that does not need root:
   approval checks.
 - **Networking:** the broker (SNI, DNS, outbound connects), ingress and the relays.
 - **Bookkeeping:** slots and the readiness probes.
-- **Images and drives:** building drive images (`mkfs.ext4`, which needs no root).
+- **Images and drives:** building drive images (`mkfs.ext4` and its `debugfs -w` need no root;
+  they set ownership by option).
 - **Stage output:** writing staged files from a stage worker's frames into its own state
   directory.
 
-**privd**, `hull-vm-runner privd`, is the root parent. It starts the front, and then only
-answers requests over one inherited socketpair. It:
-- **reads no file from the front:** it takes only descriptors and fixed-size scalars;
-- **derives every path itself:** paths come from its own config and its own records;
-- **holds no network socket**;
-- **serves the front only:** it accepts no connection other than the front's.
+**privd**, `hull-vm-runner privd`, is the root parent (§6). It starts the front, then answers
+only the requests of §3, on one inherited socketpair. It:
+- **takes no data it would parse beyond a fixed-size request:** descriptors and bounded scalars
+  only;
+- **derives every path itself,** from its configuration and its own records;
+- **holds no network socket,** and accepts no connection.
 
-This is AGENTS.md's rule ("never parse untrusted input as root") extended from parsing to all
-request handling. It is also hs-privd's pattern from docs/design.md §2: a closed verb set,
-bounded requests, stable error names.
+This extends AGENTS.md's rule ("never parse untrusted input as root") from parsing to all
+request handling. It is hs-privd's pattern from docs/design.md §2: a closed verb set, bounded
+requests, stable error names.
 
 **The difference from the alternative docs/design.md set aside** (a Hull-app runner fronted by
 a tiny C helper): there, the helper would have kept the socket, the peer credentials and the
 splicing. Here, the front stays the same C code. It loses root, and the helper keeps only what
 needs root.
 
-## 2. privd's verbs
+## 2. Identity, ownership and what the front may do for a caller
 
-Requests are fixed-layout binary frames: a verb, a request id, scalars, up to 4 descriptors by
-`SCM_RIGHTS`, and no strings except a run id matching `^[a-z0-9-]{1,32}$`. Replies carry an
-`HvErr` name and code. A slot is an index privd checks against `vm.slots`. privd keeps its own
-table of slot → (state, pid, starttime, jail path), with a copy in a root-only file for
-recovery. It never takes a path or a pid from the front.
+A caller's uid, read with `SO_PEERCRED`, establishes **who is connected**. It does not
+authorize a particular action. The front decides what a caller may do: the review binding,
+trust, policy and per-user limits, exactly as today. privd's own checks bound what a
+**compromised** front can do with the identities it holds:
 
-| Verb | privd does | Today in |
-|---|---|---|
-| `STAGE caller_fd, src_kind` | Takes the caller's own connection descriptor, reads its uid itself (`SO_PEERCRED`), and spawns the stage worker as that uid with its groups. The worker's frame pipe goes back to the front. | `stage.c` `spawn_worker` |
-| `HELPER kind, in_fd, out_fd` | Spawns `parse-worker sig`, `parse-worker result` or `hull verify` (fixed argv from config) as the helper uid or as a busy slot's uid, with the given descriptors. Returns its exit status. | `verify.c` |
-| `PLACE slot` / `REMOVE slot` | Builds or removes the slot's jail (or sandbox root), and its cgroup. | `confine.c`, `cgroup.c` |
-| `GIVE slot, drive_fd, role` | Copies or links an image the front built into the jail under a fixed name for the role (root, package, data, input, src, out, kernel), owned by the slot uid, mode 0600. | `backend_fc.c` `fc_prepare` |
-| `CONFIG slot, vcpus, mem_mib, ...` | Writes `vm.json` / `vz.json` itself, from scalars and its own paths. | `backend_*` |
-| `START slot` | Starts the jailer or the sandbox wrapper. Returns the console pipe. Records pid and starttime. | `fc_start`, `vz_start` |
-| `LISTEN slot, port` / `DIAL slot, port` | Binds `v.sock_<port>` in the jail, or connects to `v.sock` (with Firecracker's `CONNECT` exchange). Returns the descriptor. | `fc_stream_listen`, `dial.c` |
-| `STOP slot` / `KILL slot` | Ctrl-Alt-Del through `api.sock` / SIGTERM for the vz helper; SIGKILL. Only the recorded pid, after a starttime check. | `fc_request_stop`, `fc_kill` |
-| `EXTRACT slot` | Moves the out drive out of the jail. Runs `debugfs` as the slot uid with the size caps, then the stage worker as the slot uid. Returns the frame pipe. | `disk_ext4.c`, `build_extract_work` |
-| `EXPOSE slot` | Makes the cgroup readable when the run is ready. | `hv_cgroup_expose` |
-| `REAP` | Recovery at start, from privd's own records: kills stale VMMs, sweeps jails and cgroups. | `hv_manager_recover` (its root half) |
+- **Connection identity.**
+  - Only `STAGE` acts with a caller's identity.
+  - It takes the caller's connection descriptor itself, never a uid.
+  - privd checks that it is a connected `AF_UNIX` stream socket accepted on the API socket
+    (same local address as the descriptor privd handed out), and that the peer has not hung up.
+  - It reads the uid and groups with `SO_PEERCRED` and the user database, refuses uid 0, and
+    refuses a uid that is not a member of the socket group.
+- **Ownership records.**
+  - privd records an owner uid, taken from the connection descriptor the front presents with
+    the request, for:
+    - every stage job: `STAGE`;
+    - every slot: `PLACE`.
+  - Every later verb on that object is refused unless the object is in the expected state. The
+    owner appears in privd's audit line for each verb.
+  - privd enforces the host-wide caps as a backstop to the front's limits: `vm.slots`, and at
+    most `limits.max_active_runs_per_user` slots per owner.
+- **What the front can do for a connected caller, and nothing more:**
+  - read the files that caller can read, through a stage worker running as them, while that
+    caller is connected;
+  - run VMs counted against that caller, with drives the front built.
 
-`SIGCHLD` for VMMs arrives in privd, which forwards an `EXITED slot, status` event.
+  It cannot act for a user who is not connected to it, or as root. It cannot keep using a
+  caller's identity after the caller hangs up.
 
-**The front cannot ask privd to:**
-- run anything but these programs;
-- touch a path it chose;
-- signal a process it did not start;
-- act as a uid it does not hold a connection for, except the fixed helper and slot uids.
+## 3. The privileged protocol
+
+**Requests** are one fixed-size record, 128 bytes:
+- version, verb, request id;
+- up to 6 unsigned 32-bit scalars;
+- a run id field (exactly 16 bytes, `[a-z0-9-]`, for audit lines only; never used to build a
+  path);
+- 0 to 4 descriptors by `SCM_RIGHTS`, whose count and type are fixed per verb.
+
+A record of the wrong size, an unknown verb, a scalar out of range, or a descriptor count
+that does not match is refused (`usage`), and privd closes every descriptor it received.
+**Replies** are fixed records too (an `HvErr` code and name, 0 to 2 descriptors). privd's
+parser is that one record layout; it is fuzzed like `fuzz_frames`.
+
+**Objects privd acts on**, and how it validates them:
+- **Slots:**
+  - an index checked against `vm.slots`;
+  - privd's table holds, per slot: state (free, placed, configured, running, exited), owner,
+    pid, starttime, jail directory descriptor;
+  - the uid and gid are `jail_uid_base + slot`, computed, never taken from a request.
+- **Paths:**
+  - privd opens `jail_base` (or the sandbox base) once at start, after the trusted-path check
+    (root-owned chain, no group or other write);
+  - every jail operation then works from that descriptor (`openat`, `mkdirat`, `renameat`,
+    all with `O_NOFOLLOW`, plus `O_DIRECTORY` for directories);
+  - the names are fixed: `<vmm>/<slot>/root`, and the drive and socket names in the table
+    below.
+- **The jail's contents are hostile** once a VMM has run in it, because the slot uid can write
+  there.
+  - privd never connects, binds or opens by name inside a jail as root.
+  - Socket operations run in a short-lived child that has dropped to the slot uid. The
+    descriptor comes back over a socketpair, so a planted link reaches only what the slot uid
+    could reach anyway.
+  - Files privd must read (the out drive) are opened with `O_NOFOLLOW|O_NONBLOCK` from the
+    jail descriptor, and must be regular files with one link, owned by the slot uid.
+- **Processes:**
+  - only the pid privd recorded at `START`;
+  - before any signal, privd checks the pid's starttime and that it runs as the slot uid or as
+    root (the jailer, before its drop).
+- **Descriptors from the front** are checked by `fstat` for their role. Examples: a regular
+  file of at most the role's size, not executable, owned by the front's uid; a directory owned
+  by the front's uid, not writable by others; a pipe. Anything else is refused.
+
+**The verbs**, each with what it lets root do:
+
+| Verb | Inputs | privd checks | Root does |
+|---|---|---|---|
+| `STAGE` | caller connection fd, kind (tree or file), path fd (a pipe holding the caller's path), out pipe fd | §2's connection checks; both pipes | Spawns the stage worker as the caller (uid, gid, groups), with a fixed argv, the path pipe as stdin and the frame pipe as stdout. The worker reads the path and opens it as the caller; privd never reads the path. |
+| `HELPER` | helper id (enum), descriptors per the helper's role list, slot (for the slot-uid helpers) | id in the fixed table; descriptor roles; slot state *exited* and owned for slot-uid helpers | Runs one fixed program as the helper uid or the slot's uid, with a fixed environment, timeout and output caps. Returns the exit status. The table: `parse-worker sig` (stdin: package.sig, ≤4 MiB, regular), `parse-worker result` (stdin: result.json, ≤64 KiB), `hull verify` (fd 3: the staged package directory, fd 4: the developer key file; argv paths are fixed names under `/proc/self/fd/3`). Nothing else can be run. |
+| `PLACE` | slot, caller connection fd | slot free; per-owner cap; §2 | Recreates `<vmm>/<slot>/root` empty from the jail-base descriptor, `root:slot_gid 0750`. Creates the per-VM cgroup's parent entry (the jailer creates the cgroup itself). |
+| `GIVE` | slot, role (enum), image fd | slot placed; role not given yet; regular file owned by the front, size within the role's cap | Copies the image into the jail under the role's fixed name, owned by the slot uid, 0600. The kernel and root filesystem are not roles the front can give: privd links its own configured images. |
+| `CONFIG` | slot, vcpus, mem_mib, boot flags (bits) | slot placed; ranges from the configuration | Writes `vm.json` / `vz.json` itself, from these scalars and its own paths. |
+| `START` | slot | slot configured | Starts the jailer (Linux) or the sandbox wrapper (macOS) with an argv built from the configuration. Records pid and starttime. Returns the console pipe's read end. |
+| `LISTEN`, `DIAL` | slot, port (`LISTEN`: 1080, egress; `DIAL`: 80, ingress, or the control port) | slot placed (`LISTEN`) or running (`DIAL`) | In a child dropped to the slot uid: bind `v.sock_1080`, or connect to `v.sock` and do the `CONNECT <port>` exchange. Returns the descriptor. |
+| `STOP`, `KILL` | slot | slot running; pid identity | `STOP`: in a slot-uid child, `PUT /actions` (Ctrl-Alt-Del) to `api.sock`; on macOS, SIGTERM to the helper. `KILL`: SIGKILL. |
+| `EXTRACT` | slot, out pipe fd | slot exited; the out drive regular, one link, slot-owned | Runs `debugfs` as the slot uid on that descriptor, with the size caps, into a fresh slot-owned directory. Then the stage worker as the slot uid over it, frames to the pipe. |
+| `REMOVE` | slot | slot placed or exited | Removes the jail from the jail-base descriptor (the existing link-safe `rmtree_at`) and the cgroup. Frees the slot. |
+| `EXPOSE` | slot | slot running | Makes the slot's cgroup readable (`hv_cgroup_expose`). |
+
+`SIGCHLD` for VMMs arrives in privd, which sends an `EXITED slot, status` event record and
+moves the slot to *exited*.
 
 **What does not need root any more:**
-- **`mkfs.ext4` and its `debugfs -w`:** they build an image from a tree the front owns, with
-  `root_owner=` set by option.
-- **Writing staged files.**
-- **The `connect()` into `v.sock`:** privd makes it, from the jail's root-owned directory, and
-  hands the descriptor over.
-- **The broker's DNS and connects.**
+- building drive images;
+- writing staged files;
+- the broker's DNS and connects;
+- every connect or bind inside a jail, which now happens as the slot uid.
 
-## 3. Accounts and files
+## 4. Recovery
 
-| | Linux | macOS |
+privd's records are fixed-size binary entries:
+- one file per slot under `/var/lib/hull-vm-priv` (root, 0700), written atomically;
+- the fields: slot, owner, pid, starttime, state;
+- no path, no string from the front.
+
+At start, before the front exists, privd runs recovery. For each record whose pid still
+matches its starttime and runs as the slot uid (or as root, if the jailer died before
+dropping), it kills the process. It then removes the slot's jail (path derived from the slot)
+and the per-VM cgroups. It kills every process found in the `vms` cgroup subtree. Finally it
+clears the records. The front then marks the runs that were live as aborted, from its own
+state, without killing anything.
+
+## 5. Accounts and files
+
+| | Linux | macOS (later, §8) |
 |---|---|---|
 | Front | system account `hull-vm-runner` (no shell, no home), primary group `hull-vm-runner` | hidden role account `_hullvmrunner` |
-| Helper | dedicated `hull-vm-helper`, replacing `nobody` (a shared uid other services may use) | `_hullvmhelper` |
+| Helper | dedicated `hull-vm-helper`, replacing `nobody` | `_hullvmhelper` |
 | Callers | group `hull-vm`, as today | as today |
 
-The front's runtime state stays at `/var/lib/hull-vm`, owned by the front, 0700 (stages,
-builds, runs, logs). Staged packages are group-readable by a group only the helper and the
-front are in, so `hull verify` can read them. That replaces today's root-owned, helper-gid
-seal.
+- **The front's state:** `/var/lib/hull-vm`, owned by the front, 0700 (stages, builds, runs,
+  logs). Staged packages are readable by a group that only the helper and the front are in, so
+  `hull verify` can read them. This replaces today's root-owned, helper-gid seal. privd treats
+  their contents as untrusted: it only ever receives descriptors to them, checked for the
+  operation's role.
+- **privd's files:** jails at `/srv/hull-vm/jail`, as today; slot records in
+  `/var/lib/hull-vm-priv`; the configuration, trust and policy files, root-owned as today. The
+  front reads those files; it cannot write them.
+- **The API socket** comes from the service manager. On Linux that is a `hull-vm-runner.socket`
+  unit, `root:hull-vm 0660`; Keel already accepts an activated descriptor. privd receives it,
+  remembers its local address (for §2's checks), and hands it to the front.
 
-privd keeps:
-- jails at `/srv/hull-vm/jail` (or the sandbox base), as today;
-- slot records in a root-only directory, `/var/lib/hull-vm-priv`;
-- the configuration, trust and policy files, root-owned as today. The front reads them; it
-  cannot write them.
+## 6. The service contract
 
-The API socket comes from the service manager:
-- Linux: a `hull-vm-runner.socket` unit, `root:hull-vm 0660`. Keel already accepts an
-  activated descriptor.
-- macOS: the LaunchDaemon's `Sockets` key.
+One unit, `hull-vm-runner.service`, with privd as its main process:
 
-Neither the front nor privd creates it.
+| Event | Behaviour |
+|---|---|
+| **Start** | privd runs recovery (§4), then starts the front: it drops to the front account, applies §7's confinement, and execs `hull-vm-runner front` with the socketpair and the API socket. |
+| **Front exits or crashes** | privd kills every VMM and the jailers, removes every jail, logs the front's status, and exits non-zero. systemd restarts the unit (`Restart=on-failure`), and recovery finds nothing left. Every run has ended and no grant survives, as with today's runner restart. |
+| **privd crashes** | The front sees the socketpair close and exits. VMMs are still in the unit's cgroup, so systemd's `KillMode=mixed` kills them. On restart, recovery removes their jails and records. |
+| **Stop** (`systemctl stop`) | privd asks the front to shut down (the front stops runs as today), then kills what is left. |
+| **The front hangs** | privd does not watch the front's progress; the existing per-request timeouts stay in the front. A hung front is stopped by the operator. A watchdog is left out until there is a reason for it. |
 
-## 4. The front's own confinement
+Runs survive neither a front restart nor a privd restart. Keeping VMs across a front restart
+would need grants and relays rebuilt from the front's state, and is not attempted. The
+CRASH and REAPER suites keep their "nothing revived" checks. New checks cover each row above.
 
-With root gone, the front can be confined far more tightly than the runner can be today:
-- **Linux:**
-  - no capabilities and `NoNewPrivileges`;
-  - an allow-list syscall filter instead of today's deny list;
-  - Landlock limited to its state directory, its runtime directory and read access to the
-    configuration;
-  - `ProtectHome=yes`, `PrivateDevices`, `ProtectProc=invisible`.
+## 7. The front's own confinement (Linux)
 
-  privd applies these to the front itself, before exec, so they don't depend on the unit.
-- **macOS:** a Seatbelt profile for the front: the network, its state directory, the
-  configuration read-only, no process creation.
+With root gone, the front can be confined far more tightly than the runner can be today.
+privd applies all of this before exec, so it does not depend on the unit:
+- no capabilities: an empty bounding set, `NoNewPrivileges`;
+- an allow-list syscall filter instead of today's deny list;
+- Landlock limited to its state directory, read access to the configuration, and the
+  executables it runs (`mkfs.ext4`, `debugfs`);
+- address families `AF_UNIX`, `AF_INET`, `AF_INET6`.
 
-privd stays under today's unit. It no longer needs the network: an allow list of address
-families (`AF_UNIX`, `AF_NETLINK`) applied to privd alone.
+privd stays under today's unit, but needs no network: an address-family allow list of
+`AF_UNIX` and `AF_NETLINK`, applied to privd alone.
 
-## 5. Lifecycle and recovery
+## 8. macOS, after Linux
 
-**When the front dies,** privd kills every VMM, removes every jail and exits. The service
-manager then restarts both. This is today's semantics: a runner restart ends every run, and no
-grant survives. Keeping VMs across a front restart would need grants and relays restored from
-the front's state, so it is not attempted.
+The protocol, the verbs and the boundary are the same. The macOS-specific parts follow
+separately, once the Linux split is qualified:
+- the `_hullvmrunner` role account;
+- the LaunchDaemon's `Sockets` key;
+- a Seatbelt profile for the front: the network, its state directory, the configuration
+  read-only, no process creation except `mkfs.ext4` and `debugfs`.
 
-**When privd dies,** the front sees its socketpair close and exits. The service's
-`KillMode=mixed` still stops every VMM, because they stay in privd's cgroup, as today.
+Each part has its own qualification round.
 
-**At start,** privd runs `REAP` from its own records before starting the front. The front
-then marks runs that were live as aborted, from its own state, without killing anything. The
-"no revival" checks of the CRASH and REAPER suites stay as they are.
+## 9. The boundary, and how qualification tests it
 
-## 6. What a compromised front can still do
-
-To be stated plainly in docs/security.md:
+**What a compromised front can still do.** To be stated plainly in docs/security.md:
 - **Data:** read and alter every caller's staged trees, runs and logs. It holds the trust
   decisions, so it can launch an unsigned package.
-- **Grants:** open grants for any run, within the host's network reach. That is no more than
-  the front account's own reach.
-- **Identities:** act through `STAGE` as any caller currently connected to it. It cannot act as
-  any other user.
-- **VMs:** start VMs with drives it built, under the jailer or sandbox as slot uids. It cannot
-  choose the kernel, the root filesystem or the VMM.
+- **Grants:** open grants for any run. The broker's reach is the front account's own network
+  reach.
+- **Identities:** act through `STAGE` as a caller while that caller is connected (§2). It
+  cannot act as anyone else.
+- **VMs:** run VMs with drives it built, under the jailer as slot uids, within the slot and
+  per-owner caps. It cannot choose the kernel, the root filesystem, the VMM or its arguments.
 
-**It cannot:**
+**What it cannot do:**
 - become root, or any uid but the slot and helper uids;
-- write outside its state;
-- touch the configuration;
-- signal processes it did not start.
+- run any program but the fixed helpers;
+- write outside its state, or touch the configuration;
+- signal a process privd did not start;
+- make root follow a link inside a jail.
 
-Today, each of these follows from one memory error.
+Today, each of these follows from one memory error in the runner.
 
-## 7. What does not change
+**New checks.** Each check below is a test against that boundary. The suite gets a test-only
+"hostile front" client: a small program that connects to privd's socketpair in place of the
+front, enabled only by a test build of privd, never in a release.
+- **The front's identity:** it holds no capability; it cannot read privd's records or write
+  the configuration; its syscall filter refuses `setuid` and `ptrace`.
+- **Malformed records:** privd refuses each with `usage` and closes the descriptors. This
+  covers every malformed record: wrong size, unknown verb, out-of-range slot, a port outside
+  the enum, and a descriptor count or type that does not match.
+- **Ownership and state:**
+  - privd refuses verbs on a slot in the wrong state, and on another owner's slot where an
+    owner applies;
+  - privd refuses `STAGE` with a descriptor that is not an API connection, one whose peer
+    has hung up, a root caller, and a caller outside the socket group.
+- **Hostile jails:** a symlink planted at `v.sock`, at a drive name, or at the out drive
+  (simulated by the test hook) is never followed as root.
+- **The service contract:** a check for each row of §6. Kill the front: every VMM is gone,
+  and the unit restarts. Kill privd: every VMM is gone. Restart with stale records: nothing is
+  revived.
+- **Unchanged:** the whole existing suite, on both Linux hosts through `kvm-qual`.
+
+## 10. What does not change
 
 - The runner API and the CLI.
 - The guest contract and the images.
-- `runner.json`'s existing keys. New keys: `front_user`, and `helper_user`, whose default
-  changes. The installers create the accounts.
+- `runner.json`'s existing keys. New keys: `front_user`; `helper_user` changes its default.
+  The installers create the accounts.
 - Dev mode: one process, no privd, as today.
 - The process backend: test-only, front only.
 
-## 8. Steps
+## 11. Steps
 
-0. **Fix independently, now, as a separate small PR:**
-   - `sign_work` parses the build guest's `built/package.sig` as root. Move it to the parse
-     worker, as slot uid.
-   - Correct docs/security.md's list of what root parses, and the unit's comment, which says
-     `debugfs` runs as the helper.
-1. **This proposal (review).**
-2. **An in-process privd interface,** with no behaviour change. Every root operation in the
-   core goes through `HvPriv` (the verbs of §2), implemented in-process. This is a refactor of
-   `manager.c`, `confine.c`, `backend_*.c`, `stage.c`, `verify.c` and `disk_ext4.c`. Then
-   `/axis-audit`, and the KVM suites on both hosts plus macOS.
-3. **The real split:**
+0. **Step 0 (PR #31):** signing a build no longer parses the guest-written `package.sig` as
+   root, and docs/security.md and the unit's comment are corrected. Qualified through
+   `kvm-qual` before it merges.
+1. **This proposal.**
+2. **An in-process `HvPriv` interface, with no behaviour change.** Every root operation in the
+   core goes through the verbs of §3, implemented in-process: a refactor of `manager.c`,
+   `confine.c`, `backend_*.c`, `stage.c`, `verify.c` and `disk_ext4.c`. In-jail connects and
+   binds move to slot-uid children. The stage worker reads its path from stdin. Then
+   `/axis-audit`, and `kvm-qual` on both hosts plus the macOS suite.
+3. **The real split on Linux:**
    - privd forks the front;
-   - the frame codec is fuzzed like `fuzz_frames`;
+   - the record codec, fuzzed;
    - socket activation;
-   - the new accounts and installers;
-   - staged files and drive images move to the front.
-
-   New suite checks:
-   - the front holds no capability;
-   - the front cannot open privd's records;
-   - privd refuses out-of-range slots, unknown verbs, paths, and a caller descriptor that is
-     not a connection;
-   - killing the front ends every run;
-   - killing privd stops every VMM.
-4. **The front's confinement (§4),** then `/c-audit` and full qualification on all three
-   platforms.
+   - the front and helper accounts, and the installer changes;
+   - staged files and drive images move to the front;
+   - the hostile-front client and §9's checks.
+4. **The front's confinement (§7),** then `/c-audit`, `/axis-audit`, and full qualification.
+   Release as 0.6.0: the installers create accounts and change ownership.
 5. **docs/security.md and docs/architecture.md rewritten** for the two processes.
+6. **macOS (§8),** qualified on its own.
 
-Step 2 is safe on its own and makes step 3 a move rather than a rewrite. The release after
-step 4 is a minor version (0.6.0), because the installers create accounts and change
-ownership.
+Step 2 is safe on its own and turns step 3 into a move rather than a rewrite.
 
-## Decisions for the operator
+## Decisions (operator, 2026-12-19)
 
-1. **One unit with privd as the parent** (recommended) or two units with a socket between
-   them. One unit keeps today's cgroup delegation, `KillMode`, and restart semantics. Two units
-   would let the front restart alone, but needs the VM-survival work that §5 sets aside.
-2. **Dedicated helper account** instead of `nobody` (recommended: yes; it is a separate
-   change, but the new installers are the time to make it).
-3. **The front owns staged packages:** accepted, because the trust decisions move with it
-   (§6). The alternative, root-owned staging, would keep a file-writing verb in privd.
-4. **macOS in the same milestone,** or Linux first. The split is the same code. macOS gains
-   more, having no containment today, but adds a role account and a Seatbelt profile to
-   qualify.
+1. **Service layout:** one systemd unit, with privd supervising the front. Front failure,
+   restart and stale-VMM recovery are explicit in the service contract (§6).
+2. **Helper identity:** a dedicated `hull-vm-helper` account.
+3. **Staged packages:** the front owns them. privd treats their contents as untrusted and
+   consumes only descriptors validated for the specific operation (§3).
+4. **Platform order:** Linux first. macOS uses the same protocol and authority boundaries, and
+   its role account and Seatbelt profile are qualified separately (§8).
+
+Tightened after review:
+- A peer uid establishes connection identity, not authorization (§2).
+- Each verb is specified by what it lets root do, with how privd validates the objects it acts
+  on, including paths derived from its own records (§3, §4).
