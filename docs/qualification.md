@@ -1327,3 +1327,30 @@ The job's summary:
 | Syscall denials since the install | unit journal 0, kernel seccomp audit records 0 |
 
 This matches 0.5.0's manual record. The full logs are on the host, in the run's evidence directory.
+
+## Both Linux hosts: 0.5.0 re-qualified by `kvm-qual` (`b898b91`)
+
+Step 4 of the [automation proposal](proposals/2026-12-18-kvm-qualification-automation.md):
+[run 50502605313](https://github.com/artalis-io/hull-vm/actions/runs/50502605313), dispatched on
+`main` at `b898b91` for the v0.5.0 tag's release run (50374872588, `4878ac2`). One approval in the
+`kvm-qualification` environment released both host jobs. Each host's minter registered a
+one-time runner for its own job (x86-64 runner 22, ARM64 runner 23) and confirmed it took that
+job. Afterwards no runner remained registered on the repository. On both hosts, the job unit had
+ended, no `hvqual` process was left, and the runner's home was gone. The public log reports both
+machines as `localhost` and contains no host name, account or home path. The suite came from
+`b898b91` (0.5.0's suite predates the `QUAL_ROOT=` mode); the binaries are the attested bundles'.
+
+| | x86-64 (core-1) | ARM64 (spark-3eb0) |
+|---|---|---|
+| Kernel | 7.2.15 | 7.0.0 |
+| Attestation | `release.yml`, `refs/tags/v0.5.0` | `release.yml`, `refs/tags/v0.5.0` |
+| Bundle | `eb340c4cc316361e85d3549deac5fe5f0190d817e3e076c9eef52b6ba0229704` | `f13ebd734255b0e3eb94f164fa106c4e51dd79e16b006f737a6b2219d35c3d43` |
+| `install.sh`, `SHA256SUMS` | `8f7323b0…`, `4e954b8d…` | `8f7323b0…`, `4e954b8d…` |
+| Installed files = bundle | 11 of 11 | 11 of 11 |
+| Installed runner | `1e7817a3…` | `5e0d86b0…` |
+| Installed CLI | `5a6193e4…` | `47d5a9ee…` |
+| KVM suite (every hook, development Hull v0.30.3 built on the host) | **85 passed, 0 failed** | **85 passed, 0 failed** |
+| Syscall denials since the install | journal 0, kernel 0 | journal 0, kernel 0 |
+
+This matches 0.5.0's manual record on both hosts. The Linux KVM qualification is now automated.
+macOS stays manual (proposal §6).
