@@ -1,9 +1,8 @@
 # Proposal: automated KVM qualification on the Linux hosts
 
 Status: **approved 2026-12-19** with the decisions at the end (ephemeral just-in-time runners:
-§4a), amended for the Free plan (§9). Steps 1 to 3 are done: the first automated run
-re-qualified 0.5.0 on core-1 (docs/qualification.md). Step 4, the ARM64 host and the runbook, is
-next.
+§4a), amended for the Free plan (§9). All four steps are done: automated runs re-qualified
+0.5.0 on both Linux hosts (docs/qualification.md), and the runbook describes the automated path.
 
 ## Why
 
