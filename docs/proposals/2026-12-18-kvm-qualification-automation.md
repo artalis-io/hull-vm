@@ -1,7 +1,9 @@
 # Proposal: automated KVM qualification on the Linux hosts
 
 Status: **approved 2026-12-19** with the decisions at the end (ephemeral just-in-time runners:
-§4a). Nothing here is built yet.
+§4a), amended for the Free plan (§9). Steps 1 to 3 are done: the first automated run
+re-qualified 0.5.0 on core-1 (docs/qualification.md). Step 4, the ARM64 host and the runbook, is
+next.
 
 ## Why
 
