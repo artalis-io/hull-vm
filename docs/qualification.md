@@ -1354,3 +1354,24 @@ machines as `localhost` and contains no host name, account or home path. The sui
 
 This matches 0.5.0's manual record on both hosts. The Linux KVM qualification is now automated.
 macOS stays manual (proposal §6).
+
+## Root parses no `package.sig` when signing a build (#31, `9e23eb0`)
+
+Step 0 of the [privilege-split proposal](proposals/2026-12-19-runner-privilege-split.md): the
+build's re-sign reuses the unsigned document the helper uid parsed at extraction, bound to the
+extracted files by digest, so root no longer parses guest output while signing.
+[Run 50521508057](https://github.com/artalis-io/hull-vm/actions/runs/50521508057) qualified
+the attested candidate from `refs/heads/sign-work-unprivileged` (release run 50508004501), with
+the candidate's own suite, before the merge (`79b12fd`).
+
+| | x86-64 (core-1) | ARM64 (spark-3eb0) |
+|---|---|---|
+| Version | `0.5.0-dev.9e23eb0` | `0.5.0-dev.9e23eb0` |
+| Attestation | `release.yml`, `refs/heads/sign-work-unprivileged` | `release.yml`, `refs/heads/sign-work-unprivileged` |
+| Bundle | `64ceb79e96eec10fe83617d34e5f9bf6e69d457d14693db75f949062de2bcdb0` | `93c07afe0d12b9c990e0191501b2e1128323f766955928e45c1e371cc140d3d5` |
+| `install.sh`, `SHA256SUMS` | `5462bf97…`, `313c9c45…` | `5462bf97…`, `313c9c45…` |
+| Installed files = bundle | 11 of 11 | 11 of 11 |
+| Installed runner | `c1475aaf…` | `feabeeb2…` |
+| Installed CLI | `5a6193e4…` | `47d5a9ee…` |
+| KVM suite (every hook, development Hull v0.30.3 built on the host) | **85 passed, 0 failed**, 0 not applicable | **85 passed, 0 failed**, 0 not applicable |
+| Syscall denials since the install | journal 0, kernel 0 | journal 0, kernel 0 |
