@@ -1294,3 +1294,36 @@ Three faults in the new pieces were found and fixed on the way, each before this
 `umask 022`, closes stdin, and fails setup when a package is missing); and `qual-root as` ran the
 CLI from the caller's unreadable working directory and, for a uid with no user record, without a
 home (it now runs from `/` with `HOME=/`).
+
+## First automated run: 0.5.0 re-qualified by `kvm-qual` on core-1 (`500277d`)
+
+Step 3 of the [automation proposal](proposals/2026-12-18-kvm-qualification-automation.md):
+[run 50492948952](https://github.com/artalis-io/hull-vm/actions/runs/50492948952), dispatched on
+`main` at `500277d` for the v0.5.0 tag's release run
+([50374872588](https://github.com/artalis-io/hull-vm/actions/runs/50374872588), `4878ac2`).
+
+- The job waited for the `kvm-qualification` environment's required reviewer. Only after the
+  approval did the minter on core-1 find the queued job, check it (`kvm-qual.yml` on `main`,
+  `workflow_dispatch`, this repository), register one-time runner 21 for that run's label, and
+  confirm the runner took that job. When the job ended, the minter deregistered the runner and
+  removed its home, and no `hvqual` process was left.
+- The public job log names the runner `kvmq-kvm-x86_64-50492948952-1-a59c106a` and the machine
+  `localhost`. It contains no host name, account name or home path.
+- The job ran as `hvqual`, root only through `qual-root`. The suite came from `500277d`, because
+  0.5.0's own suite predates the `QUAL_ROOT=` mode; the binaries are the attested bundle's.
+
+The job's summary:
+
+| | |
+|---|---|
+| Attestation | both files by `release.yml` from `refs/tags/v0.5.0` |
+| `install.sh` | `8f7323b084e1fba4b0d44dbf38e0ac8a40204601071c49c89665e66d109afa52` |
+| `SHA256SUMS` | `4e954b8de40c446d75ad428f93458b8cdb536cd9835ce5eb271e256465707c69` |
+| `hull-vm-0.5.0-linux-x86_64.tar.gz` | `eb340c4cc316361e85d3549deac5fe5f0190d817e3e076c9eef52b6ba0229704` |
+| Installed files = bundle | 11 of 11 |
+| Installed runner / CLI | `1e7817a3…` / `5a6193e4…`, as in 0.5.0's record |
+| Development Hull | v0.30.3 (`45544e3b`), built on the host |
+| KVM suite (`RESTART CRASH REAPER GUEST_EXIT DUP_LABEL`, development Hull) | **85 passed, 0 failed**, 0 not applicable |
+| Syscall denials since the install | unit journal 0, kernel seccomp audit records 0 |
+
+This matches 0.5.0's manual record. The full logs are on the host, in the run's evidence directory.
