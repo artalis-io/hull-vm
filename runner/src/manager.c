@@ -2021,6 +2021,14 @@ static void sign_work(void *ud)
             goto out;
         }
         nf->size = (int64_t)sz;
+        /* Bound to the extraction: every file but package.sig (now the caller's)
+         * must be byte for byte what was extracted alongside sig_doc. */
+        if (strcmp(nf->name, "package.sig") != 0 &&
+            strcasecmp(nf->sha256, j->b->files.f[i].sha256) != 0) {
+            hv_err_set(e, HV_VERIFY, "build_binding", "%s changed since the build was extracted", nf->name);
+            hv_files_free(&set);
+            goto out;
+        }
     }
     hv_files_sort(&set);
     st->files = set;
