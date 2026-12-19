@@ -58,8 +58,11 @@ job per host label (`kvm-x86_64`, `kvm-aarch64`):
    - runs `install.sh --from STAGE --trust STAGE/trust.json`.
 4. **Check the install:** every installed file against the bundle, and the unit's properties
    (`NoNewPrivileges`, the syscall filter, the address families).
-5. **Run the suite:** `RESTART=1 CRASH=1 REAPER=1 GUEST_EXIT=1 DUP_LABEL=1`, a development
-   Hull, then `e2e_process.sh`.
+5. **Run the suite:** `RESTART=1 CRASH=1 REAPER=1 GUEST_EXIT=1 DUP_LABEL=1`, with a
+   development Hull built on the host at the pinned `HULL_VERSION`. The suite comes from the
+   candidate, or from the workflow's own commit when the candidate's suite predates the
+   `QUAL_ROOT=` mode (0.5.0); the summary says which. `e2e_process.sh` is left to CI, which
+   runs it on every pull request.
 6. **Check for denials:** no SIGSYS, seccomp or status=31 line in the unit's journal since
    the install, and no type-1326 record in the kernel log.
 7. **Report** a fixed summary into the job log: commit, bundle digests, installed-binary
@@ -81,9 +84,12 @@ Publishing a release stays a human step.
 - **Approval:** each job runs in a GitHub environment, `kvm-qualification`, with the operator
   as required reviewer. Every run waits for one click. (Decision 1: whether tag-triggered runs
   may skip it.)
-- **Runner group:** the hosts' runners are in an organisation runner group restricted to this
-  repository and to `kvm-qual.yml` on `main`. No other workflow, and no other branch's copy of
-  this one, can land a job on them.
+- **Which jobs reach the hosts** (amended 2026-12-19, §9): the runners are registered on this
+  repository, not the organisation, so no other repository's job can reach them. No runner
+  waits idle. The minter (§4a) registers one only for a job it has checked: `kvm-qual.yml` on
+  `main`, started by `workflow_dispatch` or `workflow_run`, not from a fork, and already past
+  the environment's approval. That runner carries a label unique to that run. No other
+  workflow, and no other branch's copy of this one, gets a runner.
 - **Fork workflows:** the repository's "require approval for all outside collaborators" stays
   on. That protects the hosted runners' minutes; the rules above protect the hosts.
 
@@ -126,17 +132,23 @@ registration needs a GitHub credential that can manage the organisation's self-h
 runners. A compromised job must not be able to read that credential, or it could register
 runners of its own, so it never reaches `hvqual`:
 
-- **The credential:** a GitHub App installed on the organisation with one permission,
-  self-hosted runners (read and write), and access to this repository only. Its private key is
+- **The credential:** a GitHub App installed on the organisation with access to this
+  repository only and two repository permissions: Administration (read and write), which
+  repository-level `generate-jitconfig` requires, and Actions (read), to see queued jobs. Its private key is
   `/etc/hull-vm-qual/app.pem` (root's, 0400). Nothing else on the host uses it.
 - **The minter:** a root-owned systemd service, `hull-vm-qual-mint`. In a loop, it:
   - waits until no runner is running;
   - signs a short-lived App token;
-  - calls `generate-jitconfig` for the runner group of §3, with the host's label and a unique
-    name;
+  - polls for a queued job of this host's label and checks its run: workflow path
+    `.github/workflows/kvm-qual.yml`, branch `main`, event `workflow_dispatch` or
+    `workflow_run`, head repository this one. It takes nothing else from the job;
+  - calls the repository's `generate-jitconfig` with the host's label, the run's label
+    (`kvmq-<run id>-<attempt>`) and a unique name;
   - writes the returned one-time config to a fresh `0600` file owned by `hvqual`;
   - starts the runner as `hvqual` (`systemd-run --uid=hvqual`, with the unit's sandboxing)
     with `--jitconfig`;
+  - once the runner has taken a job, checks that it is the job it was minted for, and stops it
+    and deregisters it otherwise;
   - when the runner exits (one job, or a 1-hour idle timeout), removes the runner's home and
     workspace (`/var/lib/hull-vm-qual/runner`, recreated empty) and loops.
 - **What a job can reach:** its own one-time config, already spent. It never sees the App key
@@ -154,7 +166,9 @@ against a pinned digest. The App key is the operator's to create and rotate (§7
 
 - **Stays on the host:** the full suite log, the qualification log and the work directory, in
   `/var/lib/hull-vm-qual/runs/<run-id>/` (`hvqual`'s, 0700), kept for 30 days.
-- **Leaves the host:** only the job's summary (§2, step 7). It is produced by a fixed
+- **Leaves the host:** only the job's summary (§2, step 7). The runner reports its runner name
+  and machine name in every job log, so the runner's name carries no host name and it runs in
+  its own UTS namespace named `localhost`. It is produced by a fixed
   formatter that prints the commit, the digests, the counts and nothing taken from the
   environment. A check in the workflow fails the job if the summary contains the hostname or
   `/home/`.
@@ -172,7 +186,7 @@ operator runs the suite. The Linux automation does not wait for it.
 1. Create `hvqual` and add it to `hull-vm`.
 2. Create the GitHub App (organisation; self-hosted runners read and write; this repository
    only), once for both hosts. Put its key at `/etc/hull-vm-qual/app.pem` (0400, root) on
-   each host. Create the runner group of §3.
+   each host.
 3. Install `qual-root`, `qual-dropin.sh`, the pinned `gh`, the pinned runner tarball and the
    minter root-owned under `/usr/local/lib/hull-vm-qual/`, plus the sudoers rule and the
    minter's unit. A script in `packaging/qual/` does this from a reviewed commit and prints the
@@ -185,7 +199,7 @@ operator runs the suite. The Linux automation does not wait for it.
 1. This proposal (review).
 2. `qual-root` and the suite's `QUAL_ROOT=` mode, tested on one host by hand as `hvqual`, with
    nothing triggered from GitHub. Then the operator's one-time setup on that host.
-3. `kvm-qual.yml`, and the environment and runner group. The first runs re-qualify `main`
+3. `kvm-qual.yml`, the minter, and the environment. The first runs re-qualify `main`
    (0.5.0, whose manual record exists), and the results must match it.
 4. The second host. Then `docs/runbook.md` ("Qualify") describes the automated path first and
    the manual one for macOS.
@@ -198,3 +212,22 @@ operator runs the suite. The Linux automation does not wait for it.
    carry the byte identity; `rebuild: true` needs rootless Docker for `hvqual`.
 4. **Candidates:** a branch is qualified through `release`'s `workflow_dispatch` (attested).
    Pull-request builds stay unattested.
+
+## 9. Amendment (2026-12-19): no runner groups on the Free plan
+
+The organisation is on GitHub's Free plan. There, organisations have only the Default runner
+group, and only Team plans can create others. The Default group serves private repositories
+unless opened to public ones, and opening it would let every public repository in the
+organisation reach these hosts. So §3's runner group, restricted to `kvm-qual.yml` on `main`,
+is not available.
+
+The same guarantee comes from two other places:
+- **Repository-level runners:** only this repository's workflows can be assigned to them.
+- **The minter checks the job before minting** (§4a): the workflow file, the branch, the event,
+  the repository it came from, and that the environment approval has passed. It mints for that
+  run's own label, then confirms that the runner took that job.
+
+The cost is the App's permission. Repository-level registration needs Administration (write)
+on this repository, which is broader than the organisation's self-hosted-runners permission.
+The key's handling is unchanged: root's, 0400, never reachable from a job. If the organisation
+moves to the Team plan, the runner group of the original §3 can be added on top.

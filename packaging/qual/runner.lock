@@ -1,0 +1,5 @@
+# The GitHub Actions runner the minter starts for each job (packaging/qual/mint.sh).
+# Digests from the release's own notes, checked against its asset digests.
+RUNNER_VERSION=2.339.1
+RUNNER_SHA256_x86_64=54f810059f43463d2caf9d57fec2fc04fab8f57fd207c6d77be57ff7f07ba11f
+RUNNER_SHA256_aarch64=e281e58381a03c67a5f4387b0323ac57c879e24872a46e14570b1ef0690f49d0

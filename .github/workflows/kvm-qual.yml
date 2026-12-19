@@ -1,0 +1,84 @@
+# Automated KVM qualification on the self-hosted Linux hosts
+# (docs/proposals/2026-12-18-kvm-qualification-automation.md).
+#
+# Input: a run of the release workflow (a tag's, or a workflow_dispatch build of
+# a candidate branch), never a path or a URL. Never triggered by pull requests.
+# Each host job waits for the kvm-qualification environment's reviewer, then a
+# root-owned minter on the host registers a one-time runner for this run's label
+# (packaging/qual/mint.sh). The job runs packaging/qual/job.sh from this
+# workflow's own commit against a checkout of the candidate; only its summary
+# reaches this log.
+name: kvm-qual
+on:
+  workflow_dispatch:
+    inputs:
+      release_run:
+        description: the id of the release workflow run to qualify
+        required: true
+  workflow_run:
+    workflows: [release]
+    types: [completed]
+permissions: {}
+concurrency:
+  group: kvm-qual
+  cancel-in-progress: false
+jobs:
+  resolve:
+    name: release run
+    if: >-
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+      (github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       startsWith(github.event.workflow_run.head_branch, 'v'))
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+    outputs:
+      run: ${{ steps.r.outputs.run }}
+      sha: ${{ steps.r.outputs.sha }}
+    steps:
+      - id: r
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.release_run || github.event.workflow_run.id }}
+        run: |
+          [[ "$RUN" =~ ^[0-9]{1,20}$ ]] || { echo "release_run: a run id"; exit 1; }
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$RUN" > run.json
+          jq -e --arg r "$GITHUB_REPOSITORY" '
+            .path == ".github/workflows/release.yml" and .conclusion == "success" and
+            (.event == "push" or .event == "workflow_dispatch") and .head_repository.full_name == $r' run.json \
+            || { echo "run $RUN is not a successful, attested release run of this repository"; exit 1; }
+          echo "run=$RUN" >> "$GITHUB_OUTPUT"
+          echo "sha=$(jq -r .head_sha run.json)" >> "$GITHUB_OUTPUT"
+          jq -r '"release run \(.id): \(.event) on \(.head_branch) at \(.head_sha)"' run.json
+
+  qualify:
+    name: qualify (${{ matrix.host }})
+    needs: resolve
+    environment: kvm-qualification
+    strategy:
+      fail-fast: false
+      matrix:
+        host: [kvm-x86_64]
+    runs-on: [self-hosted, "${{ matrix.host }}", "kvmq-${{ github.run_id }}-${{ github.run_attempt }}"]
+    timeout-minutes: 150
+    permissions:
+      actions: read
+      attestations: read
+      contents: read
+    steps:
+      - name: qualify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_RUN: ${{ needs.resolve.outputs.run }}
+          CANDIDATE_SHA: ${{ needs.resolve.outputs.sha }}
+          CONTROL_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          W=$RUNNER_TEMP/q; rm -rf "$W"; mkdir -p "$W"
+          for d in ctl:$CONTROL_SHA src:$CANDIDATE_SHA; do
+            git init -q "$W/${d%%:*}"
+            git -C "$W/${d%%:*}" fetch -q --depth 1 "https://github.com/$GITHUB_REPOSITORY" "${d#*:}"
+            git -C "$W/${d%%:*}" checkout -q FETCH_HEAD
+          done
+          bash "$W/ctl/packaging/qual/job.sh" "$W"

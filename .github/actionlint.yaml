@@ -1,0 +1,2 @@
+self-hosted-runner:
+  labels: [kvm-x86_64, kvm-aarch64, "kvmq-*"]
