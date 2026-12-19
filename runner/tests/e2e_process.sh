@@ -267,5 +267,14 @@ grep 'previous runner' "$W/runner.out" | tail -1 | grep -q '"vmms_killed":1' && 
     || bad "restart: reaper report" "$(grep 'previous runner' "$W/runner.out" | tail -1)"
 curl -s --max-time 2 "$URL" >/dev/null && bad "restart: loopback gone" || ok "restart: loopback gone"
 
+# Every run's persisted state is valid JSON, finished runs included (their VM
+# was removed before the last write): recovery and listings read these files.
+nbad=0
+for f in "$W"/state/runs/*/state.json; do
+    jq -e '.backend | type == "object" or type == "null"' "$f" >/dev/null 2>&1 || { nbad=$((nbad+1)); echo "    bad: $f"; }
+done
+[ "$nbad" = 0 ] && ok "state: every run's state.json parses, with a backend record or null" \
+    || bad "state: $nbad state.json files do not parse" ""
+
 echo "== $PASS passed, $FAIL failed"
 [ "$FAIL" -eq 0 ]

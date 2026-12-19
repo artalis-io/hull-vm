@@ -264,6 +264,8 @@ int hv_parse_worker_main(int argc, char **argv);            /* "parse-worker" mo
  * file cannot be opened or the worker failed. */
 int hv_parse_untrusted(const HvConfig *c, const char *kind, const char *path, uid_t uid,
                        gid_t gid, int drop, SHArena **arena, ShJsonValue **out, HvErr *e);
+int hv_hull_verify_run(const HvConfig *c, const char *pkg, const char *app, const char *key_hex,
+                       int *status, char **out, size_t *outn, HvErr *e);
 int hv_stage_read_frames(int fd, int dfd, HvFileSet *out, HvErr *e);
 int hv_seal_tree(const char *root, HvFileSet *fs, gid_t group, int private_, HvErr *e);
 int hv_rehash(const char *root, const HvFileSet *want, char digest_out[72], HvErr *e);
@@ -334,6 +336,10 @@ typedef struct HvVm {
     int console_fd;                         /* read end of the VMM's stdout/stderr, or -1 */
     HvVmPriv be;                            /* backend-private */
 } HvVm;
+
+/* A VM on the privileged side: its slot, and a generation that changes each
+ * time the slot is prepared, so a stale reference is refused. */
+typedef struct { int slot; uint32_t gen; } HvVmRef;
 
 /* Confinement of the VMM process (confine.c; docs/architecture.md §2.3). */
 typedef struct HvConfiner {
@@ -464,14 +470,14 @@ void hv_broker_close(HvBroker *b);   /* ends all grants, aborts streams, stops l
 void hv_broker_free(HvBroker *b);
 
 typedef struct HvIngress HvIngress;
-HvIngress *hv_ingress_new(KlEventCtx *ev, const HvBackend *be, HvVm *vm);
+HvIngress *hv_ingress_new(KlEventCtx *ev, HvVmRef vm);
 int  hv_ingress_listen(HvIngress *in, int *port_out, HvErr *e);
 void hv_ingress_close(HvIngress *in);
 void hv_ingress_free(HvIngress *in);
 
 /* readiness: one HTTP probe over the guest ingress port; cb(ok) on the loop. */
 typedef void (*HvProbeCb)(int ok, void *ud);
-int hv_probe_start(KlEventCtx *ev, const HvBackend *be, HvVm *vm, int timeout_ms,
+int hv_probe_start(KlEventCtx *ev, HvVmRef vm, int timeout_ms,
                    HvProbeCb cb, void *ud);
 
 /* ── cgroups (system mode) ──────────────────────────────────────────────── */
@@ -513,6 +519,41 @@ HvAdmit hv_admit_run(int mine, int all, int max_per_user, int max_total);
  * `mine_builds` builds in flight: the host's limit is checked first, then the
  * owner's build limit (the opposite order to runs; kept as it was). */
 HvAdmit hv_admit_build(int all, int mine_builds, int max_total, int max_builds_per_user);
+
+/* ── privileged operations (priv.c) ─────────────────────────────────────── */
+/* The only way the core (manager.c, ingress.c) reaches anything that needs
+ * root in system mode; runner/tests/check_priv_boundary.sh enforces it. In
+ * process today; the privilege split moves this side into a root helper
+ * (docs/proposals/2026-12-19-runner-privilege-split.md). */
+void hv_priv_init(const HvConfig *c, const HvBackend *be);
+int  hv_priv_stage(const char *src, int is_file, const char *dest_dir, uid_t uid, gid_t gid,
+                   int drop, const char *const *skip, HvFileSet *out, HvErr *e);
+/* Hull's verifier as the helper uid (helpers.c): its exit status and output
+ * (16 KiB) for the caller to judge; key_hex: the trusted signer's key, or NULL. */
+int  hv_priv_hull_verify(const char *pkg_dir, const char *app, const char *key_hex, int *status,
+                         char **out, size_t *outn, HvErr *e);
+int  hv_priv_seal(const char *root, HvFileSet *fs, gid_t group, int private_, HvErr *e);
+int  hv_priv_prepare(const HvVmSpec *spec, HvVmRef *ref, HvErr *e);   /* spec->slot */
+int  hv_priv_listen(HvVmRef ref, uint32_t port, HvErr *e);
+int  hv_priv_start(HvVmRef ref, pid_t *pid, int *console_fd, HvErr *e);
+int  hv_priv_dial(KlEventCtx *ev, HvVmRef ref, uint32_t port, int timeout_ms, HvDialCb cb, void *ud);
+int  hv_priv_stop(HvVmRef ref);
+int  hv_priv_kill(HvVmRef ref);
+void hv_priv_exited(HvVmRef ref);              /* the VMM was reaped: never signal it again */
+int  hv_priv_remove(HvVmRef ref);              /* the slot's entry is free afterwards */
+void hv_priv_expose(HvVmRef ref);
+int  hv_priv_extract(HvVmRef ref, const char *drive, const char *scratch, const char *const *guest_paths,
+                     const char *const *names, const uint64_t *caps, int n, const char *dest, HvErr *e);
+/* The parse worker over a package's JSON as the helper uid (as_vm NULL), or
+ * over what was extracted from a VM as the identity that extracted it; and
+ * staging extracted files as that identity. */
+int  hv_priv_parse(const char *kind, const char *path, const HvVmRef *as_vm, SHArena **arena,
+                   ShJsonValue **out, HvErr *e);
+int  hv_priv_stage_extracted(HvVmRef ref, const char *src, const char *dest_dir, HvFileSet *out,
+                             HvErr *e);
+int  hv_priv_record(HvVmRef ref, ShJsonWriter *w);
+int  hv_priv_reap(const ShJsonValue *meta);   /* 1 killed a live VMM, 0 none, -1 unknown backend */
+int  hv_priv_sweep(void);                     /* VMMs killed */
 
 typedef struct HvManager HvManager;
 HvManager *hv_manager_new(HvConfig *c, const HvBackend *be, KlHttpServer *srv,

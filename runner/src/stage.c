@@ -4,9 +4,11 @@
  * The runner never opens a caller path with its own authority. It re-executes
  * itself as
  *
- *     hull-vm-runner stage-worker dir|file <absolute path> [--skip NAME]...
+ *     hull-vm-runner stage-worker dir|file  < PATH NUL [SKIP NUL]...
  *
- * under the caller's uid and groups (system mode), and the worker:
+ * under the caller's uid and groups (system mode). The caller's absolute path
+ * and the names to skip arrive on stdin, never in argv, so whoever spawns the
+ * worker passes the path through without reading it. The worker:
  *
  *   1. applies libhull's phase-1 sandbox (no exec, no fork);
  *   2. opens the target one component at a time with O_NOFOLLOW (a symbolic
@@ -309,19 +311,35 @@ static void walk(Walk *wk, int dfd, const char *prefix, int depth)
     free(names);
 }
 
+/* The request on stdin: PATH NUL [SKIP NUL]..., at most STAGE_REQ_MAX bytes.
+ * The path is the caller's, so it never travels in argv: whoever spawns the
+ * worker passes it through without reading it. */
+#define STAGE_REQ_MAX 8192
+
 int hv_stage_worker_main(int argc, char **argv)
 {
-    /* argv: <exe> stage-worker dir|file PATH [--skip NAME]... */
+    /* argv: <exe> stage-worker dir|file; stdin: the request */
     signal(SIGPIPE, SIG_DFL);
-    if (argc < 4 || (strcmp(argv[2], "dir") && strcmp(argv[2], "file")))
-        w_refuse(HV_USAGE, "usage: stage-worker dir|file PATH [--skip NAME]...");
+    if (argc != 3 || (strcmp(argv[2], "dir") && strcmp(argv[2], "file")))
+        w_refuse(HV_USAGE, "usage: stage-worker dir|file < PATH NUL [SKIP NUL]...");
     int is_file = !strcmp(argv[2], "file");
-    const char *path = argv[3];
+    static char req[STAGE_REQ_MAX + 1];
+    size_t rn = 0;
+    for (;;) {
+        ssize_t r = read(0, req + rn, sizeof req - 1 - rn);
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0) w_refuse(HV_FAILED, "cannot read the request");
+        if (r == 0) break;
+        rn += (size_t)r;
+        if (rn >= sizeof req - 1) w_refuse(HV_USAGE, "the request is too long");
+    }
+    if (rn == 0 || req[rn - 1] != 0) w_refuse(HV_USAGE, "the request is not NUL-terminated");
+    const char *path = req;
     if (!hv_is_abs_clean(path)) w_refuse(HV_USAGE, "paths must be absolute and clean: %s", path);
     Walk wk = {0};
     char *skip[16];
-    for (int i = 4; i + 1 < argc && wk.nskip < 16; i += 2)
-        if (!strcmp(argv[i], "--skip")) skip[wk.nskip++] = argv[i + 1];
+    for (size_t off = strlen(path) + 1; off < rn && wk.nskip < 16; off += strlen(req + off) + 1)
+        skip[wk.nskip++] = req + off;
     wk.skip = skip;
 
     /* The sandbox root: the directory itself, or a file's parent directory
@@ -406,20 +424,36 @@ static int r_u64(int fd, uint64_t *v)
 static int spawn_worker(const HvConfig *c, const char *src, int is_file, uid_t uid, gid_t gid,
                         int drop, const char *const *skip, pid_t *pid_out)
 {
-    int p[2];
-    if (pipe(p) != 0) return -1;
-    hv_set_cloexec(p[0]);
-    const char *argv[40];
-    int n = 0;
-    argv[n++] = c->exe;
-    argv[n++] = "stage-worker";
-    argv[n++] = is_file ? "file" : "dir";
-    argv[n++] = src;
-    for (int i = 0; skip && skip[i] && n < 36; i++) {
-        argv[n++] = "--skip";
-        argv[n++] = skip[i];
+    /* The request (path, then the names to skip) goes on the worker's stdin.
+     * It fits a pipe's buffer, so it is written before the fork. */
+    char req[STAGE_REQ_MAX];
+    size_t rn = 0;
+    size_t sl = strlen(src) + 1;
+    if (sl > sizeof req) return -1;
+    memcpy(req, src, sl);
+    rn = sl;
+    for (int i = 0; skip && skip[i] && i < 16; i++) {
+        size_t kl = strlen(skip[i]) + 1;
+        if (rn + kl > sizeof req) return -1;
+        memcpy(req + rn, skip[i], kl);
+        rn += kl;
     }
-    argv[n] = NULL;
+    int q[2];
+    if (pipe(q) != 0) return -1;
+    if (write(q[1], req, rn) != (ssize_t)rn) {
+        close(q[0]);
+        close(q[1]);
+        return -1;
+    }
+    close(q[1]);
+    hv_set_cloexec(q[0]);
+    int p[2];
+    if (pipe(p) != 0) {
+        close(q[0]);
+        return -1;
+    }
+    hv_set_cloexec(p[0]);
+    const char *argv[] = {c->exe, "stage-worker", is_file ? "file" : "dir", NULL};
     /* HOME: libhull refuses to seal around the caller's home or above it. */
     char home[600] = "HOME=/nonexistent";
     gid_t groups[64];
@@ -442,15 +476,14 @@ static int spawn_worker(const HvConfig *c, const char *src, int is_file, uid_t u
     if (pid < 0) {
         close(p[0]);
         close(p[1]);
+        close(q[0]);
         return -1;
     }
     if (pid == 0) {
+        dup2(q[0], 0);
         dup2(p[1], 1);
         int null = open("/dev/null", O_RDWR);
-        if (null >= 0) {
-            dup2(null, 0);
-            dup2(null, 2);
-        }
+        if (null >= 0) dup2(null, 2);
         hv_close_from3();
         if (drop) {
             if (setgroups(ngroups > 0 ? ngroups : 0, ngroups > 0 ? groups : NULL) != 0 ||
@@ -462,6 +495,7 @@ static int spawn_worker(const HvConfig *c, const char *src, int is_file, uid_t u
         _exit(127);
     }
     close(p[1]);
+    close(q[0]);
     *pid_out = pid;
     return p[0];
 }
