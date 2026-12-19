@@ -186,6 +186,7 @@ typedef struct Run {
     HvVmRef vm;                /* the VM on the privileged side */
     pid_t vm_pid;
     int vm_started, vm_gone;
+    char *vm_record;           /* its backend record, kept past its removal */
     HvBroker *broker;
     HvIngress *ingress;
     int slot;
@@ -638,9 +639,7 @@ static void run_write(Run *r, ShJsonWriter *w, int with_backend, const HvBackend
     sh_json_write_key(w, "grants");
     hv_broker_write_grants(r->broker, w);
     if (with_backend) {
-        sh_json_write_key(w, "backend");
-        if (r->vm_started) hv_priv_record(r->vm, w);
-        else sh_json_write_null(w);
+        write_raw(w, "backend", r->vm_started ? r->vm_record : NULL);
         sh_json_write_kv_int(w, "slot", r->slot);
     }
     sh_json_write_object_end(w);
@@ -656,6 +655,23 @@ static char *run_json(HvManager *m, Run *r)
     run_write(r, &j.w, 0, m->be);
     sh_json_write_object_end(&j.w);
     return hv_json_take(&j);
+}
+
+/* The run now holds a VM (prepared, perhaps started): keep its backend record
+ * for state.json, which is written again after finalize has removed the VM.
+ * Called once start has finished (or failed), when the record is complete. */
+static void run_vm_held(Run *r)
+{
+    r->vm_started = 1;
+    free(r->vm_record);
+    HvJson j;
+    hv_json_init(&j);
+    if (hv_priv_record(r->vm, &j.w) == 0) {
+        r->vm_record = hv_json_take(&j);
+    } else {
+        hv_json_free(&j);
+        r->vm_record = NULL;
+    }
 }
 
 static void run_persist(HvManager *m, Run *r)
@@ -1376,7 +1392,7 @@ static void launch_prepare_done(void *ud)
     if (!j->prepare_failed && r->stop_requested)
         hv_err_set(e, HV_REFUSED, "stopped", "the run was stopped during startup");
     if (j->prepare_failed || e->code) {
-        r->vm_started = 1;      /* so cleanup removes what prepare made */
+        run_vm_held(r);         /* so cleanup removes what prepare made */
         r->vm_gone = 1;
         fail_launch(m, r, e);
         goto out;
@@ -1386,19 +1402,19 @@ static void launch_prepare_done(void *ud)
     int lfd = r->broker ? hv_priv_listen(r->vm, EGRESS_PORT, e) : -1;
     if (lfd < 0 || hv_broker_listen(r->broker, lfd, e) != 0) {
         if (!e->code) hv_err_set(e, HV_FAILED, "broker", "cannot prepare the broker endpoint");
-        r->vm_started = 1;
+        run_vm_held(r);
         r->vm_gone = 1;
         fail_launch(m, r, e);
         goto out;
     }
     int cfd = -1;
     if (hv_priv_start(r->vm, &r->vm_pid, &cfd, e) != 0) {
-        r->vm_started = 1;
+        run_vm_held(r);
         r->vm_gone = 1;
         fail_launch(m, r, e);
         goto out;
     }
-    r->vm_started = 1;
+    run_vm_held(r);
     hv_logsink_attach(r->sink, cfd);
     hv_children_watch(r->vm_pid, on_vm_exit, r);
     run_eventf(r, "vmm_started", "\"pid\":%d,\"backend\":\"%s\"", (int)r->vm_pid, m->be->name);
@@ -2804,6 +2820,7 @@ static void run_free(Run *r)
     free(r->provenance);
     free(r->effective);
     free(r->manifest_text);
+    free(r->vm_record);
     rmtree_async(r->dir);
     free(r);
 }
