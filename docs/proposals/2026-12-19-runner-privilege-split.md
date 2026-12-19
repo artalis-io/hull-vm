@@ -85,16 +85,31 @@ authorize a particular action. The front decides what a caller may do: the revie
 trust, policy and per-user limits, exactly as today. privd's own checks bound what a
 **compromised** front can do with the identities it holds:
 
+- **Where a connection was accepted: privd accepts it.**
+  - privd, not the front, holds the API listener; the front never receives it.
+  - privd accepts each connection itself and reads its peer credentials at accept time
+    (`SO_PEERCRED`, plus the uid's groups from the user database).
+  - It records the connection in its own table: a connection id (a random 64-bit value), the
+    peer uid and groups, and a retained duplicate of the descriptor.
+  - It hands the front the descriptor and the id together.
+  - So the API listener's provenance never depends on the front vouching for it: a connection
+    is genuine if and only if it is in privd's table. No `getsockname` comparison is needed, and
+    a socket the front made or received elsewhere has no id.
+  - privd does nothing else on that path: no read, no parse. Each accept costs one `accept4`,
+    one `getsockopt` and one `sendmsg`.
+  - privd caps accepted connections, at 64 per uid and 1024 in total, and refuses the rest at
+    accept.
 - **Connection identity.**
-  - Only `STAGE` acts with a caller's identity.
-  - It takes the caller's connection descriptor itself, never a uid.
-  - privd checks that it is a connected `AF_UNIX` stream socket accepted on the API socket
-    (same local address as the descriptor privd handed out), and that the peer has not hung up.
-  - It reads the uid and groups with `SO_PEERCRED` and the user database, refuses uid 0, and
-    refuses a uid that is not a member of the socket group.
+  - Only `STAGE` acts with a caller's identity. It takes a connection id, never a uid or a
+    descriptor.
+  - privd looks the id up in its table and checks, on its own retained descriptor, that the
+    peer has not hung up (`poll` for `POLLHUP`/`POLLRDHUP`).
+  - It refuses uid 0, and a uid that is not a member of the socket group.
+  - The front reports a finished connection with `CLOSE id`. privd also drops an entry on its
+    own once it sees the hang-up. An unknown, closed or hung-up id is refused.
 - **Ownership records.**
-  - privd records an owner uid, taken from the connection descriptor the front presents with
-    the request, for:
+  - privd records an owner uid, taken from the connection id the front presents with the
+    request, for:
     - every stage job: `STAGE`;
     - every slot: `PLACE`.
   - Every later verb on that object is refused unless the object is in the expected state. The
@@ -156,9 +171,9 @@ parser is that one record layout; it is fuzzed like `fuzz_frames`.
 
 | Verb | Inputs | privd checks | Root does |
 |---|---|---|---|
-| `STAGE` | caller connection fd, kind (tree or file), path fd (a pipe holding the caller's path), out pipe fd | §2's connection checks; both pipes | Spawns the stage worker as the caller (uid, gid, groups), with a fixed argv, the path pipe as stdin and the frame pipe as stdout. The worker reads the path and opens it as the caller; privd never reads the path. |
+| `STAGE` | connection id, kind (tree or file), path fd (a pipe holding the caller's path), out pipe fd | §2's connection checks; both pipes | Spawns the stage worker as the caller (uid, gid, groups), with a fixed argv, the path pipe as stdin and the frame pipe as stdout. The worker reads the path and opens it as the caller; privd never reads the path. |
 | `HELPER` | helper id (enum), descriptors per the helper's role list, slot (for the slot-uid helpers) | id in the fixed table; descriptor roles; slot state *exited* and owned for slot-uid helpers | Runs one fixed program as the helper uid or the slot's uid, with a fixed environment, timeout and output caps. Returns the exit status. The table: `parse-worker sig` (stdin: package.sig, ≤4 MiB, regular), `parse-worker result` (stdin: result.json, ≤64 KiB), `hull verify` (fd 3: the staged package directory, fd 4: the developer key file; argv paths are fixed names under `/proc/self/fd/3`). Nothing else can be run. |
-| `PLACE` | slot, caller connection fd | slot free; per-owner cap; §2 | Recreates `<vmm>/<slot>/root` empty from the jail-base descriptor, `root:slot_gid 0750`. Creates the per-VM cgroup's parent entry (the jailer creates the cgroup itself). |
+| `PLACE` | slot, connection id | slot free; per-owner cap; §2 | Recreates `<vmm>/<slot>/root` empty from the jail-base descriptor, `root:slot_gid 0750`. Creates the per-VM cgroup's parent entry (the jailer creates the cgroup itself). |
 | `GIVE` | slot, role (enum), image fd | slot placed; role not given yet; regular file owned by the front, size within the role's cap | Copies the image into the jail under the role's fixed name, owned by the slot uid, 0600. The kernel and root filesystem are not roles the front can give: privd links its own configured images. |
 | `CONFIG` | slot, vcpus, mem_mib, boot flags (bits) | slot placed; ranges from the configuration | Writes `vm.json` / `vz.json` itself, from these scalars and its own paths. |
 | `START` | slot | slot configured | Starts the jailer (Linux) or the sandbox wrapper (macOS) with an argv built from the configuration. Records pid and starttime. Returns the console pipe's read end. |
@@ -169,7 +184,8 @@ parser is that one record layout; it is fuzzed like `fuzz_frames`.
 | `EXPOSE` | slot | slot running | Makes the slot's cgroup readable (`hv_cgroup_expose`). |
 
 `SIGCHLD` for VMMs arrives in privd, which sends an `EXITED slot, status` event record and
-moves the slot to *exited*.
+moves the slot to *exited*. Accepted connections reach the front as `ACCEPTED id` event
+records, each carrying the descriptor. `CLOSE id` (front to privd) ends a connection's entry.
 
 **What does not need root any more:**
 - building drive images;
@@ -208,8 +224,9 @@ state, without killing anything.
   `/var/lib/hull-vm-priv`; the configuration, trust and policy files, root-owned as today. The
   front reads those files; it cannot write them.
 - **The API socket** comes from the service manager. On Linux that is a `hull-vm-runner.socket`
-  unit, `root:hull-vm 0660`; Keel already accepts an activated descriptor. privd receives it,
-  remembers its local address (for §2's checks), and hands it to the front.
+  unit, `root:hull-vm 0660`. privd keeps the listener and accepts on it (§2). The front serves
+  HTTP on the accepted descriptors it receives. Keel needs a way to adopt an already-accepted
+  connection, which step 2 adds if it is missing.
 
 ## 6. The service contract
 
@@ -283,8 +300,11 @@ front, enabled only by a test build of privd, never in a release.
 - **Ownership and state:**
   - privd refuses verbs on a slot in the wrong state, and on another owner's slot where an
     owner applies;
-  - privd refuses `STAGE` with a descriptor that is not an API connection, one whose peer
-    has hung up, a root caller, and a caller outside the socket group.
+  - privd refuses `STAGE` and `PLACE` with an unknown connection id, an id the front already
+    closed, an id whose peer has hung up, a root caller, and a caller outside the socket group.
+  - A connection the hostile front makes to itself, or a socket it passes to privd by any
+    route, is never in privd's table. The front never holds the listener.
+  - privd's accept caps hold under a flood of connections.
 - **Hostile jails:** a symlink planted at `v.sock`, at a drive name, or at the out drive
   (simulated by the test hook) is never followed as root.
 - **The service contract:** a check for each row of §6. Kill the front: every VMM is gone,
@@ -338,5 +358,7 @@ Step 2 is safe on its own and turns step 3 into a move rather than a rewrite.
 
 Tightened after review:
 - A peer uid establishes connection identity, not authorization (§2).
+- privd accepts API connections itself and registers them, so where a connection was accepted
+  never rests on the front's word (§2).
 - Each verb is specified by what it lets root do, with how privd validates the objects it acts
   on, including paths derived from its own records (§3, §4).
