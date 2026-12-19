@@ -264,6 +264,8 @@ int hv_parse_worker_main(int argc, char **argv);            /* "parse-worker" mo
  * file cannot be opened or the worker failed. */
 int hv_parse_untrusted(const HvConfig *c, const char *kind, const char *path, uid_t uid,
                        gid_t gid, int drop, SHArena **arena, ShJsonValue **out, HvErr *e);
+int hv_hull_verify_run(const HvConfig *c, const char *pkg, const char *app, const char *key_hex,
+                       int *status, char **out, size_t *outn, HvErr *e);
 int hv_stage_read_frames(int fd, int dfd, HvFileSet *out, HvErr *e);
 int hv_seal_tree(const char *root, HvFileSet *fs, gid_t group, int private_, HvErr *e);
 int hv_rehash(const char *root, const HvFileSet *want, char digest_out[72], HvErr *e);
@@ -526,9 +528,10 @@ HvAdmit hv_admit_build(int all, int mine_builds, int max_total, int max_builds_p
 void hv_priv_init(const HvConfig *c, const HvBackend *be);
 int  hv_priv_stage(const char *src, int is_file, const char *dest_dir, uid_t uid, gid_t gid,
                    int drop, const char *const *skip, HvFileSet *out, HvErr *e);
-int  hv_priv_parse(const char *kind, const char *path, uid_t uid, gid_t gid, int drop,
-                   SHArena **arena, ShJsonValue **out, HvErr *e);
-int  hv_priv_verify(const HvTrust *t, const char *pkg_dir, HvSigReport *r, HvErr *e);
+/* Hull's verifier as the helper uid (helpers.c): its exit status and output
+ * (16 KiB) for the caller to judge; key_hex: the trusted signer's key, or NULL. */
+int  hv_priv_hull_verify(const char *pkg_dir, const char *app, const char *key_hex, int *status,
+                         char **out, size_t *outn, HvErr *e);
 int  hv_priv_seal(const char *root, HvFileSet *fs, gid_t group, int private_, HvErr *e);
 int  hv_priv_prepare(const HvVmSpec *spec, HvVmRef *ref, HvErr *e);   /* spec->slot */
 int  hv_priv_listen(HvVmRef ref, uint32_t port, HvErr *e);
@@ -540,8 +543,14 @@ void hv_priv_exited(HvVmRef ref);              /* the VMM was reaped: never sign
 int  hv_priv_remove(HvVmRef ref);              /* the slot's entry is free afterwards */
 void hv_priv_expose(HvVmRef ref);
 int  hv_priv_extract(HvVmRef ref, const char *drive, const char *scratch, const char *const *guest_paths,
-                     const char *const *names, const uint64_t *caps, int n, const char *dest,
-                     uid_t *uid_out, gid_t *gid_out, HvErr *e);
+                     const char *const *names, const uint64_t *caps, int n, const char *dest, HvErr *e);
+/* The parse worker over a package's JSON as the helper uid (as_vm NULL), or
+ * over what was extracted from a VM as the identity that extracted it; and
+ * staging extracted files as that identity. */
+int  hv_priv_parse(const char *kind, const char *path, const HvVmRef *as_vm, SHArena **arena,
+                   ShJsonValue **out, HvErr *e);
+int  hv_priv_stage_extracted(HvVmRef ref, const char *src, const char *dest_dir, HvFileSet *out,
+                             HvErr *e);
 int  hv_priv_record(HvVmRef ref, ShJsonWriter *w);
 int  hv_priv_reap(const ShJsonValue *meta);   /* 1 killed a live VMM, 0 none, -1 unknown backend */
 int  hv_priv_sweep(void);                     /* VMMs killed */

@@ -6,7 +6,7 @@
  * uid, a jail, a VMM, a signal to another uid's process, files handed to a
  * VM's uid. The core (manager.c, ingress.c) calls these and nothing below
  * them; runner/tests/check_priv_boundary.sh keeps it that way. Today they run
- * in-process and call the backend, confinement, stage and verify code
+ * in-process and call the backend, confinement, stage and helper code
  * directly. The process split moves this side into the root helper (privd)
  * and turns each call into a request of the proposal's protocol.
  *
@@ -16,6 +16,7 @@
 
 #include <pthread.h>
 #include <string.h>
+#include <unistd.h>
 
 static struct {
     const HvConfig *c;
@@ -39,15 +40,11 @@ int hv_priv_stage(const char *src, int is_file, const char *dest_dir, uid_t uid,
     return hv_copy_in(P.c, src, is_file, dest_dir, uid, gid, drop, skip, out, e);
 }
 
-int hv_priv_parse(const char *kind, const char *path, uid_t uid, gid_t gid, int drop,
-                  SHArena **arena, ShJsonValue **out, HvErr *e)
-{
-    return hv_parse_untrusted(P.c, kind, path, uid, gid, drop, arena, out, e);
-}
 
-int hv_priv_verify(const HvTrust *t, const char *pkg_dir, HvSigReport *r, HvErr *e)
+int hv_priv_hull_verify(const char *pkg_dir, const char *app, const char *key_hex, int *status,
+                        char **out, size_t *outn, HvErr *e)
 {
-    return hv_verify_decide(P.c, t, pkg_dir, r, e);
+    return hv_hull_verify_run(P.c, pkg_dir, app, key_hex, status, out, outn, e);
 }
 
 int hv_priv_seal(const char *root, HvFileSet *fs, gid_t group, int private_, HvErr *e)
@@ -69,6 +66,9 @@ typedef struct {
     int state;
     uint32_t gen;
     HvVm vm;
+    int extracted;             /* the identity that read its out drive: */
+    uid_t xuid;                /* what parses and stages the extracted files */
+    gid_t xgid;
 } VmEntry;
 static VmEntry *V;
 static int NV;
@@ -120,6 +120,7 @@ int hv_priv_prepare(const HvVmSpec *spec, HvVmRef *ref, HvErr *e)
     V[slot].state = VM_PREPARED;
     V[slot].gen = ++GEN ? GEN : ++GEN;
     memset(&V[slot].vm, 0, sizeof V[slot].vm);
+    V[slot].extracted = 0;
     V[slot].vm.spec = *spec;
     V[slot].vm.console_fd = -1;
     ref->slot = slot;
@@ -208,16 +209,68 @@ void hv_priv_expose(HvVmRef ref)
 }
 
 int hv_priv_extract(HvVmRef ref, const char *drive, const char *scratch, const char *const *guest_paths,
-                    const char *const *names, const uint64_t *caps, int n, const char *dest,
-                    uid_t *uid_out, gid_t *gid_out, HvErr *e)
+                    const char *const *names, const uint64_t *caps, int n, const char *dest, HvErr *e)
 {
     HvVm vm;
     if (vm_get(ref, &vm) != 0) {
         hv_err_set(e, HV_FAILED, "extract", "no such VM");
         return -1;
     }
-    return P.be->disk_extract(P.c, &vm, drive, scratch, guest_paths, names, caps, n, dest,
-                              uid_out, gid_out, e);
+    uid_t xuid = 0;
+    gid_t xgid = 0;
+    if (P.be->disk_extract(P.c, &vm, drive, scratch, guest_paths, names, caps, n, dest, &xuid,
+                           &xgid, e) != 0)
+        return -1;
+    pthread_mutex_lock(&VL);
+    if (V[ref.slot].state != VM_FREE && V[ref.slot].gen == ref.gen) {
+        V[ref.slot].extracted = 1;
+        V[ref.slot].xuid = xuid;
+        V[ref.slot].xgid = xgid;
+    }
+    pthread_mutex_unlock(&VL);
+    return 0;
+}
+
+/* The identity that extracted ref's drive, or -1 if it has not. */
+static int vm_extractor(HvVmRef ref, uid_t *uid, gid_t *gid)
+{
+    int rc = -1;
+    pthread_mutex_lock(&VL);
+    if (ref.slot >= 0 && ref.slot < NV && V[ref.slot].state != VM_FREE && V[ref.slot].gen == ref.gen &&
+        V[ref.slot].extracted) {
+        *uid = V[ref.slot].xuid;
+        *gid = V[ref.slot].xgid;
+        rc = 0;
+    }
+    pthread_mutex_unlock(&VL);
+    return rc;
+}
+
+int hv_priv_parse(const char *kind, const char *path, const HvVmRef *as_vm, SHArena **arena,
+                  ShJsonValue **out, HvErr *e)
+{
+    if (!as_vm)   /* a package's JSON: the helper uid */
+        return hv_parse_untrusted(P.c, kind, path, P.c->helper_uid, P.c->helper_gid,
+                                  P.c->system && geteuid() == 0, arena, out, e);
+    uid_t u;
+    gid_t g;
+    if (vm_extractor(*as_vm, &u, &g) != 0) {
+        hv_err_set(e, HV_FAILED, "parse_worker", "nothing was extracted from that VM");
+        return -1;
+    }
+    return hv_parse_untrusted(P.c, kind, path, u, g, hv_drop_for(u), arena, out, e);
+}
+
+int hv_priv_stage_extracted(HvVmRef ref, const char *src, const char *dest_dir, HvFileSet *out,
+                            HvErr *e)
+{
+    uid_t u;
+    gid_t g;
+    if (vm_extractor(ref, &u, &g) != 0) {
+        hv_err_set(e, HV_FAILED, "stage_worker", "nothing was extracted from that VM");
+        return -1;
+    }
+    return hv_copy_in(P.c, src, 0, dest_dir, u, g, hv_drop_for(u), NULL, out, e);
 }
 
 int hv_priv_record(HvVmRef ref, ShJsonWriter *w)

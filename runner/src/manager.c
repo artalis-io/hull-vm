@@ -824,8 +824,7 @@ static void prune_to_signed(const HvConfig *c, Stage *st)
     char p[800];
     snprintf(p, sizeof p, "%s/package.sig", st->pkg);
     HvErr pe = {0};
-    if (hv_priv_parse("sig", p, c->helper_uid, c->helper_gid, c->system && geteuid() == 0, &a, &sig,
-                      &pe) != 0)
+    if (hv_priv_parse("sig", p, NULL, &a, &sig, &pe) != 0)
         hv_err_clear(&pe);
     const ShJsonValue *valid = sig ? sh_json_get(sig, "valid") : NULL;
     const ShJsonValue *files = valid && sh_json_type(valid) == SH_JSON_BOOL && valid->u.bool_val
@@ -864,7 +863,7 @@ static void evaluate_package(HvManager *m, Stage *st, HvErr *e)
     HvLocalPolicy lp;
     if (hv_trust_load(m->c, &t, e) != 0) return;
     if (hv_policy_load(m->c, &lp, e) != 0) return;
-    if (hv_priv_verify(&t, st->pkg, &st->sig, e) != 0) {
+    if (hv_verify_decide(m->c, &t, st->pkg, &st->sig, e) != 0) {
         hv_policy_free(&lp);
         return;
     }
@@ -1172,7 +1171,7 @@ static void launch_work(void *ud)
     /* 2. Signature and trust again, on that tree, with the current trust file. */
     HvTrust t;
     if (hv_trust_load(m->c, &t, e) != 0) return;
-    if (hv_priv_verify(&t, tree, &j->sig, e) != 0) return;
+    if (hv_verify_decide(m->c, &t, tree, &j->sig, e) != 0) return;
     if (strcmp(j->sig.status, "trusted")) {
         hv_err_set(e, HV_VERIFY, "signature_refused", "launch refused: the signature is %s (%s)",
                    j->sig.status, j->sig.reason);
@@ -1537,20 +1536,17 @@ static void build_extract_work(void *ud)
     static const char *const gnames[] = {"result.json", "app", "package.sig"};
     static const uint64_t gcaps[] = {64u << 10, 512u << 20, 4u << 20};
     snprintf(out, sizeof out, "%s/out-files", b->dir);
-    uid_t xuid = 0;
-    gid_t xgid = 0;
-    if (hv_priv_extract(b->vm, "out", b->dir, gpaths, gnames, gcaps, 3, out, &xuid, &xgid, e) != 0)
+    if (hv_priv_extract(b->vm, "out", b->dir, gpaths, gnames, gcaps, 3, out, e) != 0)
         return;
     char rp[900];
     snprintf(rp, sizeof rp, "%s/result.json", out);
-    int xdrop = hv_drop_for(xuid);
     /* Guest text: parsed by the sealed parse worker as the extracting uid;
      * only its re-encoded summary reaches root and the reply. */
     {
         SHArena *ra = NULL;
         ShJsonValue *rv = NULL;
         HvErr pe = {0};
-        if (hv_priv_parse("result", rp, xuid, xgid, xdrop, &ra, &rv, &pe) != 0) {
+        if (hv_priv_parse("result", rp, &b->vm, &ra, &rv, &pe) != 0) {
             hv_err_clear(&pe);
             if (ra) sh_arena_free(ra);
             hv_err_set(e, HV_FAILED, "build_failed", "the build guest reported no result");
@@ -1584,7 +1580,7 @@ static void build_extract_work(void *ud)
     snprintf(pkg, sizeof pkg, "%s", out);
     snprintf(built, sizeof built, "%s/built", b->dir);
     /* The stage worker reads guest output as that uid too. */
-    if (hv_priv_stage(pkg, 0, built, xuid, xgid, xdrop, NULL, &b->built, e) != 0)
+    if (hv_priv_stage_extracted(b->vm, pkg, built, &b->built, e) != 0)
         return;
     if (hv_files_find(&b->built, "app") < 0) {
         hv_err_set(e, HV_FAILED, "build_unsigned", "the build produced no app");
@@ -1627,7 +1623,7 @@ static void build_extract_work(void *ud)
     ShJsonValue *sig = NULL;
     {
         HvErr pe = {0};
-        if (hv_priv_parse("sig", sp, xuid, xgid, xdrop, &a, &sig, &pe) != 0) {
+        if (hv_priv_parse("sig", sp, &b->vm, &a, &sig, &pe) != 0) {
             hv_err_clear(&pe);
             hv_err_set(e, HV_FAILED, "build_unsigned", "the build produced no readable package.sig");
             goto done;

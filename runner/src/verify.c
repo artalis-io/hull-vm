@@ -99,91 +99,6 @@ static int is_hex(const char *s, size_t n)
     return 1;
 }
 
-int hv_parse_untrusted(const HvConfig *c, const char *kind, const char *path, uid_t uid,
-                       gid_t gid, int drop, SHArena **arena, ShJsonValue **out, HvErr *e)
-{
-    *arena = NULL;
-    *out = NULL;
-    /* Root opens (never parses): a regular file, not followed, bounded. */
-    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
-    struct stat st;
-    if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > (off_t)(4u << 20)) {
-        if (fd >= 0) close(fd);
-        hv_err_set(e, HV_FAILED, "parse_input", "not a readable file of at most 4 MiB");
-        return -1;
-    }
-    char empty[700];
-    hv_state(c, empty, sizeof empty, "empty", NULL);
-    /* 0755 explicitly: the unit's UMask (0077) would leave it 0700, and the
-     * worker (another uid) must enter it to seal. */
-    if (hv_mkdirs(empty, 0755) != 0 || chmod(empty, 0755) != 0) {
-        close(fd);
-        hv_err_set(e, HV_FAILED, "parse_worker", "cannot create %s", empty);
-        return -1;
-    }
-    /* The summary goes to its own unlinked file (stderr carries libhull's log
-     * lines): read back bounded once the worker has exited. */
-    char tp[760];
-    snprintf(tp, sizeof tp, "%s/.summary-XXXXXX", empty);
-    int sfd = mkstemp(tp);
-    if (sfd < 0) {
-        close(fd);
-        hv_err_set(e, HV_FAILED, "parse_worker", "cannot create a summary file");
-        return -1;
-    }
-    unlink(tp);
-    hv_set_cloexec(sfd);
-    const char *argv[] = {c->exe, "parse-worker", kind, empty, NULL};
-    /* HOME set: nothing in the worker needs to look its user up. */
-    const char *envp[] = {"PATH=/usr/bin:/bin", "LC_ALL=C", "HOME=/nonexistent", NULL};
-    HvSpawn s = {.argv = argv, .envp = envp, .cwd = "/", .uid = uid, .gid = gid, .drop = drop, .timeout_s = 60,
-                 .out_max = 4096, .stdout_fd = sfd, .stdin_fd = fd};
-    int status = 0;
-    char *log = NULL;
-    size_t ln = 0;
-    int rc = hv_run(&s, &status, &log, &ln);
-    close(fd);
-    if (rc != 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-        close(sfd);
-        /* The tail of its stderr (libhull's and libc's messages), escaped. */
-        HvJson j;
-        hv_json_init(&j);
-        sh_json_write_object_start(&j.w);
-        sh_json_write_kv_string(&j.w, "msg", "parse worker failed");
-        sh_json_write_kv_string(&j.w, "kind", kind);
-        sh_json_write_kv_int(&j.w, "status", status);
-        sh_json_write_kv_string(&j.w, "stderr_tail", log ? (ln > 300 ? log + ln - 300 : log) : "");
-        sh_json_write_object_end(&j.w);
-        char *t = hv_json_take(&j);
-        if (t) fprintf(stderr, "hull-vm-runner: %s\n", t);
-        free(t);
-        free(log);
-        hv_err_set(e, HV_FAILED, "parse_worker", "the parse worker failed (status %d)", status);
-        return -1;
-    }
-    free(log);
-    HvBuf b = {0};
-    char tmp[65536];
-    ssize_t r;
-    int over = 0;
-    if (lseek(sfd, 0, SEEK_SET) != 0) over = 1;
-    while (!over && (r = read(sfd, tmp, sizeof tmp)) > 0)
-        if (b.len + (size_t)r > (16u << 20) || hv_buf_add(&b, tmp, (size_t)r) != 0) over = 1;
-    close(sfd);
-    if (over) {
-        hv_buf_free(&b);
-        hv_err_set(e, HV_FAILED, "parse_worker", "the parse worker's summary is too large");
-        return -1;
-    }
-    *out = b.len ? hv_json_parse(b.p, b.len, arena) : NULL;   /* our worker's bounded summary */
-    hv_buf_free(&b);
-    if (!*out || sh_json_type(*out) != SH_JSON_OBJECT) {
-        hv_err_set(e, HV_FAILED, "parse_worker", "the parse worker returned no summary");
-        return -1;
-    }
-    return 0;
-}
-
 void hv_sigreport_free(HvSigReport *r)
 {
     hv_buf_free(&r->detail);
@@ -264,8 +179,7 @@ int hv_verify_decide(const HvConfig *c, const HvTrust *t, const char *pkg, HvSig
      * r->sig is its summary (docs/security.md). */
     {
         HvErr pe = {0};
-        if (hv_parse_untrusted(c, "sig", p, c->helper_uid, c->helper_gid,
-                               c->system && geteuid() == 0, &r->arena, &r->sig, &pe) != 0) {
+        if (hv_priv_parse("sig", p, NULL, &r->arena, &r->sig, &pe) != 0) {
             set(r, "invalid", "malformed_signature", "package.sig could not be parsed");
             hv_err_clear(&pe);
             return 0;
@@ -320,67 +234,12 @@ int hv_verify_decide(const HvConfig *c, const HvTrust *t, const char *pkg, HvSig
     }
     const HvSigner *signer = hv_trust_lookup(t, r->public_key);
 
-    /* hull verify, as the helper user, in a private temp dir. */
-    char tmp[600];
-    snprintf(tmp, sizeof tmp, "%s/work/verify-XXXXXX", c->state_dir);
-    if (!mkdtemp(tmp)) {
-        hv_err_set(e, HV_FAILED, "tmp", "cannot create %s: %s", tmp, strerror(errno));
-        return -1;
-    }
-    char home[700], keyf[700], cache[700];
-    snprintf(home, sizeof home, "%s/home", tmp);
-    snprintf(keyf, sizeof keyf, "%s/developer.pub", tmp);
-    snprintf(cache, sizeof cache, "%s/home/cache", tmp);
-    mkdir(home, 0700);
-    if (signer) {
-        char line[70];
-        snprintf(line, sizeof line, "%s\n", signer->public_key);
-        if (hv_write_file(keyf, line, strlen(line), 0400) != 0) {
-            hv_rmtree(tmp);
-            hv_err_set(e, HV_FAILED, "verify_tmp", "cannot write the signer key for the verifier");
-            return -1;
-        }
-    }
-    if (c->system) {
-        /* Entries first, the directory last, never following links: until
-         * tmp changes owner, the helper uid cannot replace what is inside. */
-        if ((signer && lchown(keyf, c->helper_uid, c->helper_gid) != 0) ||
-            lchown(home, c->helper_uid, c->helper_gid) != 0 ||
-            lchown(tmp, c->helper_uid, c->helper_gid) != 0) {
-            hv_rmtree(tmp);
-            hv_err_set(e, HV_FAILED, "verify_tmp", "cannot prepare the verifier's directory");
-            return -1;
-        }
-    }
-    const char *argv[10];
-    int k = 0;
-    argv[k++] = c->hull;
-    argv[k++] = "verify";
-    argv[k++] = "--binary";
-    argv[k++] = app;
-    if (signer) {
-        argv[k++] = "--developer-key";
-        argv[k++] = keyf;
-    }
-    argv[k++] = pkg;
-    argv[k] = NULL;
-    char eh[720], ec[720];
-    snprintf(eh, sizeof eh, "HOME=%s", home);
-    snprintf(ec, sizeof ec, "HULL_CACHE_DIR=%s", cache);
-    const char *envp[] = {"PATH=/usr/bin:/bin", "LC_ALL=C", eh, ec, NULL};
-    HvSpawn s = {.argv = argv, .envp = envp, .cwd = tmp, .uid = c->helper_uid,
-                 .gid = c->helper_gid, .drop = c->system && geteuid() == 0, .timeout_s = 120,
-                 .out_max = 16384, .stdout_fd = -1};
+    /* hull verify, as the helper user (the privileged side runs it). */
     int status = 0;
     char *out = NULL;
     size_t outn = 0;
-    int ran = hv_run(&s, &status, &out, &outn);
-    hv_rmtree(tmp);
-    if (ran != 0) {
-        free(out);
-        hv_err_set(e, HV_DEPENDENCY, "hull_unavailable", "cannot run the verifier %s", c->hull);
+    if (hv_priv_hull_verify(pkg, app, signer ? signer->public_key : NULL, &status, &out, &outn, e) != 0)
         return -1;
-    }
     int dev = !has_release_layer(r->sig);
     if (!(WIFEXITED(status) && WEXITSTATUS(status) == 0)) {
         /* Hull's verifier names it ("gethull layer: MISSING"); classify it
