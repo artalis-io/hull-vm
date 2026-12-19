@@ -671,4 +671,101 @@ UTEST(trusted, paths_and_parents)
     hv_rmtree(base);
 }
 
+/* ── hull-vm-jobs/1: canonical request form, limits ─────────────────────── */
+
+static char *canon(const char *json, int *rc)
+{
+    SHArena *a = NULL;
+    ShJsonValue *v = hv_json_parse(json, strlen(json), &a);
+    HvJson j;
+    hv_json_init(&j);
+    *rc = v ? hv_json_write_canonical(&j.w, v) : -2;
+    char *t = hv_json_take(&j);
+    if (a) sh_arena_free(a);
+    return t;
+}
+
+UTEST(jobs, canonical_form_sorts_keys_and_drops_whitespace)
+{
+    int rc;
+    char *x = canon("{ \"op\" : \"o\", \"limits\": {\"wall_ms\": 1000, \"disk_mib\": 2},\n \"a\":[3, {\"z\":1,\"b\":true}] }", &rc);
+    char *y = canon("{\"a\":[3,{\"b\":true,\"z\":1}],\"limits\":{\"disk_mib\":2,\"wall_ms\":1000},\"op\":\"o\"}", &rc);
+    EXPECT_EQ(0, rc);
+    EXPECT_STREQ("{\"a\":[3,{\"b\":true,\"z\":1}],\"limits\":{\"disk_mib\":2,\"wall_ms\":1000},\"op\":\"o\"}", x);
+    EXPECT_STREQ(x, y);
+    free(x);
+    free(y);
+    /* Array order is significant; a repeated key has no canonical form. */
+    char *p = canon("[1,2]", &rc), *q = canon("[2,1]", &rc);
+    EXPECT_STRNE(p, q);
+    free(p);
+    free(q);
+    free(canon("{\"a\":1,\"a\":2}", &rc));
+    EXPECT_EQ(-1, rc);
+    free(canon("{\"x\":{\"k\":1,\"k\":1}}", &rc));
+    EXPECT_EQ(-1, rc);
+}
+
+UTEST(jobs, limit_names_round_trip)
+{
+    for (int i = 0; i < HV_LIM_COUNT; i++) EXPECT_EQ(i, hv_limit_index(hv_limit_name(i)));
+    EXPECT_EQ(-1, hv_limit_index("pids"));
+    EXPECT_EQ(-1, hv_limit_index(NULL));
+}
+
+UTEST(jobs, enforcement_follows_the_host_facts)
+{
+    HvHostFacts none = {0}, kvm = {.guest_vm = 1, .vmm_caps = 1}, vz = {.guest_vm = 1, .vmm_caps = 0};
+    /* The runner's own caps hold everywhere. */
+    EXPECT_EQ(HV_ENF_HOST, hv_limit_enforcement(&none, HV_LIM_WALL_MS));
+    EXPECT_EQ(HV_ENF_HOST, hv_limit_enforcement(&none, HV_LIM_STDOUT_BYTES));
+    EXPECT_EQ(HV_ENF_HOST, hv_limit_enforcement(&none, HV_LIM_EXPORT_BYTES));
+    /* No VM (the process backend): no guest size, no fixed drive, no guest. */
+    EXPECT_EQ(HV_ENF_UNSUPPORTED, hv_limit_enforcement(&none, HV_LIM_MEM_MIB));
+    EXPECT_EQ(HV_ENF_UNSUPPORTED, hv_limit_enforcement(&none, HV_LIM_DISK_MIB));
+    EXPECT_EQ(HV_ENF_UNSUPPORTED, hv_limit_enforcement(&none, HV_LIM_GUEST_PIDS));
+    EXPECT_EQ(HV_ENF_HOST, hv_limit_enforcement(&kvm, HV_LIM_VCPUS));
+    EXPECT_EQ(HV_ENF_HOST, hv_limit_enforcement(&kvm, HV_LIM_VMM_MEMORY));
+    /* Pids inside the guest are the guest's to enforce: never reported as host. */
+    EXPECT_EQ(HV_ENF_GUEST, hv_limit_enforcement(&kvm, HV_LIM_GUEST_PIDS));
+    /* macOS: the VMM helper is uncapped (D8). */
+    EXPECT_EQ(HV_ENF_UNSUPPORTED, hv_limit_enforcement(&vz, HV_LIM_VMM_CPU));
+    EXPECT_EQ(HV_ENF_HOST, hv_limit_enforcement(&vz, HV_LIM_MEM_MIB));
+}
+
+UTEST(jobs, admission_refuses_unenforceable_and_over_ceiling)
+{
+    HvHostFacts vz = {.guest_vm = 1, .vmm_caps = 0};
+    HvLimitTable t;
+    for (int i = 0; i < HV_LIM_VALUED; i++) {
+        t.def[i] = 10;
+        t.max[i] = 100;
+    }
+    int64_t req[HV_LIM_VALUED] = {0}, eff[HV_LIM_VALUED];
+    int set[HV_LIM_VALUED] = {0}, man[HV_LIM_COUNT] = {0};
+    HvErr e = {0};
+    /* Defaults fill what is not asked for. */
+    req[HV_LIM_WALL_MS] = 50;
+    set[HV_LIM_WALL_MS] = 1;
+    man[HV_LIM_WALL_MS] = man[HV_LIM_MEM_MIB] = 1;
+    EXPECT_EQ(0, hv_admit_limits(&vz, &t, req, set, man, eff, &e));
+    EXPECT_EQ(50, eff[HV_LIM_WALL_MS]);
+    EXPECT_EQ(10, eff[HV_LIM_DISK_MIB]);
+    /* A mandatory cap on the VMM helper, on a host that has none. */
+    man[HV_LIM_VMM_CPU] = 1;
+    EXPECT_EQ(-1, hv_admit_limits(&vz, &t, req, set, man, eff, &e));
+    EXPECT_STREQ("limit_not_enforceable", e.reason);
+    man[HV_LIM_VMM_CPU] = 0;
+    /* Over the ceiling; and the ceiling itself is allowed. */
+    memset(&e, 0, sizeof e);
+    req[HV_LIM_DISK_MIB] = 101;
+    set[HV_LIM_DISK_MIB] = 1;
+    EXPECT_EQ(-1, hv_admit_limits(&vz, &t, req, set, man, eff, &e));
+    EXPECT_STREQ("limit_over_ceiling", e.reason);
+    req[HV_LIM_DISK_MIB] = 100;
+    memset(&e, 0, sizeof e);
+    EXPECT_EQ(0, hv_admit_limits(&vz, &t, req, set, man, eff, &e));
+    EXPECT_EQ(100, eff[HV_LIM_DISK_MIB]);
+}
+
 UTEST_MAIN();

@@ -120,6 +120,17 @@ int main(int argc, char **argv)
         }
         cfg.test_dup_label = 1;
     }
+    const char *tih = getenv("HULL_VM_TEST_INPUT_HOLD_S");
+    if (tih && *tih) {
+        char *end = NULL;
+        long v = strtol(tih, &end, 10);
+        if (*end || v < 1 || v > 60 || cfg.system) {
+            hv_err_set(&e, HV_USAGE, "bad_value",
+                       "HULL_VM_TEST_INPUT_HOLD_S must be 1..60, and only in dev mode");
+            return fail(&e);
+        }
+        cfg.test_input_hold_s = (int)v;
+    }
     const HvBackend *be = hv_backend_select(&cfg, &e);
     if (!be) return fail(&e);
     if (strcmp(cmd, "check-config") && hv_confiner_select(&cfg)->setup(&cfg, &e) != 0) return fail(&e);

@@ -41,6 +41,24 @@ int hv_priv_stage(const char *src, int is_file, const char *dest_dir, uid_t uid,
 }
 
 
+int hv_priv_stage_capped(const char *src, int is_file, const char *dest_dir, uid_t uid, gid_t gid,
+                         int drop, const HvStageCaps *caps, HvFileSet *out, HvErr *e)
+{
+    return hv_copy_in_capped(P.c, src, is_file, dest_dir, uid, gid, drop, NULL, caps, out, e);
+}
+
+/* What this host enforces, for the core's admission decisions: whether the
+ * backend boots a VM (guest RAM and vCPUs, drives of a fixed size), and
+ * whether the confinement caps the VMM process. */
+void hv_priv_facts(HvHostFacts *f)
+{
+    memset(f, 0, sizeof *f);
+    f->guest_vm = P.be->hypervisor != NULL;
+    f->vmm_caps = hv_confiner_select(P.c)->limits_enforced(P.c);
+    f->guest_mem_mib = P.c->vm.build_mem_mib;
+    f->guest_vcpus = P.c->vm.build_vcpus;
+}
+
 int hv_priv_hull_verify(const char *pkg_dir, const char *app, const char *key_hex, int *status,
                         char **out, size_t *outn, HvErr *e)
 {

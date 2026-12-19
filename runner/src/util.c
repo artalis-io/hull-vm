@@ -437,6 +437,29 @@ int hv_write_file(const char *path, const void *d, size_t n, mode_t mode)
     return 0;
 }
 
+/* A journal step: the file's bytes and its name both reach the disk before
+ * the caller acts on it. */
+int hv_write_file_sync(const char *path, const void *d, size_t n, mode_t mode)
+{
+    if (hv_write_file(path, d, n, mode) != 0) return -1;
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return -1;
+    int rc = fsync(fd);
+    close(fd);
+    if (rc != 0) return -1;
+    char dir[4200];
+    if (snprintf(dir, sizeof dir, "%s", path) >= (int)sizeof dir) return -1;
+    char *sl = strrchr(dir, '/');
+    if (!sl) return -1;
+    if (sl == dir) sl[1] = 0;
+    else *sl = 0;
+    int dfd = open(dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dfd < 0) return -1;
+    rc = fsync(dfd);
+    close(dfd);
+    return rc;
+}
+
 int hv_move_file(const char *src, const char *dst)
 {
     if (rename(src, dst) == 0) return 0;
@@ -688,6 +711,45 @@ int hv_json_write_value(ShJsonWriter *w, const ShJsonValue *v)
         return sh_json_write_object_end(w);
     }
     return -1;
+}
+
+static int key_cmp(const void *a, const void *b)
+{
+    const ShJsonMember *x = *(const ShJsonMember *const *)a, *y = *(const ShJsonMember *const *)b;
+    size_t n = x->key_len < y->key_len ? x->key_len : y->key_len;
+    int c = memcmp(x->key, y->key, n);
+    return c ? c : (x->key_len > y->key_len) - (x->key_len < y->key_len);
+}
+
+int hv_json_write_canonical(ShJsonWriter *w, const ShJsonValue *v)
+{
+    if (!v) return sh_json_write_null(w);
+    if (sh_json_type(v) == SH_JSON_ARRAY) {
+        sh_json_write_array_start(w);
+        for (size_t i = 0; i < v->u.array_val.count; i++)
+            if (hv_json_write_canonical(w, v->u.array_val.items[i]) != 0) return -1;
+        return sh_json_write_array_end(w);
+    }
+    if (sh_json_type(v) != SH_JSON_OBJECT) return hv_json_write_value(w, v);
+    size_t n = v->u.object_val.count;
+    const ShJsonMember **m = n ? malloc(n * sizeof *m) : NULL;
+    if (n && !m) return -1;
+    for (size_t i = 0; i < n; i++) m[i] = &v->u.object_val.members[i];
+    if (n > 1) qsort(m, n, sizeof *m, key_cmp);
+    int rc = 0;
+    for (size_t i = 1; i < n; i++)
+        if (key_cmp(&m[i - 1], &m[i]) == 0) rc = -1;
+    if (rc == 0) {
+        sh_json_write_object_start(w);
+        for (size_t i = 0; i < n && rc == 0; i++) {
+            if (memchr(m[i]->key, 0, m[i]->key_len)) rc = -1;   /* not representable */
+            else sh_json_write_key(w, m[i]->key);
+            if (rc == 0) rc = hv_json_write_canonical(w, m[i]->value);
+        }
+        if (rc == 0) rc = sh_json_write_object_end(w);
+    }
+    free(m);
+    return rc;
 }
 
 /* ── subprocess ─────────────────────────────────────────────────────────── */

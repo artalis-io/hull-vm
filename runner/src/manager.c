@@ -60,6 +60,7 @@ typedef struct Reply {
     int status;
     char *body;
     struct Reply *next;        /* waiter lists */
+    char hname[32], hvalue[64];   /* an extra reply header, if hname is set */
     /* log long-poll */
     char run_id[32];
     uint64_t offset;
@@ -73,6 +74,7 @@ static void reply_on_resume(KlAsyncOp *op, void *ud)
     KlHttpResponse *res = kl_http_conn_response(op->conn);
     kl_http_response_status(res, r->status);
     kl_http_response_header(res, "Content-Type", "application/json");
+    if (r->hname[0]) kl_http_response_header(res, r->hname, r->hvalue);
     kl_http_response_body_copy(res, r->body ? r->body : "{}", r->body ? strlen(r->body) : 2);
     free(r->body);
     free(r);
@@ -126,6 +128,10 @@ static char *err_json(const HvErr *e)
     sh_json_write_object_end(&j.w);
     return hv_json_take(&j);
 }
+
+void hv_reply_finish(HvReply *r, int status, char *body) { reply_finish(r, status, body); }
+
+char *hv_api_err_json(const HvErr *e) { return err_json(e); }
 
 static void reply_err(Reply *r, HvErr *e)
 {
@@ -768,6 +774,24 @@ static int submit(HvManager *m, void (*work)(void *), void (*done)(void *), void
     KlWorkItem it = {work, done, NULL, job};
     return kl_thread_pool_submit(m->pool, &it);
 }
+
+HvReply *hv_reply_suspend(HvManager *m, KlHttpRequest *req, const char *hname, const char *hvalue)
+{
+    Reply *r = reply_suspend(m->srv, req);
+    if (r && hname) {
+        snprintf(r->hname, sizeof r->hname, "%s", hname);
+        snprintf(r->hvalue, sizeof r->hvalue, "%s", hvalue ? hvalue : "");
+    }
+    return r;
+}
+
+int hv_manager_submit(HvManager *m, void (*work)(void *), void (*done)(void *), void *job)
+{
+    return submit(m, work, done, job);
+}
+
+const HvConfig *hv_manager_config(HvManager *m) { return m->c; }
+const HvBackend *hv_manager_backend(HvManager *m) { return m->be; }
 
 static void ensure_dirs(HvManager *m)
 {
@@ -2234,6 +2258,15 @@ static int authorize(HvManager *m, KlHttpRequest *req, Caller *c, HvErr *e)
     return -1;
 }
 
+int hv_api_caller(HvManager *m, KlHttpRequest *req, uid_t *uid, gid_t *gid, HvErr *e)
+{
+    Caller c;
+    if (authorize(m, req, &c, e) != 0) return -1;
+    *uid = c.uid;
+    *gid = c.gid;
+    return 0;
+}
+
 static ShJsonValue *body_json(KlHttpRequest *req, SHArena **a, HvErr *e)
 {
     KlHttpBufReader *br = (KlHttpBufReader *)req->body_reader;
@@ -2880,6 +2913,7 @@ static void gc_tick(void *ud)
     gc_stages(m);
     gc_builds(m);
     gc_runs(m);
+    hv_jobs_gc();
     m->gc_timer = kl_timer_add(m->ev, 60000, gc_tick, m);
 }
 
@@ -2903,6 +2937,7 @@ HvManager *hv_manager_new(HvConfig *c, const HvBackend *be, KlHttpServer *srv, K
     if (!m->dns_pool) m->dns_pool = pool;
     g_m = m;
     ensure_dirs(m);
+    hv_jobs_init(m);
     return m;
 }
 
@@ -3024,6 +3059,10 @@ int hv_manager_recover(HvManager *m, int *reaped)
     /* Nothing is live yet: whatever the backend could have left (jails,
      * per-VM cgroups and any process still in them) goes, recorded or not. */
     *reaped += hv_priv_sweep();
+    int failed = hv_jobs_recover();
+    if (failed)
+        hv_log("operations left pending by a previous runner failed; nothing they began remains",
+               "\"operations\":%d", failed);
     return aborted;
 }
 
@@ -3083,5 +3122,6 @@ int hv_api_register(KlHttpServer *s, HvManager *m)
     rc |= kl_http_server_route(s, "POST", "/v1/runs/:id/grants", h_grant, max, buf);
     rc |= kl_http_server_route(s, "POST", "/v1/runs/:id/revoke", h_revoke, max, buf);
     rc |= kl_http_server_route(s, "POST", "/v1/runs/:id/stop", h_stop, max, buf);
+    rc |= hv_jobs_register(s);
     return rc ? -1 : 0;
 }

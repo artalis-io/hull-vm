@@ -267,6 +267,99 @@ grep 'previous runner' "$W/runner.out" | tail -1 | grep -q '"vmms_killed":1' && 
     || bad "restart: reaper report" "$(grep 'previous runner' "$W/runner.out" | tail -1)"
 curl -s --max-time 2 "$URL" >/dev/null && bad "restart: loopback gone" || ok "restart: loopback gone"
 
+echo "== hull-vm-jobs/1: capabilities, operations, inputs (docs/jobs.md)"
+JH="Hull-VM-Protocol: hull-vm-jobs/1"
+japi() { api -H "$JH" "$@"; }
+r=$(api http://x/v1/jobs/capabilities)
+[ "$(echo "$r" | jq -r .reason)" = unsupported_protocol ] && ok "jobs: no protocol header: unsupported_protocol" || bad "jobs: no header" "$r"
+r=$(api -H "Hull-VM-Protocol: hull-vm-jobs/2" http://x/v1/jobs/capabilities)
+[ "$(echo "$r" | jq -r .reason)" = unsupported_protocol ] && ok "jobs: unknown major refused" || bad "jobs: major 2" "$r"
+r=$(japi -D "$W/jh.txt" http://x/v1/jobs/capabilities)
+grep -qi '^Hull-VM-Protocol: hull-vm-jobs/1' "$W/jh.txt" && ok "jobs: the reply names its protocol" || bad "jobs: reply header" "$(cat "$W/jh.txt")"
+[ "$(echo "$r" | jq -r '.limits.wall_ms.enforcement')" = host ] && [ "$(echo "$r" | jq -r '.limits.mem_mib.enforcement')" = unsupported ] \
+    && [ "$(echo "$r" | jq -r '.limits.vmm_cpu.enforcement')" = unsupported ] \
+    && ok "jobs: capabilities report the process backend's real enforcement (no VM, no VMM caps)" || bad "jobs: enforcement" "$(echo "$r" | jq -c .limits)"
+[ "$(echo "$r" | jq -r '.profiles[0].name')" = hull-build-test-v1 ] && [ "$(echo "$r" | jq -c '.profiles[0].programs[0].argv')" = '[["test","."],["build","."]]' ] \
+    && ok "jobs: the profile's program table" || bad "jobs: profiles" "$(echo "$r" | jq -c .profiles)"
+r=$(japi "http://x/v1/jobs/capabilities?x=1")
+[ "$(echo "$r" | jq -r .reason)" = bad_query ] && ok "jobs: unknown query parameters refused" || bad "jobs: query" "$r"
+
+mkdir -p "$W/fixture/src" && cp "$SAMPLE/app.ts" "$W/fixture/" && echo 'x' > "$W/fixture/src/a.txt"
+OP1=e2e-input-000000001
+b1=$(jq -nc --arg p "$W/fixture" --arg op "$OP1" '{protocol:"hull-vm-jobs/1",op:$op,path:$p,profile:"hull-build-test-v1",limits:{wall_ms:300000},mandatory:["wall_ms","stdout_bytes"]}')
+r=$(japi -d "$b1" http://x/v1/inputs)
+IN1=$(echo "$r" | jq -r '.input // empty')
+[ -n "$IN1" ] && [ "$(echo "$r" | jq -r .files)" = 2 ] && [ "$(echo "$r" | jq -r .limits.disk_mib)" = 1024 ] \
+    && [ "$(echo "$r" | jq -r .limits.wall_ms)" = 300000 ] && [ "$(echo "$r" | jq -r .enforcement.wall_ms)" = host ] \
+    && ok "jobs: input staged with effective limits and enforcement ($IN1)" || bad "jobs: input" "$r"
+[ -f "$W/state/inputs/$IN1/tree/app.ts" ] && cmp -s "$W/state/inputs/$IN1/tree/app.ts" "$W/fixture/app.ts" \
+    && ok "jobs: the input holds the caller's files" || bad "jobs: input files" "$(ls -R "$W/state/inputs" 2>&1 | head)"
+[ "$(stat -c %a "$W/state/ops/$(id -u)/$OP1.json" 2>/dev/null || stat -f %Lp "$W/state/ops/$(id -u)/$OP1.json")" = 600 ] \
+    && ok "jobs: the operation record is private" || bad "jobs: record mode"
+# The same request with its keys reordered and spaced: the same operation.
+b1r=$(echo "$b1" | jq -S . )
+r=$(japi -d "$b1r" http://x/v1/inputs)
+[ "$(echo "$r" | jq -r .input)" = "$IN1" ] && ok "jobs: a replay (canonically equal) returns the original receipt" || bad "jobs: replay" "$r"
+[ "$(ls "$W/state/inputs" | wc -l | tr -d ' ')" = 1 ] && ok "jobs: the replay staged nothing" || bad "jobs: replay staged" "$(ls "$W/state/inputs")"
+r=$(japi -d "$(echo "$b1" | jq -c '.limits.wall_ms=1000')" http://x/v1/inputs)
+[ "$(echo "$r" | jq -r .reason)" = op_conflict ] && ok "jobs: the same op with another payload: op_conflict" || bad "jobs: conflict" "$r"
+r=$(japi "http://x/v1/operations/$OP1")
+[ "$(echo "$r" | jq -r .state)" = done ] && [ "$(echo "$r" | jq -r .object)" = "$IN1" ] && [ "$(echo "$r" | jq -r .receipt.input)" = "$IN1" ] \
+    && ok "jobs: GET /v1/operations resolves the op" || bad "jobs: operation" "$r"
+r=$(japi "http://x/v1/operations/e2e-never-sent-000001")
+[ "$(echo "$r" | jq -r .reason)" = not_found ] && ok "jobs: an unknown op: not_found" || bad "jobs: unknown op" "$r"
+
+jreq() { jq -nc --arg p "$W/fixture" --arg op "$1" "{protocol:\"hull-vm-jobs/1\",op:\$op,path:\$p,profile:\"hull-build-test-v1\"} + $2"; }
+r=$(japi -d "$(jreq e2e-input-mandatory-01 '{mandatory:["vcpus"]}')" http://x/v1/inputs)
+[ "$(echo "$r" | jq -r .reason)" = limit_not_enforceable ] && ok "jobs: a mandatory limit this host cannot enforce: refused before staging" || bad "jobs: not enforceable" "$r"
+r=$(japi "http://x/v1/operations/e2e-input-mandatory-01")
+[ "$(echo "$r" | jq -r .state)" = failed ] && [ "$(echo "$r" | jq -r .receipt.reason)" = limit_not_enforceable ] \
+    && ok "jobs: the refusal is the operation's recorded outcome" || bad "jobs: failed op" "$r"
+r=$(japi -d "$(jreq e2e-input-mandatory-01 '{mandatory:["vcpus"]}')" http://x/v1/inputs)
+[ "$(echo "$r" | jq -r .reason)" = limit_not_enforceable ] && ok "jobs: its replay returns the same refusal" || bad "jobs: failed replay" "$r"
+r=$(japi -d "$(jreq e2e-input-ceiling-001 '{limits:{wall_ms:3600001}}')" http://x/v1/inputs)
+[ "$(echo "$r" | jq -r .reason)" = limit_over_ceiling ] && ok "jobs: a limit over its ceiling refused" || bad "jobs: ceiling" "$r"
+r=$(japi -d "$(jreq e2e-input-unknown-01 '{network:true}')" http://x/v1/inputs)
+[ "$(echo "$r" | jq -r .reason)" = bad_field ] && ok "jobs: unknown fields refused, not ignored" || bad "jobs: unknown field" "$r"
+r=$(japi -d "$(jreq e2e-input-profile-01 '{profile:"general-v1"}')" http://x/v1/inputs)
+[ "$(echo "$r" | jq -r .reason)" = unsupported_profile ] && ok "jobs: an unknown profile refused" || bad "jobs: profile" "$r"
+r=$(japi -d "$(jreq e2e-input-proto-0001 '{protocol:"hull-vm-jobs/1.4"}')" http://x/v1/inputs)
+[ "$(echo "$r" | jq -r .reason)" = unsupported_protocol ] && ok "jobs: the body's protocol must match the header" || bad "jobs: body protocol" "$r"
+r=$(japi -d "$(jreq short '{}')" http://x/v1/inputs)
+[ "$(echo "$r" | jq -r .reason)" = bad_field ] && ok "jobs: an op id outside 16..64 [A-Za-z0-9_-] refused" || bad "jobs: op id" "$r"
+# The import cap is min(profile, disk_mib): 1 MiB here. The read stops and nothing stays.
+mkdir -p "$W/big" && dd if=/dev/zero of="$W/big/blob" bs=1048576 count=2 2>/dev/null
+r=$(api -H "$JH" -d "$(jq -nc --arg p "$W/big" '{protocol:"hull-vm-jobs/1",op:"e2e-input-toolarge-1",path:$p,profile:"hull-build-test-v1",limits:{disk_mib:1}}')" http://x/v1/inputs)
+OBJ=$(japi "http://x/v1/operations/e2e-input-toolarge-1" | jq -r '.receipt.reason')
+[ "$(echo "$r" | jq -r .reason)" = too_large ] && [ "$OBJ" = too_large ] && [ "$(ls "$W/state/inputs" | wc -l | tr -d ' ')" = 1 ] \
+    && ok "jobs: over the import cap: the read stops, nothing is kept" || bad "jobs: import cap" "$r $(ls "$W/state/inputs")"
+
+echo "== hull-vm-jobs/1: a crash between J1 and J2"
+kill "$RPID"; wait "$RPID" 2>/dev/null; RPID=""
+export HULL_VM_TEST_INPUT_HOLD_S=5
+start_runner
+unset HULL_VM_TEST_INPUT_HOLD_S
+OPC=e2e-input-crash-00001
+japi -d "$(jreq "$OPC" '{}')" http://x/v1/inputs >/dev/null 2>&1 &
+for _ in $(seq 30); do [ "$(japi "http://x/v1/operations/$OPC" | jq -r .state)" = pending ] && break; sleep 0.1; done
+r=$(japi "http://x/v1/operations/$OPC")
+[ "$(echo "$r" | jq -r .state)" = pending ] && ok "jobs: J1 recorded before staging (pending)" || bad "jobs: pending" "$r"
+for _ in $(seq 30); do [ -n "$(ls "$W/state/inputs")" ] && break; sleep 0.1; done
+[ -n "$(ls "$W/state/inputs")" ] && ok "jobs: the input's directory exists when the runner dies" || bad "jobs: partial input"
+kill -9 "$RPID"; wait "$RPID" 2>/dev/null; RPID=""
+start_runner
+r=$(japi "http://x/v1/operations/$OPC")
+[ "$(echo "$r" | jq -r .state)" = failed ] && [ "$(echo "$r" | jq -r .receipt.reason)" = runner_restarted_before_admission ] \
+    && ok "jobs: after the restart the operation failed: runner_restarted_before_admission" || bad "jobs: J1 recovery" "$r"
+r=$(japi -d "$(jreq "$OPC" '{}')" http://x/v1/inputs)
+[ "$(echo "$r" | jq -r .reason)" = runner_restarted_before_admission ] && ok "jobs: a retry with that op returns the failure; nothing is staged again" \
+    || bad "jobs: retry after J1 crash" "$r"
+[ -z "$(ls "$W/state/inputs")" ] && ok "jobs: nothing the operation began remains (no input survives a restart)" || bad "jobs: inputs after restart" "$(ls "$W/state/inputs")"
+r=$(japi "http://x/v1/operations/$OP1")
+[ "$(echo "$r" | jq -r .receipt.input)" = "$IN1" ] && [ "$(echo "$r" | jq -r .cleanup.reason)" = runner_restarted ] \
+    && ok "jobs: a done input's record keeps its receipt and notes the cleanup" || bad "jobs: done after restart" "$r"
+grep -q '"operations":1' "$W/runner.out" && ok "jobs: the runner reports the failed operation at startup" || bad "jobs: startup report"
+
 # Every run's persisted state is valid JSON, finished runs included (their VM
 # was removed before the last write): recovery and listings read these files.
 nbad=0
