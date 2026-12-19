@@ -126,11 +126,13 @@ as)
     esac
     S=$(mktemp -d /tmp/hull-vm-qual-as.XXXXXX); trap 'rm -rf "$S"' EXIT
     chown "$U:$G" "$S"
-    # From /: the caller's working directory is not readable to that uid, and
-    # Hull's startup fails on an unreadable one (rc 1 instead of the runner's answer).
+    # From / with HOME=/ (as a container gives an unknown uid): the caller's
+    # working directory is not readable to that uid, and a uid such as 12345 has
+    # no user record to take a home from. Hull's startup fails on either (rc 1
+    # instead of the runner's answer), and on HOME equal to the state directory.
     cd /
     set +e
-    setpriv --reuid="$U" --regid="$G" --clear-groups -- env -i PATH=/usr/bin:/bin HULL_STATE_DIR="$S" /usr/local/bin/hull-vm "$@"
+    setpriv --reuid="$U" --regid="$G" --clear-groups -- env -i PATH=/usr/bin:/bin HOME=/ HULL_STATE_DIR="$S" /usr/local/bin/hull-vm "$@"
     echo "rc=$?" ;;
 *) usage ;;
 esac
