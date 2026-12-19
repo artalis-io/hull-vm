@@ -166,6 +166,51 @@ $ hull-vm run ./src     -> signature trusted  qual-local-dev (local-dev), "local
 
 ## Qualify
 
+### Automated, on the Linux KVM hosts
+
+`.github/workflows/kvm-qual.yml` qualifies a release run on the x86-64 and ARM64 hosts
+(docs/proposals/2026-12-18-kvm-qualification-automation.md). Its input is a run of `release`:
+a tag's run, or a candidate branch built with `release`'s `workflow_dispatch` (both attested).
+A tag's successful release starts it on its own. Otherwise dispatch it from `main`:
+
+```sh
+gh workflow run kvm-qual.yml --ref main -f release_run=<release run id>
+```
+
+Each host's job waits for the `kvm-qualification` environment's reviewer. After approval, the
+host's minter (`hull-vm-qual-mint`) registers a one-time runner for that job. The job runs as the
+account `hvqual`, whose only root access is `qual-root`, and:
+- verifies the files' attestations;
+- stages and installs them;
+- checks the 11 installed files against the bundle;
+- runs the full suite with every hook and a development Hull;
+- checks for syscall denials.
+
+Only a fixed summary reaches the public job log. The full logs stay on the host, in
+`/var/lib/hull-vm-qual/runs/<run>-<attempt>-<arch>/` for 30 days. Record the run and its
+summary in docs/qualification.md.
+
+**Host setup** (once per host, and again when anything in `packaging/qual/` changes), as the
+operator with `sudo`:
+
+1. Copy a reviewed commit's tree (`git archive`) into a root-owned directory, check it by full
+   digest, extract it there, and run `sudo bash <dir>/packaging/qual/setup-host.sh`. It creates
+   `hvqual`, and installs root-owned in `/usr/local/lib/hull-vm-qual/`:
+   - `qual-root`, `qual-dropin.sh`, the minter, and its unit;
+   - `gh` and the Actions runner, both pinned by digest.
+
+   It then writes the one sudo rule and prints every digest.
+2. Install the GitHub App's key as `/etc/hull-vm-qual/app.pem` (root, 0400). Write
+   `/etc/hull-vm-qual/mint.conf` (root, 0600) with `APP_ID=` and `INSTALLATION_ID=`.
+3. `sudo systemctl enable --now hull-vm-qual-mint`. Its log should end with `mint: label
+   kvm-<arch>, repository artalis-io/hull-vm` and stay quiet until a job is approved.
+
+The App (`hull-vm-qual-minter`) is installed on this repository only, with Administration
+(read and write) and Actions (read). The `kvm-qualification` environment has a required
+reviewer and allows `main` only.
+
+### By hand (macOS, and Linux without the automation)
+
 ```sh
 export CLI=$PWD/cli/hull-vm HULL=OUT/hull SAMPLE=$PWD/sample
 SETUP_ONLY=1 runner/tests/e2e_kvm.sh WORK     # keys, packages, WORK/trust.json
@@ -193,6 +238,13 @@ root-owned, and only on a host being qualified:
 sudo install -o root -g root -m 0755 runner/tests/qual-dropin.sh /usr/local/lib/hull-vm-qual/
 # sudoers (NOPASSWD): /usr/local/lib/hull-vm-qual/qual-dropin.sh *
 ```
+
+`QUAL_ROOT=/usr/local/lib/hull-vm-qual/qual-root` makes the suite use the wrapper for every root
+step instead, and for the caller-identity checks too (no Docker needed). This is how the
+automated job runs it.
+
+On macOS (`HV_TARGET=macos-system`) the operator runs the suite with `sudo -H`, from files staged
+in a root-owned directory and checked by full digest (see "macOS: system install").
 
 ## Release
 
@@ -223,10 +275,11 @@ Command Line Tools of the same release builds the same bytes) and the deployment
 bundle's binaries, and a release whose binaries match a qualified build carries that
 qualification.
 
-A draft is published only after its install path is qualified: on each platform, download the
-draft's files (`gh release download vX.Y.Z`), run `sudo bash install.sh --from . --trust
-WORK/trust.json`, then run the suite under "Qualify" against that install. Record the bundle
-digests and the results in docs/qualification.md.
+A draft is published only after its install path is qualified on each platform. On Linux, the
+tag's release run starts `kvm-qual` (approve it). On macOS, download the draft's files (`gh
+release download vX.Y.Z`) into a root-owned directory and check them against `SHA256SUMS`. Then
+run `sudo bash install.sh --from . --trust WORK/trust.json`, and run the suite under "Qualify" by
+hand. Record the bundle digests and the results in docs/qualification.md.
 
 ## Dev mode (no root, no jailer: not an isolation boundary)
 
