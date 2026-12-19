@@ -1,0 +1,19 @@
+# QUALIFICATION HOSTS ONLY: the minter of the automated KVM qualification's
+# just-in-time runners (packaging/qual/mint.sh). Installed by setup-host.sh,
+# enabled by the operator once /etc/hull-vm-qual/{app.pem,mint.conf} exist.
+[Unit]
+Description=Hull-VM qualification runner minter
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/hull-vm-qual/app.pem
+ConditionPathExists=/etc/hull-vm-qual/mint.conf
+
+[Service]
+ExecStart=/usr/local/lib/hull-vm-qual/mint
+RuntimeDirectory=hull-vm-qual-mint
+RuntimeDirectoryMode=0700
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target
