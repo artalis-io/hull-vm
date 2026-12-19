@@ -1375,3 +1375,34 @@ the candidate's own suite, before the merge (`79b12fd`).
 | Installed CLI | `5a6193e4…` | `47d5a9ee…` |
 | KVM suite (every hook, development Hull v0.30.3 built on the host) | **85 passed, 0 failed**, 0 not applicable | **85 passed, 0 failed**, 0 not applicable |
 | Syscall denials since the install | journal 0, kernel 0 | journal 0, kernel 0 |
+
+## The core reaches privileged operations only through `priv.c` (#32, `74d029b`)
+
+Step 2 of the [privilege-split proposal](proposals/2026-12-19-runner-privilege-split.md), in
+process: the core holds a slot-and-generation reference to each VM, the privileged side holds
+the VM and chooses each helper's identity, and the stage worker reads its path from stdin.
+`runner/tests/check_priv_boundary.sh` keeps the core's files off privileged calls.
+
+The first candidate, `1ea3152` ([run 50540565198](https://github.com/artalis-io/hull-vm/actions/runs/50540565198)),
+failed one check on both hosts: **84 passed, 1 failed** ("grants after restart":
+`run_not_found`). `finalize()` removes the VM, then persists the run; the removed reference had
+no backend record, so every finished run's `state.json` held `"backend":"slot":-1`, and after a
+restart the runner could not load those runs. e2e_process never parsed those files. `74d029b`
+keeps the record in the core, taken once prepare or start has finished, and e2e_process now
+checks that every run's `state.json` parses. That result is void; the fix was qualified below.
+
+[Run 50544056892](https://github.com/artalis-io/hull-vm/actions/runs/50544056892) qualified the
+attested candidate from `refs/heads/priv-interface` (release run 50542933624), with the
+candidate's own suite, before the merge (`d9ef7eb`).
+
+| | x86-64 (core-1) | ARM64 (spark-3eb0) |
+|---|---|---|
+| Version | `0.5.0-dev.74d029b` | `0.5.0-dev.74d029b` |
+| Attestation | `release.yml`, `refs/heads/priv-interface` | `release.yml`, `refs/heads/priv-interface` |
+| Bundle | `0a8beba51eb9b7aac101a17f11877d6fee4561b99c76203e1e6a793c13ace17e` | `21dd1e406c133ab01fa80b52b7a10d83552f2201093294487a2bf1d9b0236676` |
+| `install.sh`, `SHA256SUMS` | `273bcda7…`, `dbbebb1b…` | `273bcda7…`, `dbbebb1b…` |
+| Installed files = bundle | 11 of 11 | 11 of 11 |
+| Installed runner | `fbd8b631…` | `80c409be…` |
+| Installed CLI | `5a6193e4…` | `47d5a9ee…` |
+| KVM suite (every hook, development Hull v0.30.3 built on the host) | **85 passed, 0 failed**, 0 not applicable | **85 passed, 0 failed**, 0 not applicable |
+| Syscall denials since the install | journal 0, kernel 0 | journal 0, kernel 0 |
