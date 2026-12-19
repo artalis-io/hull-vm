@@ -1258,3 +1258,39 @@ included, were downloaded again afterwards and are the files above, byte for byt
 
 **Not qualification evidence:** the published-URL install (`curl -fsSL …/releases/latest/download/install.sh
 | sudo bash`), a smoke test after publication, on Linux too.
+
+## The qualification account and its root door (`11836d9`, by hand on core-1)
+
+Step 2 of the [automation proposal](proposals/2026-12-18-kvm-qualification-automation.md): the
+0.5.0 release re-installed and re-qualified on core-1 entirely as the unprivileged account
+`hvqual`, whose only root access is `qual-root` (`sudo -n`, one rule). Nothing was triggered
+from GitHub. This qualifies the method, not a new release: the bundle is 0.5.0's, byte for byte.
+
+The operator's one-time setup ran `packaging/qual/setup-host.sh` as root from a root-owned copy
+of `11836d9` (a `git archive`, checked by full digest before it was extracted). It installed:
+
+| File in `/usr/local/lib/hull-vm-qual/` | SHA-256 |
+|---|---|
+| `qual-root` | `d02a5f6fe9039ffc70a2115a1c65c4238b468075e5552c75f9f39dfd0a607c7c` |
+| `qual-dropin.sh` | `a4b1320740b23c0192cd372f495b61a2aa4abf85d1c8fe4cddd5e644804c67e7` |
+| `gh` 2.106.1 (from the release tarball pinned in `gh.lock`) | `d7c84653fee9e492ca7da25ba8619635e9d7b6d6d7ce3f1f0e0dea67bb61675c` |
+
+`hvqual`: password locked; groups `hvqual` and `hull-vm` only (no `sudo`, `docker` or `adm`).
+As `hvqual`, from the `11836d9` tree:
+
+- `qual-root stage` copied the 0.5.0 files in as `hvqual` and verified them in its root-owned
+  stage: both `install.sh` (`8f7323b0…`) and `hull-vm-0.5.0-linux-x86_64.tar.gz` (`eb340c4c…`)
+  attested by `release.yml` from `refs/tags/v0.5.0`, both matching `SHA256SUMS` (`4e954b8d…`),
+  and the bundle the digest `install.sh` embeds;
+- `qual-root install` installed it; all 11 installed files equal the bundle's;
+- the KVM suite with `QUAL_ROOT=` (every root step through the wrapper, the caller-identity
+  checks through `qual-root as` instead of Docker), `RESTART=1 CRASH=1 REAPER=1 GUEST_EXIT=1
+  DUP_LABEL=1` and a development Hull: **85 passed, 0 failed**, the same as 0.5.0's manual record;
+- no SIGSYS or seccomp line in the unit's journal since the install, and no seccomp audit record
+  in the kernel log.
+
+Three faults in the new pieces were found and fixed on the way, each before this run:
+`SETUP_ONLY` built nothing under the account's umask 002 and said nothing (the suite now sets
+`umask 022`, closes stdin, and fails setup when a package is missing); and `qual-root as` ran the
+CLI from the caller's unreadable working directory and, for a uid with no user record, without a
+home (it now runs from `/` with `HOME=/`).

@@ -1,0 +1,5 @@
+# The gh that qual-root uses to check release provenance offline (gh attestation
+# verify --bundle), pinned by the digests of cli/cli's release checksums file.
+GH_VERSION=2.106.1
+GH_SHA256_x86_64=1bbab1a7006c882dcfb729ea48dd592958b0a681b38da26692018f941955266d
+GH_SHA256_aarch64=b661012cb007e5bb27ddc95946c1a4280d266f93af0c99cae7623b7480b72024

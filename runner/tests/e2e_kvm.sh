@@ -74,6 +74,10 @@
 # Writes WORK_DIR/qualification.log: every command and its observed result.
 # SPDX-License-Identifier: AGPL-3.0-or-later
 set -u
+# Hull refuses keys, caches and build stores under group-writable directories
+# (a umask of 002 breaks every build), and nothing here may wait on a prompt.
+umask 022
+exec </dev/null
 TDIR=$(cd "$(dirname "$0")" && pwd -P)     # this script's directory (qual-dropin.sh)
 W=${1:?usage: e2e_kvm.sh WORK_DIR}
 mkdir -p "$W"; W=$(cd "$W" && pwd -P); chmod 700 "$W"
@@ -89,6 +93,20 @@ sec() { echo "== $1" | tee -a "$LOG"; }
 NA=0
 na()  { NA=$((NA+1)); echo "  N/A: $1 ($2)" | tee -a "$LOG"; }
 TARGET=${HV_TARGET:-linux-system}
+# Root actions on a Linux system install. QUAL_ROOT=<path>: the automated
+# qualification's one root door (packaging/qual/qual-root.sh, run with sudo -n);
+# otherwise the operator's per-command sudo rules (docs/runbook.md "Qualify").
+QD=${QUAL_DROPIN:-/usr/local/lib/hull-vm-qual/qual-dropin.sh}
+qroot() { # restart | crash | journal SINCE | dropin ARGS... | as UID GID -- CMD...
+    if [ -n "${QUAL_ROOT:-}" ]; then sudo -n "$QUAL_ROOT" "$@"; return; fi
+    case "$1" in
+        restart) sudo -n /usr/bin/systemctl restart hull-vm-runner ;;
+        crash)   sudo -n /usr/bin/systemctl kill --kill-whom=main --signal=SIGKILL hull-vm-runner ;;
+        journal) sudo -n /usr/bin/journalctl -u hull-vm-runner --since "$2" --no-pager -o cat ;;
+        dropin)  shift; sudo -n "$QD" "$@" ;;
+        *) echo "qroot $1: needs QUAL_ROOT" >&2; return 2 ;;
+    esac
+}
 # Interrupted: leave through the EXIT traps (they stop a dev runner, put the
 # plist or drop-ins back), which bash skips on a fatal signal.
 trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
@@ -98,7 +116,7 @@ case "$TARGET" in
         clix() { sg hull-vm -c "$(printf '%q ' "$CLI" "$@")"; }
         apix() { sg hull-vm -c "curl -s --unix-socket $SOCK $(printf '%q ' "$@")"; }
         nonloop() { ss -ltn | awk '{print $4}' | grep ":$1\$" | grep -v '^127.0.0.1:'; }
-        runner_restart() { sudo -n /usr/bin/systemctl restart hull-vm-runner; sleep 2; }
+        runner_restart() { qroot restart; sleep 2; }
         svc_pid() { local p; p=$(systemctl show -p MainPID --value hull-vm-runner); [ "${p:-0}" != 0 ] && echo "$p"; }
         ;;
     macos-dev|macos-sandbox)
@@ -220,7 +238,13 @@ setup() {
     fi
 }
 
-[ -n "${SETUP_ONLY:-}" ] && { setup; echo "trust file: $W/trust.json"; exit 0; }
+if [ -n "${SETUP_ONLY:-}" ]; then
+    setup
+    for d in pkg pkg-other pkg-stream chg-a chg-b crash ${HULL_DEV:+devh}; do
+        [ -f "$W/$d/package.sig" ] || { echo "setup: $d was not built (see $W/build-$d.log, if any)"; exit 1; }
+    done
+    echo "trust file: $W/trust.json"; exit 0
+fi
 : > "$LOG"
 if [ "$TARGET" = linux-system ]; then
     setup
@@ -384,7 +408,7 @@ sec "trusted paths: the system runner refuses what non-root users could replace"
     # placed in unsafe directories, a link into one, the configuration in
     # one, and a control case.
     if [ "$TARGET" = linux-system ]; then
-        sudo -n "${QUAL_DROPIN:-/usr/local/lib/hull-vm-qual/qual-dropin.sh}" trusted-paths /usr/local/lib/hull-vm/hull-vm-runner > "$W/trusted.out" 2>&1
+        qroot dropin trusted-paths /usr/local/lib/hull-vm/hull-vm-runner > "$W/trusted.out" 2>&1
     else
         bash "$TDIR/qual-dropin.sh" trusted-paths /Library/Hull-VM/hull-vm-runner > "$W/trusted.out" 2>&1
     fi
@@ -508,11 +532,18 @@ if [ "$TARGET" = macos-system ]; then
 elif [ "$TARGET" != linux-system ]; then
     sec "caller identity (other uids, via a container with only the runner socket)"
     na "caller identity" "system mode only: a dev runner serves its own uid, with no socket group"
-elif command -v docker >/dev/null; then
-    sec "caller identity (other uids, via a container with only the runner socket)"
+elif [ -n "${QUAL_ROOT:-}" ] || command -v docker >/dev/null; then
+    G=$(getent group hull-vm | cut -d: -f3)
+    if [ -n "${QUAL_ROOT:-}" ]; then
+        # The wrapper runs the installed CLI as UID:GID with no other groups.
+        sec "caller identity (other uids, set by the qualification wrapper)"
+        as() { local u=${1%%:*} g=${1##*:}; qroot as "$u" "$g" -- $2 2>&1 | tail -1; }
+    else
+        sec "caller identity (other uids, via a container with only the runner socket)"
+        IMG=$(sed -n 's/^BASE_IMAGE=//p' "$SAMPLE/../guest/images/deps.lock")
+        as() { docker run --rm -u "$1" -e HULL_STATE_DIR=/tmp/st -v /run/hull-vm:/run/hull-vm -v "$CLI":/hv:ro "$IMG" bash -c "mkdir -m700 -p /tmp/st; /hv $2; echo rc=\$?" 2>&1 | tail -1; }
+    fi
     hvy run "$W/pkg" > "$W/run5.out" 2>/dev/null; R5=$(field run "$W/run5.out")
-    G=$(getent group hull-vm | cut -d: -f3); IMG=$(sed -n 's/^BASE_IMAGE=//p' "$SAMPLE/../guest/images/deps.lock")
-    as() { docker run --rm -u "$1" -e HULL_STATE_DIR=/tmp/st -v /run/hull-vm:/run/hull-vm -v "$CLI":/hv:ro "$IMG" bash -c "mkdir -m700 -p /tmp/st; /hv $2; echo rc=\$?" 2>&1 | tail -1; }
     [ "$(as 12345:12345 status)" = rc=6 ] && ok "uid outside group hull-vm: the socket refuses it (rc 6)" || bad "outside group"
     [ "$(as 12345:$G status)" = rc=11 ] && ok "uid with the socket's gid but not a member: runner refuses (rc 11)" || bad "peercred check"
     # Another caller in the group: any other local account (uid >= 1000), or
@@ -537,12 +568,11 @@ if [ -n "${RESTART:-}" ]; then
 fi
 
 # Qualification drop-ins (runner/tests/qual-dropin.sh, installed root-owned by the
-# operator): always removed again when this script ends.
-QD=${QUAL_DROPIN:-/usr/local/lib/hull-vm-qual/qual-dropin.sh}
+# operator; through qroot): always removed again when this script ends.
 DROPINS=""
 undrop() {
     [ -n "$DROPINS" ] || return 0
-    sudo -n "$QD" reset >> "$LOG" 2>&1; sudo -n /usr/bin/systemctl restart hull-vm-runner; sleep 2; DROPINS=""
+    qroot dropin reset >> "$LOG" 2>&1; qroot restart; sleep 2; DROPINS=""
 }
 [ "$TARGET" = linux-system ] && trap undrop EXIT
 hook_gone() { # a macOS runner restarted without its test variables
@@ -571,8 +601,8 @@ if [ -n "${GUEST_EXIT:-}" ]; then
     GE=${GUEST_EXIT_S:-20}
     if [ "$TARGET" != linux-system ]; then
         runner_restart HULL_VM_TEST_GUEST_EXIT_S="$GE"; hooked=1
-    elif sudo -n "$QD" guest-exit "$GE" >> "$LOG" 2>&1; then
-        DROPINS=1; sudo -n /usr/bin/systemctl restart hull-vm-runner; sleep 2; hooked=1
+    elif qroot dropin guest-exit "$GE" >> "$LOG" 2>&1; then
+        DROPINS=1; qroot restart; sleep 2; hooked=1
     else
         hooked=0
     fi
@@ -601,7 +631,7 @@ if [ -n "${GUEST_EXIT:-}" ]; then
             runner_restart; hook_gone
         fi
     else
-        bad "guest-exit drop-in: sudo -n $QD not allowed (docs/runbook.md \"Qualify\")"
+        bad "guest-exit drop-in: $QD (or QUAL_ROOT) not allowed by sudo -n (docs/runbook.md \"Qualify\")"
     fi
 fi
 
@@ -612,9 +642,10 @@ if [ -n "${DUP_LABEL:-}" ]; then
         runner_restart HULL_VM_TEST_DUP_LABEL=1; hooked=1
         tail -n +"$((mark + 1))" "$RLOG" | grep -q 'TEST HOOK: run guests get two drives' \
             && ok "the runner announces the hook at startup" || bad "hook not announced"
-    elif sudo -n "$QD" dup-label >> "$LOG" 2>&1; then
-        DROPINS=1; sudo -n /usr/bin/systemctl restart hull-vm-runner; sleep 2; hooked=1
-        journalctl -u hull-vm-runner -n 20 --no-pager 2>/dev/null | grep -q 'TEST HOOK: run guests get two drives' \
+    elif qroot dropin dup-label >> "$LOG" 2>&1; then
+        t0=$(date '+%Y-%m-%d %H:%M:%S')
+        DROPINS=1; qroot restart; sleep 2; hooked=1
+        qroot journal "$t0" 2>/dev/null | grep -q 'TEST HOOK: run guests get two drives' \
             && ok "the runner announces the hook at startup" || bad "hook not announced"
     else
         hooked=0
@@ -647,7 +678,7 @@ if [ -n "${DUP_LABEL:-}" ]; then
             runner_restart; hook_gone
         fi
     else
-        bad "dup-label drop-in: sudo -n $QD not allowed (docs/runbook.md \"Qualify\")"
+        bad "dup-label drop-in: $QD (or QUAL_ROOT) not allowed by sudo -n (docs/runbook.md \"Qualify\")"
     fi
 fi
 
@@ -667,7 +698,7 @@ if [ -n "${CRASH:-}" ]; then
         echo "runner pid $old, VMM pids $vmm, run $R" >> "$LOG"
         t0=$(date '+%Y-%m-%d %H:%M:%S')
         KILL="systemctl kill --kill-whom=main --signal=SIGKILL hull-vm-runner"
-        if ! sudo -n /usr/bin/$KILL 2>/dev/null; then
+        if ! qroot crash 2>/dev/null; then
             echo "  >> operator: run now on this host:  sudo $KILL" | tee -a "$LOG"
         fi
         new=""; for _ in $(seq 1 "${CRASH_WAIT:-600}"); do
@@ -676,7 +707,7 @@ if [ -n "${CRASH:-}" ]; then
         done
         [ -n "$new" ] && ok "runner SIGKILLed (pid $old) and restarted by systemd (pid $new)" || bad "runner did not restart"
         sleep 2
-        jr=$(sudo -n /usr/bin/journalctl -u hull-vm-runner --since "$t0" --no-pager -o cat 2>/dev/null)
+        jr=$(qroot journal "$t0" 2>/dev/null)
         by=runner; for p in $vmm; do echo "$jr" | grep -q "Killing process $p (firecracker)" && by=systemd; done
         echo "stale VMM killed by: $by" >> "$LOG"
         if [ "$2" = runner ]; then
@@ -746,12 +777,12 @@ if [ -n "${CRASH:-}" ]; then
         crash_case "shipped unit, KillMode=mixed" systemd crash1
     fi
     if [ "$TARGET" = linux-system ] && [ -n "${REAPER:-}" ]; then
-        if sudo -n "$QD" reaper >> "$LOG" 2>&1; then
+        if qroot dropin reaper >> "$LOG" 2>&1; then
             DROPINS=1
             crash_case "KillMode=process drop-in" runner crash2
             undrop
         else
-            bad "reaper drop-in: sudo -n $QD not allowed (docs/runbook.md \"Qualify\")"
+            bad "reaper drop-in: $QD (or QUAL_ROOT) not allowed by sudo -n (docs/runbook.md \"Qualify\")"
         fi
     fi
 fi
