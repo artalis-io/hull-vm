@@ -59,6 +59,17 @@
 #define OUTPUT_READ_DEFAULT (64u << 10)
 #define OUTPUT_READ_MAX (256u << 10)
 static const char *const STREAM_NAME[2] = {"stdout", "stderr"};
+/* Events (docs/jobs.md "Events"): output is coalesced into events of at most
+ * EVENT_CHUNK bytes, flushed every EVENT_FLUSH_MS while the job runs, so a
+ * job writes at most 2 * wall_ms / EVENT_FLUSH_MS + caps / EVENT_CHUNK + a
+ * few output events, whatever its write pattern. */
+#define EVENT_CHUNK (64u << 10)
+#define EVENT_FLUSH_MS 100
+#define EVENTS_READ_BYTES (256u << 10)   /* output bytes in one reply */
+#define EVENTS_READ_COUNT 512
+#define EVENTS_WAIT_MAX 30000
+#define EVENT_WAITERS_MAX 64             /* long-polls held at once, runner-wide */
+#define EVENT_TICK_MS 250
 
 /* ── profiles ───────────────────────────────────────────────────────────── */
 
@@ -136,6 +147,8 @@ static struct {
     Input *inputs;
     struct Job *jobs;
     HvInFlight staging[HV_INFLIGHT_SLOTS];
+    int waiters;                   /* event long-polls held */
+    int64_t ev_tick;               /* their deadline sweep, or -1 */
 } J;
 
 /* ── records ────────────────────────────────────────────────────────────── */
@@ -344,6 +357,7 @@ static void h_capabilities(KlHttpRequest *req, KlHttpResponse *res, void *ud)
     sh_json_write_string(w, "POST /v1/jobs");
     sh_json_write_string(w, "GET /v1/jobs/{j}");
     sh_json_write_string(w, "GET /v1/jobs/{j}/output/{stream}");
+    sh_json_write_string(w, "GET /v1/jobs/{j}/events");
     sh_json_write_string(w, "POST /v1/jobs/{j}/cancel");
     sh_json_write_string(w, "DELETE /v1/jobs/{j}");
     sh_json_write_array_end(w);
@@ -983,6 +997,9 @@ typedef struct Job {
     HvLogSink *sink;
     HvSpool *sp[2];                        /* stdout, stderr while the VM runs */
     uint64_t out_bytes[2], out_trunc[2];   /* what they kept and dropped, from J5 */
+    HvEvLog ev;                            /* the event log; fd -1 once cleaned */
+    int64_t flush_timer;                   /* output to events while it runs, or -1 */
+    struct EvWaiter *waiters;              /* long-polls for events after the last */
     char *receipt;                         /* the admission receipt */
     char *cleanup;                         /* the cleanup receipt, once cleaned */
     double cleaned_at;
@@ -1190,11 +1207,253 @@ static char *job_json(const Job *j)
     }
     sh_json_write_key(w, "output");
     write_output(w, j);
+    sh_json_write_kv_int(w, "events", j->ev.n);
+    if (j->ev.ended) sh_json_write_kv_int(w, "final_seq", j->ev.n);
+    else sh_json_write_kv_null(w, "final_seq");
     sh_json_write_key(w, "artifacts");
     sh_json_write_array_start(w);              /* exports arrive with the next change */
     sh_json_write_array_end(w);
     sh_json_write_kv_bool(w, "cleaned_up", j->cleanup != NULL);
     if (j->cleanup) member_raw(w, "cleanup", j->cleanup);
+    sh_json_write_object_end(w);
+    return hv_json_take(&x);
+}
+
+/* ── events ── */
+
+typedef struct EvWaiter {
+    HvReply *r;
+    uint32_t after;
+    uint64_t deadline;
+    struct EvWaiter *next;
+} EvWaiter;
+
+static uint32_t job_t_ms(const Job *j)
+{
+    double d = (hv_wall() - j->admitted_at) * 1000.0;
+    return d <= 0 ? 0 : d >= 4294967295.0 ? UINT32_MAX : (uint32_t)d;
+}
+
+static void job_event(Job *j, int type, int arg, uint64_t off, uint32_t len)
+{
+    HvEvent ev = {off, job_t_ms(j), len, (uint8_t)type, (uint8_t)arg};
+    if (j->ev.fd >= 0 && hv_evlog_append(&j->ev, &ev) != 0)
+        hv_log("cannot record a job event", "\"job\":\"%s\",\"errno\":%d", j->id, errno);
+}
+
+/* The bytes each stream has kept since the last output event, as events of
+ * at most EVENT_CHUNK bytes: every kept byte is in exactly one event, in
+ * order. */
+static int job_flush_output(Job *j)
+{
+    int n = 0;
+    for (int k = 0; k < 2; k++) {
+        uint64_t size = out_bytes(j, k);
+        while (j->ev.fd >= 0 && !j->ev.ended && j->ev.emitted[k] < size) {
+            uint64_t left = size - j->ev.emitted[k];
+            uint32_t len = left < EVENT_CHUNK ? (uint32_t)left : EVENT_CHUNK;
+            uint64_t before = j->ev.emitted[k];
+            job_event(j, HV_EV_OUTPUT, k, before, len);
+            if (j->ev.emitted[k] == before) break;          /* not recorded */
+            n++;
+        }
+    }
+    return n;
+}
+
+static char *events_json(Job *j, uint32_t after, HvErr *e);
+
+/* Answers every long-poll on the job: there is something new for each. */
+static void ev_wake(Job *j)
+{
+    while (j->waiters) {
+        EvWaiter *w = j->waiters;
+        j->waiters = w->next;
+        J.waiters--;
+        HvErr e = {0};
+        char *b = events_json(j, w->after, &e);
+        if (b) hv_reply_finish(w->r, 200, b);
+        else hv_reply_finish(w->r, hv_code_http(e.code), hv_api_err_json(&e));
+        hv_err_clear(&e);
+        free(w);
+    }
+}
+
+static void job_state_event(Job *j)
+{
+    job_event(j, HV_EV_STATE, j->state, 0, 0);
+    ev_wake(j);
+}
+
+/* The last events: what the streams kept that no event holds yet, then the
+ * end. Once per job; a later call does nothing. */
+static void job_end_events(Job *j)
+{
+    if (j->flush_timer >= 0) kl_timer_cancel(hv_manager_ev(J.m), j->flush_timer);
+    j->flush_timer = -1;
+    if (j->ev.fd < 0 || j->ev.ended) return ev_wake(j);
+    job_flush_output(j);
+    job_event(j, HV_EV_END, j->state, 0, 0);
+    ev_wake(j);
+    /* Nothing more is written: readers open the log for themselves, so a
+     * retained job holds no descriptor. */
+    if (j->ev.ended) hv_evlog_close(&j->ev);
+}
+
+static void job_flush_tick(void *ud)
+{
+    Job *j = ud;
+    j->flush_timer = -1;
+    if (JS_TERMINAL(j->state)) return;
+    if (job_flush_output(j)) ev_wake(j);
+    j->flush_timer = kl_timer_add(hv_manager_ev(J.m), EVENT_FLUSH_MS, job_flush_tick, j);
+}
+
+static void ev_tick(void *ud);
+
+/* Long-polls whose wait is over get what there is (usually nothing). */
+static void ev_service(void)
+{
+    uint64_t now = hv_now_ms();
+    for (Job *j = J.jobs; j; j = j->next) {
+        for (EvWaiter **pp = &j->waiters; *pp;) {
+            EvWaiter *w = *pp;
+            if (now < w->deadline) {
+                pp = &w->next;
+                continue;
+            }
+            *pp = w->next;
+            J.waiters--;
+            HvErr e = {0};
+            char *b = events_json(j, w->after, &e);
+            if (b) hv_reply_finish(w->r, 200, b);
+            else hv_reply_finish(w->r, hv_code_http(e.code), hv_api_err_json(&e));
+            hv_err_clear(&e);
+            free(w);
+        }
+    }
+    if (J.waiters > 0 && J.ev_tick < 0) J.ev_tick = kl_timer_add(hv_manager_ev(J.m), EVENT_TICK_MS, ev_tick, NULL);
+}
+
+static void ev_tick(void *ud)
+{
+    (void)ud;
+    J.ev_tick = -1;
+    ev_service();
+}
+
+static void write_event(ShJsonWriter *w, const Job *j, uint32_t seq, const HvEvent *ev, const unsigned char *data)
+{
+    sh_json_write_object_start(w);
+    sh_json_write_kv_int(w, "seq", seq);
+    sh_json_write_kv_int(w, "t_ms", ev->t_ms);
+    if (ev->type == HV_EV_OUTPUT) {
+        sh_json_write_kv_string(w, "type", "output");
+        sh_json_write_kv_int(w, "fd", ev->arg + 1);
+        sh_json_write_kv_int(w, "offset", (int64_t)ev->offset);
+        char *b64 = hv_base64(data, ev->len);
+        sh_json_write_kv_string(w, "data", b64 ? b64 : "");
+        free(b64);
+    } else if (ev->type == HV_EV_STATE) {
+        sh_json_write_kv_string(w, "type", "state");
+        sh_json_write_kv_string(w, "state", ev->arg < JS_COUNT ? JS_NAME[ev->arg] : "unknown");
+    } else {
+        /* The end: the outcome as the journal has it (J5 is written first). */
+        sh_json_write_kv_string(w, "type", "end");
+        sh_json_write_kv_string(w, "outcome", ev->arg < JS_COUNT ? JS_NAME[ev->arg] : "unknown");
+        write_outcome(w, j);
+        sh_json_write_key(w, "truncated");
+        sh_json_write_object_start(w);
+        for (int k = 0; k < 2; k++) sh_json_write_kv_int(w, STREAM_NAME[k], (int64_t)out_trunc(j, k));
+        sh_json_write_object_end(w);
+        sh_json_write_kv_int(w, "final_seq", seq);
+    }
+    sh_json_write_object_end(w);
+}
+
+/* The events after `after`, as many as fit one reply. NULL with e set if
+ * the cursor is not one of this job's. */
+static char *events_json(Job *j, uint32_t after, HvErr *e)
+{
+    HvEvLog l = j->ev;                     /* the counts; a descriptor of its own once ended */
+    if (!j->cleanup && l.fd < 0 && l.ended) {
+        char p[700];
+        snprintf(p, sizeof p, "%s/events", j->dir);
+        l.fd = open(p, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    }
+    if (j->cleanup || l.fd < 0) {
+        hv_err_set(e, HV_NOT_FOUND, "cursor_expired",
+                   j->cleanup ? "the job's events were removed when it was cleaned up" : "the job has no events");
+        hv_err_extra(e, "\"earliest\":null");
+        return NULL;
+    }
+    if (after > j->ev.n) {
+        hv_err_set(e, HV_USAGE, "bad_cursor", "after=%u is past the last event (%u)", after, j->ev.n);
+        return NULL;
+    }
+    HvJson x;
+    hv_json_init(&x);
+    ShJsonWriter *w = &x.w;
+    sh_json_write_object_start(w);
+    sh_json_write_kv_bool(w, "ok", true);
+    sh_json_write_kv_string(w, "job", j->id);
+    sh_json_write_key(w, "events");
+    sh_json_write_array_start(w);
+    int fds[2] = {-1, -1};
+    uint32_t seq = after, count = 0;
+    uint64_t bytes = 0;
+    unsigned char *buf = NULL;
+    int failed = 0;
+    while (seq < l.n && count < EVENTS_READ_COUNT) {
+        HvEvent ev;
+        if (hv_evlog_get(&l, seq + 1, &ev) != 0) {
+            failed = 1;
+            break;
+        }
+        if (ev.type == HV_EV_OUTPUT) {
+            if (ev.arg > 1 || ev.len > EVENT_CHUNK) {
+                failed = 1;
+                break;
+            }
+            if (count && bytes + ev.len > EVENTS_READ_BYTES) break;
+            if (fds[ev.arg] < 0) {
+                char p[700];
+                snprintf(p, sizeof p, "%s/%s", j->dir, STREAM_NAME[ev.arg]);
+                fds[ev.arg] = open(p, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+            }
+            if (!buf) buf = hv_xcalloc(1, EVENT_CHUNK);
+            size_t got = 0;
+            while (fds[ev.arg] >= 0 && got < ev.len) {
+                ssize_t r = pread(fds[ev.arg], buf + got, ev.len - got, (off_t)(ev.offset + got));
+                if (r < 0 && errno == EINTR) continue;
+                if (r <= 0) break;
+                got += (size_t)r;
+            }
+            if (got < ev.len) {
+                failed = 1;
+                break;
+            }
+            bytes += ev.len;
+        }
+        write_event(w, j, seq + 1, &ev, buf);
+        seq++;
+        count++;
+    }
+    for (int k = 0; k < 2; k++)
+        if (fds[k] >= 0) close(fds[k]);
+    if (l.fd != j->ev.fd) close(l.fd);
+    free(buf);
+    if (failed) {
+        hv_json_free(&x);
+        hv_err_set(e, HV_FAILED, "events_unreadable", "cannot read the job's events");
+        return NULL;
+    }
+    sh_json_write_array_end(w);
+    sh_json_write_kv_int(w, "next", seq);
+    sh_json_write_kv_bool(w, "more", seq < l.n);
+    sh_json_write_kv_string(w, "state", JS_NAME[j->state]);
+    if (j->ev.ended) sh_json_write_kv_int(w, "final_seq", j->ev.n);
+    else sh_json_write_kv_null(w, "final_seq");
     sh_json_write_object_end(w);
     return hv_json_take(&x);
 }
@@ -1490,6 +1749,8 @@ static void job_start(void *ud)
     j->state = JS_RUNNING;                 /* J4 */
     j->started_at = hv_wall();
     job_write(j);
+    job_state_event(j);
+    j->flush_timer = kl_timer_add(hv_manager_ev(J.m), EVENT_FLUSH_MS, job_flush_tick, j);
     hv_logsink_attach(j->sink, cfd);
     hv_children_watch(j->vm_pid, job_vm_exit, j);
     j->timer = kl_timer_add(hv_manager_ev(J.m), (uint64_t)j->lim[HV_LIM_WALL_MS], job_timeout, j);
@@ -1531,6 +1792,7 @@ static void job_prep_done(void *ud)
         hv_err_set(&j->err, HV_FAILED, "journal", "cannot record the job");
         return job_finish(j, JS_ABORTED, j->err.reason);
     }
+    job_state_event(j);
     j->working = 1;
     if (hv_manager_submit(J.m, job_prepare_work, job_start, j) != 0) {
         j->working = 0;
@@ -1703,6 +1965,7 @@ static void job_finish(Job *j, int state, const char *reason)
     if (j->timer >= 0) kl_timer_cancel(hv_manager_ev(J.m), j->timer);
     j->timer = -1;
     job_write(j);
+    job_end_events(j);                     /* after J5: the end event reports it */
     if (j->vm_started) hv_priv_remove(j->vm);
     j->vm_started = 0;
     if (j->slot >= 0 && !j->fenced) hv_manager_slot_free(J.m, j->slot);
@@ -1757,6 +2020,7 @@ static char *job_cleanup_receipt(Job *j, const char *why, int64_t extra_bytes, i
 static void job_clean(Job *j, const char *why)
 {
     if (j->cleanup) return;
+    hv_evlog_close(&j->ev);
     int64_t bytes = 0;
     DIR *d = opendir(j->dir);
     struct dirent *de;
@@ -1772,6 +2036,7 @@ static void job_clean(Job *j, const char *why)
     if (d) closedir(d);
     j->cleanup = job_cleanup_receipt(j, why, bytes, 0);
     j->cleaned_at = hv_wall();
+    ev_wake(j);                            /* none should wait on a terminal job; any get cursor_expired */
     hv_log("a job was cleaned up", "\"job\":\"%s\",\"reason\":\"%s\",\"outcome\":\"%s\"", j->id, why,
            JS_NAME[j->state]);
     job_write(j);
@@ -1928,12 +2193,19 @@ static void h_jobs(KlHttpRequest *req, KlHttpResponse *res, void *ud)
     j->state = JS_ADMITTED;
     j->slot = slot;
     j->timer = -1;
+    j->flush_timer = -1;
+    j->ev.fd = -1;
     j->forced = -1;
     j->admitted_at = hv_wall();
     j->receipt = job_receipt(j);
+    char evp[700];
+    snprintf(evp, sizeof evp, "%s/events", j->dir);
     /* J2: the job, then the operation. A crash between the two leaves a job
-     * whose operation recovery completes, so a retry still finds it. */
-    if (hv_mkdirs(j->dir, 0711) != 0 || chmod(j->dir, 0711) != 0 || job_write(j) != 0) {
+     * whose operation recovery completes, so a retry still finds it. The
+     * event log exists from the start: its first event is the admission. */
+    if (hv_mkdirs(j->dir, 0711) != 0 || chmod(j->dir, 0711) != 0 || hv_evlog_open(&j->ev, evp, 1) != 0 ||
+        job_write(j) != 0) {
+        hv_evlog_close(&j->ev);
         hv_rmtree(j->dir);
         hv_manager_slot_free(J.m, slot);
         free(j->receipt);
@@ -1944,6 +2216,7 @@ static void h_jobs(KlHttpRequest *req, KlHttpResponse *res, void *ud)
     }
     j->next = J.jobs;
     J.jobs = j;
+    job_state_event(j);
     if (op_finish(o, OP_DONE, 202, hv_strdup(j->receipt)) != 0)
         hv_log("cannot record an operation's outcome; recovery completes it", "\"op\":\"%s\"", o->op);
     {
@@ -2101,6 +2374,55 @@ static void h_job_output(KlHttpRequest *req, KlHttpResponse *res, void *ud)
     respond(res, 200, hv_json_take(&x));
 }
 
+/* GET /v1/jobs/{j}/events?after=N&wait_ms=W: the events after seq N, in
+ * order. With wait_ms and nothing new, the reply waits until there is
+ * something, the job ends, or the wait is over (then `events` is empty).
+ * Disconnecting changes nothing for the job. Events are kept until the job
+ * is cleaned up; after that the cursor is expired. */
+static void h_job_events(KlHttpRequest *req, KlHttpResponse *res, void *ud)
+{
+    (void)ud;
+    HvErr e = {0};
+    uid_t uid;
+    gid_t gid;
+    if (front(req, &uid, &gid, &e) != 0) return respond_err(res, &e);
+    static const char *const keys[] = {"after", "wait_ms", NULL};
+    int64_t vals[2] = {0, 0};
+    static const int64_t maxs[2] = {HV_EVLOG_MAX, EVENTS_WAIT_MAX};
+    if (query_ints(req, keys, vals, maxs, &e) != 0) return respond_err(res, &e);
+    char id[32];
+    Job *j = job_param(req, id, sizeof id) == 0 ? job_find(id, uid) : NULL;
+    if (!j) {
+        hv_err_set(&e, HV_NOT_FOUND, "not_found", "no such job");
+        return respond_err(res, &e);
+    }
+    uint32_t after = (uint32_t)vals[0];
+    /* Wait only for a job that can still have events, on a valid cursor
+     * with nothing after it. */
+    int wait = vals[1] > 0 && !j->cleanup && j->ev.fd >= 0 && !j->ev.ended && after == j->ev.n &&
+               J.waiters < EVENT_WAITERS_MAX;
+    EvWaiter *w = NULL;
+    if (wait) {
+        w = hv_xcalloc(1, sizeof *w);
+        w->r = hv_reply_suspend(J.m, req, PROTO_HDR, PROTO);
+        if (!w->r) {
+            free(w);
+            w = NULL;
+        }
+    }
+    if (!w) {
+        char *b = events_json(j, after, &e);
+        if (!b) return respond_err(res, &e);
+        return respond(res, 200, b);
+    }
+    w->after = after;
+    w->deadline = hv_now_ms() + (uint64_t)vals[1];
+    w->next = j->waiters;
+    j->waiters = w;
+    J.waiters++;
+    ev_service();
+}
+
 /* POST /v1/jobs/{j}/cancel: records intent; the outcome is the job's
  * terminal state. Idempotent, with op. */
 static void h_job_cancel(KlHttpRequest *req, KlHttpResponse *res, void *ud)
@@ -2255,8 +2577,9 @@ void hv_jobs_gc(void)
         Job *j = *pp;
         if (JS_TERMINAL(j->state) && !j->working && !j->delete_op) {
             if (!j->cleanup && t - j->ended_at > JOB_RETENTION_S) job_clean(j, "expired");
-            if (j->cleanup && t - j->cleaned_at > RECORD_KEEP_S && !j->fenced) {
+            if (j->cleanup && t - j->cleaned_at > RECORD_KEEP_S && !j->fenced && !j->waiters) {
                 *pp = j->next;
+                hv_evlog_close(&j->ev);
                 hv_rmtree(j->dir);
                 free(j->vm_record);
                 free(j->receipt);
@@ -2367,6 +2690,8 @@ static Job *job_load(const char *dir, const char *name)
     j->state = state;
     j->slot = (int)slot;
     j->timer = -1;
+    j->flush_timer = -1;
+    j->ev.fd = -1;
     j->forced = -1;
     const ShJsonValue *fv = sh_json_get(v, "fenced");
     j->fenced = fv && sh_json_type(fv) == SH_JSON_BOOL && fv->u.bool_val;
@@ -2440,6 +2765,12 @@ static Job *job_load(const char *dir, const char *name)
         j->vm_record = hv_json_take(&w);
     }
     if (a) sh_arena_free(a);
+    if (!j->cleanup) {
+        char evp[700];
+        snprintf(evp, sizeof evp, "%s/events", j->dir);
+        if (hv_evlog_open(&j->ev, evp, 0) != 0) hv_log("a job's events are unreadable", "\"job\":\"%s\"", j->id);
+        if (j->ev.ended) hv_evlog_close(&j->ev);
+    }
     return j;
 }
 
@@ -2576,6 +2907,10 @@ int hv_jobs_recover(int *jobs_ended)
         } else if (j->fenced) {
             hv_manager_slot_take(J.m, j->slot);
         }
+        /* Its output to events, then its end: a job that ended before the
+         * restart and has no end event yet (a crash between J5 and the end)
+         * gets one too. */
+        if (JS_TERMINAL(j->state) && !j->cleanup) job_end_events(j);
         /* A fenced job's VMM may still hold its drives: they stay with it. */
         if (!j->fenced) job_reclaim(j);
         j->next = J.jobs;
@@ -2650,7 +2985,11 @@ void hv_jobs_shutdown(void)
         j->ended_at = hv_wall();
         if (!j->fenced) j->slot = -1;
         job_write(j);
+        job_end_events(j);
     }
+    for (Job *j = J.jobs; j; j = j->next) ev_wake(j);
+    if (J.ev_tick >= 0) kl_timer_cancel(hv_manager_ev(J.m), J.ev_tick);
+    J.ev_tick = -1;
 }
 
 static void hash_image(void)
@@ -2666,6 +3005,7 @@ void hv_jobs_init(HvManager *m)
     memset(&J, 0, sizeof J);
     J.m = m;
     J.c = hv_manager_config(m);
+    J.ev_tick = -1;
     hv_priv_facts(&J.facts);
     HvLimitTable *t = &J.table;
     t->def[HV_LIM_WALL_MS] = 600000, t->max[HV_LIM_WALL_MS] = 3600000;
@@ -2693,6 +3033,7 @@ int hv_jobs_register(KlHttpServer *s)
     rc |= kl_http_server_route(s, "POST", "/v1/jobs", h_jobs, max, buf);
     rc |= kl_http_server_route(s, "GET", "/v1/jobs/:id", h_job_get, NULL, NULL);
     rc |= kl_http_server_route(s, "GET", "/v1/jobs/:id/output/:stream", h_job_output, NULL, NULL);
+    rc |= kl_http_server_route(s, "GET", "/v1/jobs/:id/events", h_job_events, NULL, NULL);
     rc |= kl_http_server_route(s, "POST", "/v1/jobs/:id/cancel", h_job_cancel, max, buf);
     rc |= kl_http_server_route(s, "DELETE", "/v1/jobs/:id", h_job_delete, max, buf);
     return rc;

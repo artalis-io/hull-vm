@@ -623,6 +623,143 @@ JO7=$(ojob e2e-job-out-exit-0001 'head -c 1001 /dev/zero | tr "\0" a; exit 0')
 grep -q '"stopping":null' "$W/state/jobs/$JO1/job.json" && grep -q '"stopping":"output_limited"' "$W/state/jobs/$JO7/job.json" \
     && ok "races: the recorded stop is in the journal" || bad "races: journal stopping" "$(cat "$W/state/jobs/$JO7/job.json")"
 
+echo "== hull-vm-jobs/1: job events (cursors, long-poll, the end)"
+now_ms() { perl -MTime::HiRes=time -e 'printf "%d\n", time*1000'; }
+jev() {  # jev ID AFTER [WAIT_MS] -> the events route's json
+    japi "http://x/v1/jobs/$1/events?after=$2${3:+&wait_ms=$3}"
+}
+allev() {  # allev ID -> every event, one per line, following `next` to the end; $W/ev-pages counts replies
+    local after=0 r n=0
+    : > "$W/ev-all"
+    while :; do
+        r=$(jev "$1" "$after")
+        n=$((n+1))
+        echo "$r" | jq -c '.events[]' >> "$W/ev-all"
+        after=$(echo "$r" | jq -r .next)
+        [ "$(echo "$r" | jq -r .more)" = false ] && break
+        [ "$n" -gt 200 ] && break
+    done
+    echo "$n" > "$W/ev-pages"
+    cat "$W/ev-all"
+}
+evbytes() {  # evbytes FD < events -> the bytes of that fd's output events, in order
+    jq -r --argjson fd "$1" 'select(.type=="output" and .fd==$fd) | .data' | while read -r d; do printf '%s' "$d" | b64d; done
+}
+evcheck() {  # evcheck < events: seq 1..n with no gap, offsets contiguous per fd, the last event the end, at final_seq
+    jq -s -e '
+      def n: (.data | length) as $l | ($l / 4 * 3) - (if (.data | endswith("==")) then 2 elif (.data | endswith("=")) then 1 else 0 end);
+      (map(.seq) == [range(1; length + 1)])
+      and ([.[] | select(.type=="output" and .fd==1)] | . as $o | [range(0; length)] | all(. as $i | $o[$i].offset == ([$o[:$i][] | n] | add // 0)))
+      and ([.[] | select(.type=="output" and .fd==2)] | . as $o | [range(0; length)] | all(. as $i | $o[$i].offset == ([$o[:$i][] | n] | add // 0)))
+      and (last.type == "end") and (last.final_seq == length)
+      and ([.[] | select(.type=="end")] | length == 1)' >/dev/null
+}
+
+# A job that ended, read from the start: admitted, starting, running, its
+# output, the end; every kept byte once, in order.
+allev "$JO1" > "$W/ev1"
+[ "$(jq -r 'select(.type=="state") | .state' "$W/ev1" | tr '\n' ' ')" = "admitted starting running " ] && evcheck < "$W/ev1" \
+    && [ "$(tail -1 "$W/ev1" | jq -r '.outcome, .exit_code' | tr '\n' ' ')" = "exited 0 " ] \
+    && ok "events: states in order, then output, then one end at final_seq (exited 0)" || bad "events: shape" "$(cut -c1-200 "$W/ev1")"
+[ "$(evbytes 1 < "$W/ev1" | tr -d a | wc -c | tr -d ' ')" = 0 ] && [ "$(evbytes 1 < "$W/ev1" | wc -c | tr -d ' ')" = 1000 ] \
+    && [ "$(evbytes 2 < "$W/ev1" | wc -c | tr -d ' ')" = 500 ] \
+    && ok "events: their output is exactly what each stream kept (1000 + 500 bytes)" || bad "events: bytes" "$(evbytes 1 < "$W/ev1" | wc -c)"
+n=$(tail -1 "$W/ev1" | jq -r .seq)
+[ "$(japi "http://x/v1/jobs/$JO1" | jq -r '.final_seq, .events' | tr '\n' ' ')" = "$n $n " ] \
+    && ok "events: GET /v1/jobs/{j} reports the final sequence ($n)" || bad "events: final_seq" "$(japi "http://x/v1/jobs/$JO1" | jq -c '{final_seq,events}')"
+[ "$(jev "$JO1" 0)" = "$(jev "$JO1" 0)" ] && [ "$(jev "$JO1" 2)" = "$(jev "$JO1" 2)" ] \
+    && [ "$(jev "$JO1" 2 | jq -c '.events')" = "$(jev "$JO1" 0 | jq -c '.events[2:]')" ] \
+    && ok "events: the same cursor returns the same events, byte for byte, while they are kept" || bad "events: replay"
+# Three views of one job agree: the events, the output route, the job's status.
+[ "$(evbytes 1 < "$W/ev1" | od -An -tx1 | tr -d ' \n')" = "$(jout "$JO1" stdout | jq -r .data | b64d | od -An -tx1 | tr -d ' \n')" ] \
+    && [ "$(evbytes 2 < "$W/ev1" | od -An -tx1 | tr -d ' \n')" = "$(jout "$JO1" stderr | jq -r .data | b64d | od -An -tx1 | tr -d ' \n')" ] \
+    && [ "$(tail -1 "$W/ev1" | jq -c '[.outcome, .reason, .exit_code, .signal, .truncated.stdout, .truncated.stderr]')" \
+         = "$(japi "http://x/v1/jobs/$JO1" | jq -c '[.state, .reason, .exit_code, .signal, .output.stdout.truncated, .output.stderr.truncated]')" ] \
+    && ok "events: their bytes equal the output route's, and the end equals the job's status" || bad "events: cross-interface"
+t0=$(now_ms); r=$(jev "$JO1" "$n" 20000); t1=$(now_ms)
+[ "$(echo "$r" | jq -c '[.events, .next, .more, .final_seq]')" = "[[],$n,false,$n]" ] && [ $((t1 - t0)) -lt 2000 ] \
+    && ok "events: a wait after the end returns at once, with nothing" || bad "events: wait after end" "$r $((t1 - t0))ms"
+r=$(jev "$JO1" $((n + 1)))
+[ "$(echo "$r" | jq -r .reason)" = bad_cursor ] && ok "events: a cursor past the last event: bad_cursor" || bad "events: past end" "$r"
+r=$(japi "http://x/v1/jobs/$JO1/events?after=1&after=2")
+[ "$(echo "$r" | jq -r .reason)" = bad_query ] && ok "events: a malformed query: bad_query" || bad "events: query" "$r"
+r=$(jev "$JO2" 0)
+[ "$(echo "$r" | jq -r '.reason, .earliest' | tr '\n' ' ')" = "cursor_expired null " ] \
+    && ok "events: after cleanup: cursor_expired (earliest null)" || bad "events: cleaned" "$r"
+
+# output_limited: the end says so, and the events carry exactly the cap.
+allev "$JO7" > "$W/ev7"
+evcheck < "$W/ev7" && [ "$(tail -1 "$W/ev7" | jq -r '.outcome, .reason, (.truncated.stdout >= 1)' | tr '\n' ' ')" = "output_limited stdout_bytes true " ] \
+    && [ "$(evbytes 1 < "$W/ev7" | wc -c | tr -d ' ')" = 1000 ] \
+    && ok "events: an output_limited job ends with it, and its events hold exactly the cap" || bad "events: limited" "$(tail -1 "$W/ev7")"
+
+# More output than one reply holds: following `next` gives every byte once.
+EL='{"wall_ms":300000,"stdout_bytes":1048576,"stderr_bytes":1000}'
+OIN=$(jinput e2e-job-input-ev-0001 "$W/jfx" "$EL")
+OL=$EL
+JE1=$(ojob e2e-job-ev-pages-0001 'i=0; while [ $i -lt 30 ]; do head -c 20000 /dev/zero | tr "\0" x; i=$((i+1)); sleep 0.02; done; exit 0')
+allev "$JE1" > "$W/ev-p"
+evcheck < "$W/ev-p" && [ "$(evbytes 1 < "$W/ev-p" | wc -c | tr -d ' ')" = 600000 ] && [ "$(evbytes 1 < "$W/ev-p" | tr -d x | wc -c | tr -d ' ')" = 0 ] \
+    && [ "$(cat "$W/ev-pages")" -ge 3 ] && [ "$(jq -r 'select(.type=="output") | (.data | length) <= 87384' "$W/ev-p" | sort -u)" = true ] \
+    && ok "events: 600000 bytes over $(cat "$W/ev-pages") replies, no gap and nothing twice, no event over 64 KiB" \
+    || bad "events: pages" "$(cat "$W/ev-pages") pages, $(evbytes 1 < "$W/ev-p" | wc -c) bytes"
+
+# Saturation: 70 waits on a running job. 64 are held, the rest answered at
+# once; the job, its status and its cancel are unaffected; the end wakes all.
+printf '%s\n' 'sleep 30; exit 0' > "$W/job-script"
+JE4=$(japi -d "$(jobreq e2e-job-ev-satur-0001 "$OIN" test "$OL")" http://x/v1/jobs | jq -r '.job // empty')
+wait_state "$JE4" running
+n=$(jev "$JE4" 0 | jq -r .next)
+mkdir -p "$W/sat"; rm -f "$W/sat"/*
+spids=""
+for i in $(seq 1 70); do jev "$JE4" "$n" 30000 > "$W/sat/$i" & spids="$spids $!"; done
+sleep 2
+early=$(for f in "$W/sat"/*; do [ -s "$f" ] && jq -c .events "$f"; done | grep -c '^\[\]$')
+t0=$(now_ms); st=$(japi "http://x/v1/jobs/$JE4" | jq -r .state); t1=$(now_ms)
+[ "$early" = 6 ] && [ "$st" = running ] && [ $((t1 - t0)) -lt 2000 ] \
+    && ok "events: 64 waits held, the 6 past that answered at once; status still answers ($((t1 - t0)) ms)" || bad "events: saturation" "early=$early state=$st $((t1 - t0))ms"
+r=$(japi -d '{"protocol":"hull-vm-jobs/1","op":"e2e-job-ev-satur-cncl"}' "http://x/v1/jobs/$JE4/cancel")
+for p in $spids; do wait "$p"; done
+rm -f "$W/job-script"
+woke=$(cat "$W/sat"/* | jq -r '.events[-1].outcome // empty' | grep -c '^cancelled$')
+[ "$(echo "$r" | jq -r .ok)" = true ] && [ "$woke" = 64 ] && [ "$(japi "http://x/v1/jobs/$JE4" | jq -r .state)" = cancelled ] && ended_once "$JE4" \
+    && ok "events: cancel works under saturation, and its end wakes all 64 waits" || bad "events: saturation cancel" "woke=$woke $r"
+
+# Finished jobs hold no descriptors: the runner's count does not grow with them.
+nfds() { if [ -d "/proc/$RPID/fd" ]; then ls "/proc/$RPID/fd" | wc -l; else lsof -p "$RPID" 2>/dev/null | wc -l; fi | tr -d ' '; }
+f0=$(nfds)
+for i in $(seq 10 29); do ojob "e2e-job-ev-fds-000$i" 'echo x; exit 0' >/dev/null; done
+f1=$(nfds)
+[ $((f1 - f0)) -lt 5 ] && ok "events: 20 more finished jobs, descriptors $f0 -> $f1" || bad "events: descriptors grow with finished jobs" "$f0 -> $f1"
+
+# Long-poll on a running job: a client that goes away changes nothing; a
+# wait with nothing new returns empty when it is over; a wait returns as
+# soon as there is output.
+printf '%s\n' 'sleep 6; echo late; exit 0' > "$W/job-script"
+JE2=$(japi -d "$(jobreq e2e-job-ev-wait-00001 "$OIN" test "$OL")" http://x/v1/jobs | jq -r '.job // empty')
+wait_state "$JE2" running
+n=$(jev "$JE2" 0 | jq -r .next)
+api -H "$JH" --max-time 1 "http://x/v1/jobs/$JE2/events?after=$n&wait_ms=20000" >/dev/null 2>&1
+t0=$(now_ms); r=$(jev "$JE2" "$n" 500); t1=$(now_ms)
+[ "$(echo "$r" | jq -c '[.events, .next, .more, .final_seq, .state]')" = "[[],$n,false,null,\"running\"]" ] && [ $((t1 - t0)) -ge 400 ] \
+    && ok "events: a wait with nothing new returns empty when it is over ($((t1 - t0)) ms)" || bad "events: empty wait" "$r $((t1 - t0))ms"
+t0=$(now_ms); r=$(jev "$JE2" "$n" 20000); t1=$(now_ms)
+[ "$(echo "$r" | jq -r '.events[0].type')" = output ] && [ "$(echo "$r" | jq -r '.events[0].data' | b64d)" = late ] && [ $((t1 - t0)) -lt 10000 ] \
+    && ok "events: a waiting client gets the output when it comes ($((t1 - t0)) ms)" || bad "events: long-poll" "$r $((t1 - t0))ms"
+wait_job "$JE2"; rm -f "$W/job-script"
+[ "$(jq -r .state "$W/job.json")" = exited ] && allev "$JE2" | evcheck \
+    && ok "events: the client that hung up did not cancel the job; its events end exited" || bad "events: hangup" "$(cat "$W/job.json")"
+# A wait that ends with the job: the end event wakes it.
+printf '%s\n' 'sleep 3; exit 3' > "$W/job-script"
+JE3=$(japi -d "$(jobreq e2e-job-ev-wait-00002 "$OIN" test "$OL")" http://x/v1/jobs | jq -r '.job // empty')
+wait_state "$JE3" running
+n=$(jev "$JE3" 0 | jq -r .next)
+r=$(jev "$JE3" "$n" 20000)
+rm -f "$W/job-script"
+[ "$(echo "$r" | jq -r '.events[-1].type, .events[-1].outcome, .events[-1].exit_code' | tr '\n' ' ')" = "end exited 3 " ] \
+    && ok "events: a waiting client is woken by the end (exited 3)" || bad "events: wake on end" "$r"
+ended_once "$JE3" && ok "events: one J5" || bad "events: J5 count"
+
 touch "$W/job-slow"           # (a) below needs a job still working
 
 echo "== hull-vm-jobs/1: the crash window (J4 to J5)"
@@ -646,6 +783,10 @@ r=$(japi -d "$(jobreq $JK_OP "$JIN" test "$L")" http://x/v1/jobs)
 sleep 1
 [ "$(wc -l < "$W/job-starts" | tr -d ' ')" = "$starts" ] && ok "jobs: (a) no second VMM started" || bad "jobs: crash a starts" "$(wc -l < "$W/job-starts")"
 [ ! -e "$W/state/jobs/$JK/drives" ] && ok "jobs: (a) its drives reclaimed" || bad "jobs: crash a drives"
+allev "$JK" > "$W/evk"
+evcheck < "$W/evk" && [ "$(jq -r 'select(.type=="state") | .state' "$W/evk" | tr '\n' ' ')" = "admitted starting running " ] \
+    && [ "$(tail -1 "$W/evk" | jq -r '.outcome, .reason' | tr '\n' ' ')" = "aborted runner_restarted " ] \
+    && ok "events: (a) the events before the crash stay; recovery adds the end (aborted)" || bad "events: crash a" "$(cat "$W/evk")"
 grep -q '"jobs":1' "$W/runner.out" && ok "jobs: (a) the runner reports the job it ended" || bad "jobs: crash a report"
 
 # (b) The guest wrote result.json but the host had not recorded it (the hook
@@ -669,6 +810,16 @@ start_runner
 r=$(japi "http://x/v1/jobs/$JR")
 [ "$(echo "$r" | jq -r .state)" = exited ] && [ "$(echo "$r" | jq -r .exit_code)" = 0 ] && [ "$(echo "$r" | jq -r .recovered)" = true ] \
     && ok "jobs: (b) the outcome is established from its result: exited 0, recovered true (a cancel after the exit changed nothing)" || bad "jobs: crash b" "$r"
+allev "$JR" > "$W/evr"
+evcheck < "$W/evr" && [ "$(tail -1 "$W/evr" | jq -r '.outcome, .exit_code, .recovered' | tr '\n' ' ')" = "exited 0 true " ] \
+    && grep -q 'tests passed' <(evbytes 1 < "$W/evr"; evbytes 2 < "$W/evr") \
+    && ok "events: (b) recovery turns the output into events and ends them (exited 0, recovered)" || bad "events: crash b" "$(tail -2 "$W/evr")"
+kill -9 "$RPID"; wait "$RPID" 2>/dev/null; RPID=""
+start_runner
+kill "$RPID"; wait "$RPID" 2>/dev/null; RPID=""
+start_runner
+allev "$JR" > "$W/evr2"
+cmp -s "$W/evr" "$W/evr2" && ok "events: (b) two more restarts, one of them a crash: the same events, nothing added twice" || bad "events: recovery idempotence" "$(diff "$W/evr" "$W/evr2" | head -5)"
 r=$(japi -d "$(jobreq $JR_OP "$JIN3" test "$L")" http://x/v1/jobs)
 [ "$(echo "$r" | jq -r .job)" = "$JR" ] && [ "$(wc -l < "$W/job-starts" | tr -d ' ')" = "$starts" ] \
     && ok "jobs: (b) the same op returns the same job; no second VMM" || bad "jobs: crash b retry" "$r"

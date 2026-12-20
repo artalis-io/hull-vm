@@ -536,6 +536,28 @@ int  hv_spool_over(const HvSpool *s);
 int  hv_spool_ended(const HvSpool *s);           /* no more bytes will arrive */
 void hv_spool_free(HvSpool *s);
 
+/* evlog.c: a job's event log, fixed records; event seq n is record n - 1.
+ * An output event names a range of its stream's spool, not the bytes. */
+enum { HV_EV_STATE = 1, HV_EV_OUTPUT = 2, HV_EV_END = 3 };
+#define HV_EVLOG_MAX 1000000u                    /* records; far above what a job can write */
+typedef struct {
+    uint64_t offset;                             /* output: the byte offset in the stream */
+    uint32_t t_ms;                               /* since admission */
+    uint32_t len;                                /* output: bytes */
+    uint8_t type;                                /* HV_EV_* */
+    uint8_t arg;                                 /* output: stream 0/1; state, end: the state */
+} HvEvent;
+typedef struct {
+    int fd;
+    uint32_t n;                                  /* events, = the last seq */
+    uint64_t emitted[2];                         /* each stream's bytes covered by output events */
+    int ended;                                   /* the last event is the end */
+} HvEvLog;
+int  hv_evlog_open(HvEvLog *l, const char *path, int create);   /* drops a torn tail */
+int  hv_evlog_append(HvEvLog *l, const HvEvent *ev);           /* refused after the end */
+int  hv_evlog_get(const HvEvLog *l, uint32_t seq, HvEvent *ev);
+void hv_evlog_close(HvEvLog *l);
+
 /* ── manager & api ──────────────────────────────────────────────────────── */
 
 /* admission.c: per-owner counters of work in flight, and run admission. */
