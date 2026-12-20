@@ -629,10 +629,12 @@ echo "== hull-vm-jobs/1: the crash window (J4 to J5)"
 # (a) The guest is still working when the runner dies: aborted, its VMM reaped,
 # and a retry with the same op returns the same job without a second start.
 JK_OP=e2e-job-crash-a-0001
+starts=$(( $(wc -l < "$W/job-starts" | tr -d ' ') + 1 ))     # this job's start, once
 JK=$(japi -d "$(jobreq $JK_OP "$JIN" test "$L")" http://x/v1/jobs | jq -r '.job // empty')
 wait_state "$JK" running
+# "running" can be reported before the guest stand-in records its start.
+for _ in $(seq 1 100); do [ "$(wc -l < "$W/job-starts" | tr -d ' ')" -ge "$starts" ] && break; sleep 0.1; done
 kpid=$(jq -r .backend.pid "$W/state/jobs/$JK/job.json")
-starts=$(wc -l < "$W/job-starts" | tr -d ' ')
 kill -9 "$RPID"; wait "$RPID" 2>/dev/null; RPID=""
 start_runner
 r=$(japi "http://x/v1/jobs/$JK")
