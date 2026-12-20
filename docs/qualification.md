@@ -1484,10 +1484,14 @@ The fourth guest-jobs change ([docs/jobs.md](jobs.md) "Events"):
 - Waits use long-poll, with at most 64 held.
 - Recovery ends the events of a job that was live at a crash.
 
-Jobs still run on the process backend only, so the process suite covers events. That includes
-the replay, cross-interface, saturation, descriptor and recovery-idempotence checks asked for
-before the merge. This run checks that the shared runner paths these touch (the jobs module's
-timers, suspended replies and recovery) leave the installed KVM configuration working.
+What is qualified where:
+- **Job-event behaviour: on the process backend.** Jobs run only there until phase C. The
+  process suite (`e2e_process.sh`, "job events", hosted CI including ASan/UBSan on both Linux
+  architectures) covers it. That includes the replay, cross-interface, saturation, descriptor
+  and recovery-idempotence checks asked for before the merge.
+- **The installed shared runner paths: on KVM.** These are the jobs module's timers, suspended
+  replies and recovery, in the installed configuration. The run below covers them. It does not
+  run a job in a real guest.
 [Run 50682956276](https://github.com/artalis-io/hull-vm/actions/runs/50682956276) qualified the
 attested candidate from `refs/heads/jobs-events` (release run 50677228180), with the
 candidate's own suite, before the merge (`a3b2820`, on Mark's sign-off).
