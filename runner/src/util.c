@@ -882,3 +882,28 @@ int hv_run(const HvSpawn *s, int *status_out, char **out, size_t *out_len)
     }
     return 0;
 }
+
+/* Standard base64 (RFC 4648, padded) of n bytes: a malloc'd string. */
+char *hv_base64(const unsigned char *d, size_t n)
+{
+    static const char T[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t m = (n + 2) / 3 * 4;
+    char *o = hv_xcalloc(1, m + 1), *p = o;
+    size_t i = 0;
+    for (; i + 3 <= n; i += 3) {
+        uint32_t v = (uint32_t)d[i] << 16 | (uint32_t)d[i + 1] << 8 | d[i + 2];
+        *p++ = T[v >> 18 & 63];
+        *p++ = T[v >> 12 & 63];
+        *p++ = T[v >> 6 & 63];
+        *p++ = T[v & 63];
+    }
+    if (i < n) {
+        uint32_t v = (uint32_t)d[i] << 16 | (i + 1 < n ? (uint32_t)d[i + 1] << 8 : 0);
+        *p++ = T[v >> 18 & 63];
+        *p++ = T[v >> 12 & 63];
+        *p++ = i + 1 < n ? T[v >> 6 & 63] : '=';
+        *p++ = '=';
+    }
+    *p = 0;
+    return o;
+}

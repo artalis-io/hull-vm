@@ -63,6 +63,7 @@ char *hv_buf_take(HvBuf *b);           /* NUL-terminated, caller frees */
 void hv_log(const char *msg, const char *fmt_kv, ...)    /* JSON line on stderr */
     __attribute__((format(printf, 2, 3)));
 char *hv_strdup(const char *s);
+char *hv_base64(const unsigned char *d, size_t n);   /* RFC 4648, padded; malloc'd */
 /* Allocation for the runner's own bookkeeping. Out of memory there leaves no
  * safe way to continue a root daemon's state machine: log and abort, so
  * systemd restarts the runner and recovery ends what was running. */
@@ -521,6 +522,19 @@ int  hv_logsink_attach(HvLogSink *s, int fd);    /* read fd (takes ownership) un
 void hv_logsink_write(HvLogSink *s, const char *d, size_t n);
 void hv_logsink_close(HvLogSink *s);             /* drain and stop reading */
 void hv_logsink_free(HvLogSink *s);
+
+/* spool.c: one guest output stream, raw bytes in a file, at most cap bytes
+ * kept; over() is called once on the first byte past the cap. */
+typedef struct HvSpool HvSpool;
+typedef void (*HvSpoolCb)(HvSpool *s, void *ud);
+HvSpool *hv_spool_new(KlEventCtx *ev, const char *path, uint64_t cap, int listen_fd /* taken */,
+                      HvSpoolCb over, void *ud);
+void hv_spool_drain(HvSpool *s);                 /* the VM is gone: read what is left, stop */
+uint64_t hv_spool_size(const HvSpool *s);        /* bytes kept */
+uint64_t hv_spool_truncated(const HvSpool *s);   /* bytes received past the cap, not kept */
+int  hv_spool_over(const HvSpool *s);
+int  hv_spool_ended(const HvSpool *s);           /* no more bytes will arrive */
+void hv_spool_free(HvSpool *s);
 
 /* ── manager & api ──────────────────────────────────────────────────────── */
 

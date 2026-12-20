@@ -14,6 +14,10 @@ CLI caller        ──UDS────▶ runner                               
   - egress: guest → host port 1080, i.e. the broker;
   - the console.
 
+  A job guest (docs/jobs.md) has no ingress or egress. Its program's stdout and stderr go to
+  host ports 1101 and 1102, as raw bytes the runner counts and stores under a cap but never
+  parses.
+
   There is no network device and no shared host directory. The guest sees four block images:
   root (ro), package (ro), data (rw, its own) and the input (ro, optional).
 - **The package is untrusted until verified.** The runner decides trust on its staged copy,

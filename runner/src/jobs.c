@@ -29,6 +29,7 @@
 
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -51,6 +52,13 @@
 #define JOB_RETENTION_S 3600.0
 #define JOB_RESULT_MAX (64u << 10)
 #define ENV_VALUE_MAX 32
+/* Guest contract (docs/architecture.md): a job's stdout and stderr arrive as
+ * two guest-initiated streams, raw bytes. */
+#define JOB_STDOUT_PORT 1101
+#define JOB_STDERR_PORT 1102
+#define OUTPUT_READ_DEFAULT (64u << 10)
+#define OUTPUT_READ_MAX (256u << 10)
+static const char *const STREAM_NAME[2] = {"stdout", "stderr"};
 
 /* ── profiles ───────────────────────────────────────────────────────────── */
 
@@ -335,6 +343,7 @@ static void h_capabilities(KlHttpRequest *req, KlHttpResponse *res, void *ud)
     sh_json_write_string(w, "GET /v1/operations/{op}");
     sh_json_write_string(w, "POST /v1/jobs");
     sh_json_write_string(w, "GET /v1/jobs/{j}");
+    sh_json_write_string(w, "GET /v1/jobs/{j}/output/{stream}");
     sh_json_write_string(w, "POST /v1/jobs/{j}/cancel");
     sh_json_write_string(w, "DELETE /v1/jobs/{j}");
     sh_json_write_array_end(w);
@@ -967,11 +976,13 @@ typedef struct Job {
     int vm_started, vm_exited;
     char *vm_record;                       /* the backend's record, from J4 */
     int64_t timer;
-    int forced;                            /* the outcome a kill was for, or -1 */
+    int forced;                            /* the stop recorded first (journaled), or -1 */
     int result;                            /* what result.json reported (a pool job sets it) */
     int cancel_requested;
     int working;                           /* a pool job holds a pointer */
     HvLogSink *sink;
+    HvSpool *sp[2];                        /* stdout, stderr while the VM runs */
+    uint64_t out_bytes[2], out_trunc[2];   /* what they kept and dropped, from J5 */
     char *receipt;                         /* the admission receipt */
     char *cleanup;                         /* the cleanup receipt, once cleaned */
     double cleaned_at;
@@ -1092,6 +1103,24 @@ static void write_outcome(ShJsonWriter *w, const Job *j)
     sh_json_write_kv_bool(w, "recovered", j->recovered);
 }
 
+/* What each stream kept and dropped: live counts while the VM runs, the
+ * journaled ones after. */
+static uint64_t out_bytes(const Job *j, int k) { return j->sp[k] ? hv_spool_size(j->sp[k]) : j->out_bytes[k]; }
+static uint64_t out_trunc(const Job *j, int k) { return j->sp[k] ? hv_spool_truncated(j->sp[k]) : j->out_trunc[k]; }
+
+static void write_output(ShJsonWriter *w, const Job *j)
+{
+    sh_json_write_object_start(w);
+    for (int k = 0; k < 2; k++) {
+        sh_json_write_key(w, STREAM_NAME[k]);
+        sh_json_write_object_start(w);
+        sh_json_write_kv_int(w, "bytes", (int64_t)out_bytes(j, k));
+        sh_json_write_kv_int(w, "truncated", (int64_t)out_trunc(j, k));
+        sh_json_write_object_end(w);
+    }
+    sh_json_write_object_end(w);
+}
+
 /* The journal: everything recovery needs, and nothing it must not trust. */
 static int job_write(Job *j)
 {
@@ -1109,6 +1138,10 @@ static int job_write(Job *j)
     sh_json_write_kv_string(w, "manifest", j->manifest);
     sh_json_write_kv_string(w, "state", JS_NAME[j->state]);
     write_outcome(w, j);
+    if (j->forced >= 0) sh_json_write_kv_string(w, "stopping", JS_NAME[j->forced]);
+    else sh_json_write_kv_null(w, "stopping");
+    sh_json_write_key(w, "output");
+    write_output(w, j);
     sh_json_write_kv_int(w, "slot", j->slot);
     sh_json_write_kv_bool(w, "fenced", j->fenced);
     sh_json_write_key(w, "drives");
@@ -1155,6 +1188,8 @@ static char *job_json(const Job *j)
         double end = j->ended_at > 0 ? j->ended_at : hv_wall();
         sh_json_write_kv_int(w, "elapsed_ms", (int64_t)((end - j->started_at) * 1000.0));
     }
+    sh_json_write_key(w, "output");
+    write_output(w, j);
     sh_json_write_key(w, "artifacts");
     sh_json_write_array_start(w);              /* exports arrive with the next change */
     sh_json_write_array_end(w);
@@ -1354,12 +1389,68 @@ static void job_prepare_work(void *ud)
         hv_err_set(&j->err, HV_FAILED, "prepare", "cannot prepare the job's VM");
 }
 
+/* A stop: the cancel, the deadline or the first byte over an output cap.
+ * The first one recorded is the outcome; it is journaled at once, so a
+ * restart before J5 ends the job with it too. Later ones change nothing. */
+static void job_stop(Job *j, int state, const char *reason)
+{
+    if (JS_TERMINAL(j->state)) return;
+    if (j->forced < 0) {
+        j->forced = state;
+        snprintf(j->reason, sizeof j->reason, "%s", reason);
+        /* While a pool job holds it, the journal is written by the step
+         * that follows (J3 or J5), with the stop in it. */
+        if (!j->working) job_write(j);
+    }
+    if (j->vm_started && !j->vm_exited) hv_priv_kill(j->vm);
+}
+
 static void job_timeout(void *ud)
 {
     Job *j = ud;
     j->timer = -1;
-    if (j->forced < 0) j->forced = JS_TIMED_OUT;
-    hv_priv_kill(j->vm);
+    job_stop(j, JS_TIMED_OUT, "wall_ms");
+}
+
+static void job_output_over(HvSpool *s, void *ud)
+{
+    Job *j = ud;
+    job_stop(j, JS_OUTPUT_LIMITED, s == j->sp[0] ? "stdout_bytes" : "stderr_bytes");
+}
+
+/* The two output streams: listeners on this VM's guest-initiated ports and
+ * a spool each. Before the VM starts, so the guest's first byte has a
+ * reader. */
+static int job_streams(Job *j)
+{
+    static const uint32_t ports[2] = {JOB_STDOUT_PORT, JOB_STDERR_PORT};
+    static const int lims[2] = {HV_LIM_STDOUT_BYTES, HV_LIM_STDERR_BYTES};
+    for (int k = 0; k < 2; k++) {
+        char p[700];
+        snprintf(p, sizeof p, "%s/%s", j->dir, STREAM_NAME[k]);
+        unlink(p);
+        int lfd = hv_priv_listen(j->vm, ports[k], &j->err);
+        if (lfd < 0) return -1;
+        j->sp[k] = hv_spool_new(hv_manager_ev(J.m), p, (uint64_t)j->lim[lims[k]], lfd, job_output_over, j);
+        if (!j->sp[k]) {
+            hv_err_set(&j->err, HV_FAILED, "transport", "cannot set up the job's %s", STREAM_NAME[k]);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* The streams' final counts, kept in the journal from J5 on. */
+static void job_streams_end(Job *j)
+{
+    for (int k = 0; k < 2; k++) {
+        if (!j->sp[k]) continue;
+        hv_spool_drain(j->sp[k]);
+        j->out_bytes[k] = hv_spool_size(j->sp[k]);
+        j->out_trunc[k] = hv_spool_truncated(j->sp[k]);
+        hv_spool_free(j->sp[k]);
+        j->sp[k] = NULL;
+    }
 }
 
 static void job_vm_exit(pid_t pid, int status, void *ud);
@@ -1379,6 +1470,11 @@ static void job_start(void *ud)
     if (j->cancel_requested) {
         j->vm_started = 1;
         job_finish(j, JS_CANCELLED, "cancelled before the VM started");
+        return;
+    }
+    if (job_streams(j) != 0) {
+        j->vm_started = 1;
+        job_finish(j, JS_ABORTED, j->err.reason[0] ? j->err.reason : "transport");
         return;
     }
     if (hv_priv_start(j->vm, &j->vm_pid, &cfd, &j->err) != 0) {
@@ -1452,10 +1548,10 @@ static void job_vm_exit(pid_t pid, int status, void *ud)
     hv_logsink_close(j->sink);
     if (j->timer >= 0) kl_timer_cancel(hv_manager_ev(J.m), j->timer);
     j->timer = -1;
-    if (j->forced >= 0) {
-        const char *why = j->forced == JS_CANCELLED ? "cancelled" : "wall_ms";
-        return job_finish(j, j->forced, why);
-    }
+    /* What the guest wrote before it exited counts: a byte over a cap still
+     * in the socket stops the job here, before result.json is read. */
+    for (int k = 0; k < 2; k++) hv_spool_drain(j->sp[k]);
+    if (j->forced >= 0) return job_finish(j, j->forced, NULL);
     j->working = 1;
     if (hv_manager_submit(J.m, job_extract_work, job_extract_done, j) != 0) {
         j->working = 0;
@@ -1598,9 +1694,12 @@ static void job_finish(Job *j, int state, const char *reason)
     /* An input expires an hour after its last job ends. */
     for (Input *in = J.inputs; in; in = in->next)
         if (in->owner == j->owner && !strcmp(in->id, j->input)) in->created_ms = hv_now_ms();
-    j->state = state;
+    j->state = state;                      /* first: a stop seen while the streams end is too late */
+    job_streams_end(j);
     if (reason && !j->reason[0]) snprintf(j->reason, sizeof j->reason, "%s", reason);
     j->ended_at = hv_wall();
+    hv_log("a job ended", "\"job\":\"%s\",\"outcome\":\"%s\",\"reason\":\"%s\"", j->id, JS_NAME[state],
+           j->reason);
     if (j->timer >= 0) kl_timer_cancel(hv_manager_ev(J.m), j->timer);
     j->timer = -1;
     job_write(j);
@@ -1626,12 +1725,12 @@ static void job_finish(Job *j, int state, const char *reason)
 static void job_cancel(Job *j)
 {
     if (JS_TERMINAL(j->state)) return;
+    /* Once the guest has exited its outcome is what it did (or a stop
+     * recorded before): a cancel then changes nothing. */
+    if (j->vm_exited) return;
     j->cancel_requested = 1;
-    if (j->vm_started && !j->vm_exited) {
-        if (j->forced < 0) j->forced = JS_CANCELLED;
-        hv_priv_kill(j->vm);
-    }
-    /* Otherwise the step in flight sees cancel_requested and ends it. */
+    job_stop(j, JS_CANCELLED, "cancelled");
+    /* Not started yet: the step in flight sees cancel_requested and ends it. */
 }
 
 /* ── cleanup ── */
@@ -1673,6 +1772,8 @@ static void job_clean(Job *j, const char *why)
     if (d) closedir(d);
     j->cleanup = job_cleanup_receipt(j, why, bytes, 0);
     j->cleaned_at = hv_wall();
+    hv_log("a job was cleaned up", "\"job\":\"%s\",\"reason\":\"%s\",\"outcome\":\"%s\"", j->id, why,
+           JS_NAME[j->state]);
     job_write(j);
     Op *o = op_find(j->owner, j->op);
     if (o) op_cleaned_with(o, hv_strdup(j->cleanup));
@@ -1887,6 +1988,117 @@ static void h_job_get(KlHttpRequest *req, KlHttpResponse *res, void *ud)
         return respond_err(res, &e);
     }
     respond(res, 200, job_json(j));
+}
+
+/* A strict query: only the keys named, each at most once, each a decimal
+ * integer in [0, max]. */
+static int query_ints(KlHttpRequest *req, const char *const *keys, int64_t *vals, const int64_t *max, HvErr *e)
+{
+    char q[256];
+    int seen[4] = {0};
+    if (!req->query || !req->query_len) return 0;
+    if (req->query_len >= sizeof q) goto bad;
+    memcpy(q, req->query, req->query_len);
+    q[req->query_len] = 0;
+    char *save = NULL;
+    for (char *t = strtok_r(q, "&", &save); t; t = strtok_r(NULL, "&", &save)) {
+        char *eq = strchr(t, '=');
+        if (!eq) goto bad;
+        *eq = 0;
+        int k = 0;
+        while (keys[k] && strcmp(keys[k], t)) k++;
+        if (!keys[k] || seen[k]++) goto bad;
+        const char *d = eq + 1;
+        if (!*d || strlen(d) > 18) goto bad;
+        int64_t n = 0;
+        for (; *d; d++) {
+            if (*d < '0' || *d > '9') goto bad;
+            n = n * 10 + (*d - '0');
+        }
+        if (n > max[k]) goto bad;
+        vals[k] = n;
+    }
+    return 0;
+bad:
+    hv_err_set(e, HV_USAGE, "bad_query", "unknown, repeated or malformed query parameter");
+    return -1;
+}
+
+/* GET /v1/jobs/{j}/output/{stdout|stderr}?offset=N&max=M: the bytes one
+ * stream kept, from a byte offset. Each stream is a file that only grows,
+ * to at most its cap, and stays until the job is cleaned up: a client that
+ * resumes at the `next` it was given gets the following bytes, with no gap
+ * and nothing twice, however late it comes back. `complete` says nothing
+ * more will be kept. */
+static void h_job_output(KlHttpRequest *req, KlHttpResponse *res, void *ud)
+{
+    (void)ud;
+    HvErr e = {0};
+    uid_t uid;
+    gid_t gid;
+    if (front(req, &uid, &gid, &e) != 0) return respond_err(res, &e);
+    static const char *const keys[] = {"offset", "max", NULL};
+    int64_t vals[2] = {0, OUTPUT_READ_DEFAULT};
+    static const int64_t maxs[2] = {INT64_C(1) << 40, OUTPUT_READ_MAX};
+    if (query_ints(req, keys, vals, maxs, &e) != 0) return respond_err(res, &e);
+    char id[32];
+    Job *j = job_param(req, id, sizeof id) == 0 ? job_find(id, uid) : NULL;
+    size_t sl = 0;
+    const char *sn = kl_http_request_param(req, "stream", &sl);
+    int k = sn && sl == 6 && !memcmp(sn, "stdout", 6) ? 0 : sn && sl == 6 && !memcmp(sn, "stderr", 6) ? 1 : -1;
+    if (!j || k < 0) {
+        hv_err_set(&e, HV_NOT_FOUND, "not_found", j ? "no such stream" : "no such job");
+        return respond_err(res, &e);
+    }
+    if (j->cleanup) {
+        hv_err_set(&e, HV_NOT_FOUND, "cursor_expired", "the job's output was removed when it was cleaned up");
+        return respond_err(res, &e);
+    }
+    uint64_t size = out_bytes(j, k), off = (uint64_t)vals[0];
+    if (off > size) {
+        hv_err_set(&e, HV_USAGE, "bad_offset", "offset %llu is past the %llu bytes kept", (unsigned long long)off,
+                   (unsigned long long)size);
+        return respond_err(res, &e);
+    }
+    size_t want = (size_t)(size - off < (uint64_t)vals[1] ? size - off : (uint64_t)vals[1]);
+    unsigned char *buf = hv_xcalloc(1, want + 1);
+    size_t got = 0;
+    if (want) {
+        char p[700];
+        snprintf(p, sizeof p, "%s/%s", j->dir, STREAM_NAME[k]);
+        int fd = open(p, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        while (fd >= 0 && got < want) {
+            ssize_t r = pread(fd, buf + got, want - got, (off_t)(off + got));
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) break;
+            got += (size_t)r;
+        }
+        if (fd >= 0) close(fd);
+        if (got < want) {
+            free(buf);
+            hv_err_set(&e, HV_FAILED, "output_unreadable", "cannot read the job's %s", STREAM_NAME[k]);
+            return respond_err(res, &e);
+        }
+    }
+    char *b64 = hv_base64(buf, got);
+    free(buf);
+    HvJson x;
+    hv_json_init(&x);
+    ShJsonWriter *w = &x.w;
+    sh_json_write_object_start(w);
+    sh_json_write_kv_bool(w, "ok", true);
+    sh_json_write_kv_string(w, "job", j->id);
+    sh_json_write_kv_string(w, "stream", STREAM_NAME[k]);
+    sh_json_write_kv_int(w, "offset", (int64_t)off);
+    sh_json_write_kv_int(w, "next", (int64_t)(off + got));
+    sh_json_write_kv_string(w, "data", b64);
+    sh_json_write_kv_int(w, "bytes", (int64_t)size);
+    sh_json_write_kv_int(w, "truncated", (int64_t)out_trunc(j, k));
+    sh_json_write_kv_bool(w, "complete", JS_TERMINAL(j->state) || (j->sp[k] && hv_spool_ended(j->sp[k])));
+    sh_json_write_kv_string(w, "state", JS_NAME[j->state]);
+    sh_json_write_object_end(w);
+    free(b64);
+    respond(res, 200, hv_json_take(&x));
 }
 
 /* POST /v1/jobs/{j}/cancel: records intent; the outcome is the job's
@@ -2186,6 +2398,16 @@ static Job *job_load(const char *dir, const char *name)
     if (is_int(sh_json_get(v, "signal"), &x)) j->signal_no = (int)x, j->has_signal = 1;
     const ShJsonValue *rec = sh_json_get(v, "recovered");
     j->recovered = rec && sh_json_type(rec) == SH_JSON_BOOL && rec->u.bool_val;
+    const char *stp = hv_json_str(v, "stopping");
+    for (int k = JS_CANCELLED; stp && k <= JS_OUTPUT_LIMITED; k++)
+        if (!strcmp(stp, JS_NAME[k])) j->forced = k;
+    const ShJsonValue *outv = sh_json_get(v, "output");
+    for (int k = 0; k < 2; k++) {
+        const ShJsonValue *sv = outv ? sh_json_get(outv, STREAM_NAME[k]) : NULL;
+        int64_t b = 0;
+        if (sv && is_int(sh_json_get(sv, "bytes"), &b) && b >= 0) j->out_bytes[k] = (uint64_t)b;
+        if (sv && is_int(sh_json_get(sv, "truncated"), &b) && b >= 0) j->out_trunc[k] = (uint64_t)b;
+    }
     j->admitted_at = sh_json_as_double(sh_json_get(v, "admitted_at"), 0);
     j->started_at = sh_json_as_double(sh_json_get(v, "started_at"), 0);
     j->ended_at = sh_json_as_double(sh_json_get(v, "ended_at"), 0);
@@ -2226,6 +2448,17 @@ static Job *job_load(const char *dir, const char *name)
  * find); then a complete result.json on its out drive means it finished. */
 static void job_recover_live(Job *j)
 {
+    /* What reached the spools before the runner stopped is the output. */
+    static const int lims[2] = {HV_LIM_STDOUT_BYTES, HV_LIM_STDERR_BYTES};
+    for (int k = 0; k < 2; k++) {
+        char p[700];
+        struct stat sb;
+        snprintf(p, sizeof p, "%s/%s", j->dir, STREAM_NAME[k]);
+        if (lstat(p, &sb) == 0 && S_ISREG(sb.st_mode)) {
+            uint64_t n = (uint64_t)sb.st_size, cap = (uint64_t)j->lim[lims[k]];
+            j->out_bytes[k] = n < cap ? n : cap;
+        }
+    }
     int gone = 1;
     if (j->vm_record) {
         SHArena *a = NULL;
@@ -2262,7 +2495,12 @@ static void job_recover_live(Job *j)
         hv_err_clear(&e);
         hv_manager_slot_free(J.m, j->slot);
     }
-    if (st >= 0) {
+    if (j->forced >= 0) {
+        /* A stop was recorded first: it is the outcome, whatever the guest
+         * reported after it. */
+        j->state = j->forced;
+        j->recovered = 1;
+    } else if (st >= 0) {
         j->state = st;
         j->recovered = 1;
     } else {
@@ -2324,9 +2562,10 @@ int hv_jobs_recover(int *jobs_ended)
         }
         if (!JS_TERMINAL(j->state)) {
             if (j->state == JS_ADMITTED) {
-                /* J2, never started: no VM was ever started. */
-                j->state = JS_ABORTED;
-                snprintf(j->reason, sizeof j->reason, "runner_restarted");
+                /* J2, never started: no VM was ever started. A cancel
+                 * recorded before the restart is its outcome. */
+                j->state = j->forced == JS_CANCELLED ? JS_CANCELLED : JS_ABORTED;
+                if (j->state == JS_ABORTED) snprintf(j->reason, sizeof j->reason, "runner_restarted");
                 j->ended_at = hv_wall();
             } else {
                 job_recover_live(j);
@@ -2403,8 +2642,11 @@ void hv_jobs_shutdown(void)
         }
         if (j->vm_started) hv_priv_remove(j->vm);
         j->vm_started = 0;
-        j->state = JS_ABORTED;
-        snprintf(j->reason, sizeof j->reason, "runner_shutdown");
+        job_streams_end(j);
+        /* A stop recorded before the shutdown is the outcome; otherwise
+         * the shutdown ended it. */
+        j->state = j->forced >= 0 ? j->forced : JS_ABORTED;
+        if (j->state == JS_ABORTED) snprintf(j->reason, sizeof j->reason, "runner_shutdown");
         j->ended_at = hv_wall();
         if (!j->fenced) j->slot = -1;
         job_write(j);
@@ -2450,6 +2692,7 @@ int hv_jobs_register(KlHttpServer *s)
     rc |= kl_http_server_route(s, "GET", "/v1/operations/:op", h_operation, NULL, NULL);
     rc |= kl_http_server_route(s, "POST", "/v1/jobs", h_jobs, max, buf);
     rc |= kl_http_server_route(s, "GET", "/v1/jobs/:id", h_job_get, NULL, NULL);
+    rc |= kl_http_server_route(s, "GET", "/v1/jobs/:id/output/:stream", h_job_output, NULL, NULL);
     rc |= kl_http_server_route(s, "POST", "/v1/jobs/:id/cancel", h_job_cancel, max, buf);
     rc |= kl_http_server_route(s, "DELETE", "/v1/jobs/:id", h_job_delete, max, buf);
     return rc;
