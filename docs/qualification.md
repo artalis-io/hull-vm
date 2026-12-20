@@ -1450,3 +1450,27 @@ candidate's own suite, before the merge (`7bdab5d`).
 | Installed CLI | `5a6193e4…` | `47d5a9ee…` |
 | KVM suite (every hook, development Hull v0.30.3 built on the host) | **85 passed, 0 failed**, 0 not applicable | **85 passed, 0 failed**, 0 not applicable |
 | Syscall denials since the install | journal 0, kernel 0 | journal 0, kernel 0 |
+
+## `hull-vm-jobs/1` job output (#39, `175da65`)
+
+The third guest-jobs change ([docs/jobs.md](jobs.md) "Output"): a job's stdout and stderr
+come in on guest-initiated ports 1101 and 1102. Each stream is kept in a spool with its own cap,
+the first recorded stop wins, and `GET /v1/jobs/{j}/output/{stream}` reads by offset. Jobs
+still run on the process backend only, so the process suite covers the output paths. This run
+checks that the shared runner paths they touch (the job step's streams, `hv_base64`, the job
+manager's stop and cleanup) leave the installed KVM configuration working.
+[Run 50667268484](https://github.com/artalis-io/hull-vm/actions/runs/50667268484) qualified the
+attested candidate from `refs/heads/jobs-streams` (release run 50664762761), with the
+candidate's own suite, before the merge (`dcc2f63`).
+
+| | x86-64 (core-1) | ARM64 (spark-3eb0) |
+|---|---|---|
+| Version | `0.5.0-dev.175da65` | `0.5.0-dev.175da65` |
+| Attestation | `release.yml`, `refs/heads/jobs-streams` | `release.yml`, `refs/heads/jobs-streams` |
+| Bundle | `e1be2292eb9b208644b0f97ddc3ba53ca06b4841b70defb5e8395e214b151024` | `86455f328f365360a82c8666242d83fefd04c197a1035a57c0641d80a9e2ff7f` |
+| `install.sh`, `SHA256SUMS` | `91d9f949…`, `0d08cdf3…` | `91d9f949…`, `0d08cdf3…` |
+| Installed files = bundle | 11 of 11 | 11 of 11 |
+| Installed runner | `1e75eb33…` | `42881ffe…` |
+| Installed CLI | `5a6193e4…` | `47d5a9ee…` |
+| KVM suite (every hook, development Hull v0.30.3 built on the host) | **85 passed, 0 failed**, 0 not applicable | **85 passed, 0 failed**, 0 not applicable |
+| Syscall denials since the install | journal 0, kernel 0 | journal 0, kernel 0 |
