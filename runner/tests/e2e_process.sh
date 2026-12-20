@@ -380,6 +380,8 @@ cat > "$W/jobhull" <<EOF
 #!/bin/sh
 echo start >> "$W/job-starts"
 [ -f "$W/job-slow" ] && sleep 30
+# A test's own job body instead of Hull (the output tests).
+if [ -f "$W/job-script" ]; then . "$W/job-script"; exit 0; fi
 exec "$HULL" "\$@"
 EOF
 chmod 755 "$W/jobhull"
@@ -444,7 +446,12 @@ r=$(japi -d "$(jobreq $JA_OP "$JIN" build "$L")" http://x/v1/jobs)
 wait_job "$JA"
 [ "$(jq -r .state "$W/job.json")" = exited ] && [ "$(jq -r .exit_code "$W/job.json")" = 0 ] && [ "$(jq -r .recovered "$W/job.json")" = false ] \
     && ok "jobs: hull test . exited 0" || bad "jobs: job A" "$(cat "$W/job.json")"
-grep -q 'tests passed' "$W/state/jobs/$JA/console.log" && ok "jobs: its output reached the job's log" || bad "jobs: job A output" "$(tail -3 "$W/state/jobs/$JA/console.log")"
+jout() {  # jout ID STREAM [OFFSET] [MAX] -> the output route's json
+    japi "http://x/v1/jobs/$1/output/$2?offset=${3:-0}&max=${4:-262144}"
+}
+b64d() { if base64 --help 2>&1 | grep -q -- '-d'; then base64 -d; else base64 -D; fi; }
+{ jout "$JA" stdout | jq -r .data | b64d; jout "$JA" stderr | jq -r .data | b64d; } | grep -q 'tests passed' \
+    && ok "jobs: its output arrives on its streams" || bad "jobs: job A output" "$(jout "$JA" stdout)"
 [ ! -e "$W/state/jobs/$JA/drives" ] && ok "jobs: its drives are gone once it ended" || bad "jobs: drives left" "$(ls "$W/state/jobs/$JA")"
 [ "$(stat -c %a "$W/state/jobs/$JA/job.json" 2>/dev/null || stat -f %Lp "$W/state/jobs/$JA/job.json")" = 600 ] \
     && ok "jobs: the journal is private" || bad "jobs: journal mode"
@@ -508,6 +515,116 @@ r=$(japi -X DELETE -d '{"protocol":"hull-vm-jobs/1","op":"e2e-job-delete-00003"}
 [ "$(echo "$r" | jq -r .state)" = cancelled ] && [ "$(echo "$r" | jq -r .cleanup.vm)" = reaped ] \
     && ok "jobs: DELETE of a running job cancels it and returns once it is cleaned" || bad "jobs: delete running" "$r"
 
+
+echo "== hull-vm-jobs/1: job output (caps, offsets, races)"
+rm -f "$W/job-slow"           # the jobs here run at their own pace
+# Each stream has its own cap. A job body (job-script) writes exact sizes.
+OL='{"wall_ms":300000,"stdout_bytes":1000,"stderr_bytes":500}'
+OIN=$(jinput e2e-job-input-out-001 "$W/jfx" "$OL")
+ojob() {  # ojob OP SCRIPT -> job id; waits for the end
+    printf '%s\n' "$2" > "$W/job-script"
+    local id
+    id=$(japi -d "$(jobreq "$1" "$OIN" test "$OL")" http://x/v1/jobs | jq -r '.job // empty')
+    wait_job "$id"
+    rm -f "$W/job-script"
+    echo "$id"
+}
+ended_once() {  # ended_once ID: one J5 and at most one cleanup in the runner's log
+    [ "$(grep -c "\"a job ended\".*\"job\":\"$1\"" "$W/runner.out")" = 1 ] \
+        && [ "$(grep -c "\"a job was cleaned up\".*\"job\":\"$1\"" "$W/runner.out")" -le 1 ]
+}
+
+# Exactly at the caps: everything kept, the job's own outcome.
+JO1=$(ojob e2e-job-out-exact-001 'head -c 1000 /dev/zero | tr "\0" a; head -c 500 /dev/zero | tr "\0" b >&2; exit 0')
+[ "$(jq -r .state "$W/job.json")" = exited ] && [ "$(jq -c .output "$W/job.json")" = '{"stdout":{"bytes":1000,"truncated":0},"stderr":{"bytes":500,"truncated":0}}' ] \
+    && ok "output: exactly at both caps: all kept, exited" || bad "output: exact" "$(cat "$W/job.json")"
+r=$(jout "$JO1" stdout)
+[ "$(echo "$r" | jq -r .data | b64d | tr -d a | wc -c | tr -d ' ')" = 0 ] && [ "$(echo "$r" | jq -r '.next, .complete' | tr '\n' ' ')" = "1000 true " ] \
+    && ok "output: read after the job ended, with no reader attached while it ran: all 1000 bytes" || bad "output: exact read" "$(echo "$r" | jq -c 'del(.data)')"
+
+# One byte over the stdout cap: the cap kept, the job stopped, output_limited.
+JO2=$(ojob e2e-job-out-over-0001 'head -c 1001 /dev/zero | tr "\0" a; exit 0')
+[ "$(jq -r .state "$W/job.json")" = output_limited ] && [ "$(jq -r .reason "$W/job.json")" = stdout_bytes ] \
+    && [ "$(jq -r .output.stdout.bytes "$W/job.json")" = 1000 ] && [ "$(jq -r '.output.stdout.truncated >= 1' "$W/job.json")" = true ] \
+    && [ "$(jq -r .exit_code "$W/job.json")" = null ] \
+    && ok "output: one byte over stdout_bytes: output_limited, 1000 kept, the rest counted" || bad "output: over" "$(cat "$W/job.json")"
+[ "$(jout "$JO2" stdout | jq -r .data | b64d | wc -c | tr -d ' ')" = 1000 ] && ok "output: exactly the cap is retained" || bad "output: over read"
+ended_once "$JO2" && ok "output: one J5" || bad "output: J5 count" "$(grep "$JO2" "$W/runner.out")"
+r=$(japi -X DELETE -d '{"protocol":"hull-vm-jobs/1","op":"e2e-job-out-delete-01"}' "http://x/v1/jobs/$JO2")
+r2=$(japi "http://x/v1/jobs/$JO2")
+[ "$(echo "$r" | jq -r .state)" = output_limited ] && [ "$(echo "$r2" | jq -r '.state, .reason, .cleaned_up' | tr '\n' ' ')" = "output_limited stdout_bytes true " ] \
+    && [ "$(echo "$r2" | jq -r .output.stdout.bytes)" = 1000 ] \
+    && ok "output: output_limited is kept through cleanup" || bad "output: after cleanup" "$r2"
+[ "$(jout "$JO2" stdout | jq -r .reason)" = cursor_expired ] && ok "output: after cleanup the output is gone: cursor_expired" || bad "output: read cleaned" "$(jout "$JO2" stdout)"
+japi -X DELETE -d '{"protocol":"hull-vm-jobs/1","op":"e2e-job-out-delete-02"}' "http://x/v1/jobs/$JO2" >/dev/null
+ended_once "$JO2" && ok "output: one cleanup, however many deletes" || bad "output: cleanup count" "$(grep "$JO2" "$W/runner.out")"
+
+# Over the stderr cap while the job would go on: stopped at once, stderr's reason.
+t0=$(date +%s)
+JO3=$(ojob e2e-job-out-err-00001 'echo fine; head -c 2000 /dev/zero | tr "\0" b >&2; sleep 30; exit 0')
+[ "$(jq -r '.state, .reason' "$W/job.json" | tr '\n' ' ')" = "output_limited stderr_bytes " ] && [ $(( $(date +%s) - t0 )) -lt 20 ] \
+    && [ "$(jq -r .output.stdout.bytes "$W/job.json")" = 5 ] && [ "$(jq -r .output.stderr.bytes "$W/job.json")" = 500 ] \
+    && ok "output: over stderr_bytes: stopped without waiting, the other stream intact" || bad "output: stderr over" "$(cat "$W/job.json")"
+pgrep -f "$W/jobhull" >/dev/null && bad "output: nothing left running" "$(pgrep -fl "$W/jobhull")" || ok "output: nothing left running"
+
+# A reader that keeps resuming from `next` while the job writes in pieces:
+# the concatenation is the output, with no gap and nothing twice.
+BIG='{"wall_ms":300000,"stdout_bytes":100000,"stderr_bytes":500}'
+BIN=$(jinput e2e-job-input-out-002 "$W/jfx" "$BIG")
+printf '%s\n' 'i=0; while [ $i -lt 20 ]; do seq $((i*100+1)) $((i*100+100)); i=$((i+1)); sleep 0.05; done; exit 0' > "$W/job-script"
+JO4=$(japi -d "$(jobreq e2e-job-out-resume-01 "$BIN" test "$BIG")" http://x/v1/jobs | jq -r '.job // empty')
+: > "$W/got"; off=0; reads=0; done=""
+for _ in $(seq 600); do
+    r=$(jout "$JO4" stdout "$off" 333)
+    [ "$(echo "$r" | jq -r .ok)" = true ] || { sleep 0.05; continue; }
+    echo "$r" | jq -r .data | b64d >> "$W/got"
+    [ "$(echo "$r" | jq -r .offset)" = "$off" ] || { bad "output: resume offset" "$r"; break; }
+    off=$(echo "$r" | jq -r .next); reads=$((reads+1))
+    [ "$(echo "$r" | jq -r .complete)" = true ] && [ "$off" = "$(echo "$r" | jq -r .bytes)" ] && { done=1; break; }
+    sleep 0.02
+done
+rm -f "$W/job-script"
+seq 1 2000 > "$W/want"
+[ -n "$done" ] && cmp -s "$W/got" "$W/want" && [ "$reads" -gt 2 ] \
+    && ok "output: resuming at each next returns all of it, no gap or duplicate ($reads reads)" || bad "output: resume" "reads=$reads off=$off $(wc -c < "$W/got")"
+r=$(jout "$JO4" stdout 8000 100)
+[ "$(echo "$r" | jq -r .data | b64d)" = "$(tail -c +8001 "$W/want" | head -c 100)" ] && ok "output: a reconnect at an earlier offset returns the same bytes" || bad "output: reread" "$r"
+r=$(jout "$JO4" stdout 99999)
+[ "$(echo "$r" | jq -r .reason)" = bad_offset ] && ok "output: an offset past what was kept: bad_offset (no gaps)" || bad "output: bad offset" "$r"
+r=$(japi "http://x/v1/jobs/$JO4/output/stdout?offset=1&offset=2")
+[ "$(echo "$r" | jq -r .reason)" = bad_query ] && ok "output: a malformed query: bad_query" || bad "output: bad query" "$r"
+r=$(japi "http://x/v1/jobs/$JO4/output/console")
+[ "$(echo "$r" | jq -r .reason)" = not_found ] && ok "output: only stdout and stderr" || bad "output: stream name" "$r"
+
+# Races: the first stop recorded is the outcome.
+# A cancel first: cancelled, nothing truncated.
+printf '%s\n' 'sleep 30; exit 0' > "$W/job-script"
+JO5=$(japi -d "$(jobreq e2e-job-out-cancel-01 "$OIN" test "$OL")" http://x/v1/jobs | jq -r '.job // empty')
+wait_state "$JO5" running
+japi -d '{"protocol":"hull-vm-jobs/1","op":"e2e-job-out-cancel-c1"}' "http://x/v1/jobs/$JO5/cancel" >/dev/null
+wait_job "$JO5"; rm -f "$W/job-script"
+[ "$(jq -r '.state, .reason' "$W/job.json" | tr '\n' ' ')" = "cancelled cancelled " ] && ended_once "$JO5" \
+    && ok "races: cancel first: cancelled, one J5" || bad "races: cancel" "$(cat "$W/job.json")"
+# The output limit first, then a cancel and the deadline: still output_limited.
+printf '%s\n' 'head -c 5000 /dev/zero | tr "\0" a; sleep 30; exit 0' > "$W/job-script"
+JO6=$(japi -d "$(jobreq e2e-job-out-race-0001 "$OIN" test "$OL")" http://x/v1/jobs | jq -r '.job // empty')
+for _ in $(seq 100); do [ "$(japi "http://x/v1/jobs/$JO6" | jq -r .output.stdout.truncated)" != 0 ] && break; sleep 0.05; done
+japi -d '{"protocol":"hull-vm-jobs/1","op":"e2e-job-out-race-c001"}' "http://x/v1/jobs/$JO6/cancel" >/dev/null
+wait_job "$JO6"; rm -f "$W/job-script"
+r1=$(jq -c '{state,reason,exit_code,output}' "$W/job.json")
+sleep 0.5
+r2=$(japi "http://x/v1/jobs/$JO6" | jq -c '{state,reason,exit_code,output}')
+[ "$(jq -r '.state, .reason' "$W/job.json" | tr '\n' ' ')" = "output_limited stdout_bytes " ] && [ "$r1" = "$r2" ] && ended_once "$JO6" \
+    && ok "races: output limit, then cancel: output_limited, stable, one J5" || bad "races: limit then cancel" "$r1 / $r2"
+# The guest exits with a byte over the cap still in flight: output_limited, not exited.
+JO7=$(ojob e2e-job-out-exit-0001 'head -c 1001 /dev/zero | tr "\0" a; exit 0')
+[ "$(jq -r .state "$W/job.json")" = output_limited ] && ended_once "$JO7" \
+    && ok "races: exit with the excess still unread: output_limited" || bad "races: exit vs limit" "$(cat "$W/job.json")"
+grep -q '"stopping":null' "$W/state/jobs/$JO1/job.json" && grep -q '"stopping":"output_limited"' "$W/state/jobs/$JO7/job.json" \
+    && ok "races: the recorded stop is in the journal" || bad "races: journal stopping" "$(cat "$W/state/jobs/$JO7/job.json")"
+
+touch "$W/job-slow"           # (a) below needs a job still working
+
 echo "== hull-vm-jobs/1: the crash window (J4 to J5)"
 # (a) The guest is still working when the runner dies: aborted, its VMM reaped,
 # and a retry with the same op returns the same job without a second start.
@@ -542,12 +659,14 @@ JR=$(japi -d "$(jobreq $JR_OP "$JIN3" test "$L")" http://x/v1/jobs | jq -r '.job
 for _ in $(seq 100); do [ -n "$(find "$W/state/jobs/$JR/drives" -name result.json 2>/dev/null)" ] && break; sleep 0.1; done
 [ -n "$(find "$W/state/jobs/$JR/drives" -name result.json 2>/dev/null)" ] && [ "$(japi "http://x/v1/jobs/$JR" | jq -r .state)" = running ] \
     && ok "jobs: (b) the guest wrote its result; the job is not yet recorded" || bad "jobs: crash b setup" "$(japi "http://x/v1/jobs/$JR")"
+r=$(japi -d '{"protocol":"hull-vm-jobs/1","op":"e2e-job-crash-b-cncl"}' "http://x/v1/jobs/$JR/cancel")
+[ "$(echo "$r" | jq -r .ok)" = true ] && ok "races: a cancel after the guest exited is accepted" || bad "races: late cancel" "$r"
 starts=$(wc -l < "$W/job-starts" | tr -d ' ')
 kill -9 "$RPID"; wait "$RPID" 2>/dev/null; RPID=""
 start_runner
 r=$(japi "http://x/v1/jobs/$JR")
 [ "$(echo "$r" | jq -r .state)" = exited ] && [ "$(echo "$r" | jq -r .exit_code)" = 0 ] && [ "$(echo "$r" | jq -r .recovered)" = true ] \
-    && ok "jobs: (b) the outcome is established from its result: exited 0, recovered true" || bad "jobs: crash b" "$r"
+    && ok "jobs: (b) the outcome is established from its result: exited 0, recovered true (a cancel after the exit changed nothing)" || bad "jobs: crash b" "$r"
 r=$(japi -d "$(jobreq $JR_OP "$JIN3" test "$L")" http://x/v1/jobs)
 [ "$(echo "$r" | jq -r .job)" = "$JR" ] && [ "$(wc -l < "$W/job-starts" | tr -d ' ')" = "$starts" ] \
     && ok "jobs: (b) the same op returns the same job; no second VMM" || bad "jobs: crash b retry" "$r"

@@ -10,12 +10,12 @@ reference for what the runner implements. The routes sit beside `/v1/runs`, whic
 - operation records with replay, conflict and recovery from a crash before admission;
 - inputs, with every check that runs before staging;
 - jobs on the process backend: admission, the J2–J5 journal and its recovery, the deadline,
-  cancel, and delete with a cleanup receipt (below).
+  cancel, and delete with a cleanup receipt (below);
+- stdout and stderr as two capped streams, read by byte offset (below, "Output").
 
 Not yet:
-- stdout and stderr as separate streams, events with cursors, exports and
-  `GET /v1/jobs/{j}/artifacts/{name}`. Until then a job's output goes to its console log
-  (`state/jobs/<id>/console.log`, capped by `max_log_mib`) and `artifacts` is empty;
+- events with cursors, exports and `GET /v1/jobs/{j}/artifacts/{name}`. Until then
+  `artifacts` is empty;
 - the guest init's job mode (phase C). Until the signed images have it, hosts that boot real
   guests (KVM, VZ) refuse `POST /v1/jobs` with `unsupported_profile`, and capabilities say
   `"jobs": false` on the profile.
@@ -231,18 +231,32 @@ runner.
 - `cancelled`;
 - `timed_out` (`reason: wall_ms`): the deadline runs from J4 whether or not a client is
   connected;
+- `output_limited` (`reason: stdout_bytes` or `stderr_bytes`): a stream passed its cap
+  (below, "Output");
 - `aborted`, with a `reason`: `runner_restarted`, `runner_shutdown`, `no_result` (the guest
   wrote no complete report), `guest_setup_failed`, or a setup failure on the host;
 - `unknown` (`reason: vmm_not_confirmed_gone`), with its slot fenced: never reused until the VMM
   is confirmed gone.
 
-`output_limited` arrives with the output streams.
+**Which outcome wins.** Three things stop a job from the host: a cancel, the deadline, and
+the first byte over an output cap. The runner records exactly one stop, the first on its
+event loop, and journals it at once (`stopping`). Whatever follows changes nothing: a later
+cancel, a later deadline, the guest's own exit status. If the guest exits before any stop:
+- the runner first reads what the guest left in its streams; a byte over a cap there makes
+  the outcome `output_limited` (the guest wrote it before it exited);
+- otherwise the outcome is the guest's, from `result.json`;
+- a cancel that arrives after the guest exited changes nothing.
+
+J5 is written once. Cleanup runs once, however many deletes or expiries reach it, and keeps
+the outcome: a cleaned job still reports it. A restart after a stop was journaled, but before
+J5, ends the job with that stop (`recovered: true`) once its VMM is confirmed gone.
 
 The exit status comes from `result.json`, which the guest writes atomically as its last act.
 It is extracted from the job's drive as the job's slot uid, under a 64 KiB cap, and parsed by
 the parse worker, never as root. It is the guest's own report, as untrusted as any guest output.
 
-When a job ends, its VMM, slot and drives are released. Its journal and console log stay until
+When a job ends, its VMM, slot and drives are released. Its journal, output and console log
+stay until
 the job is deleted, or for one hour (`retention.job_s`), when it is cleaned automatically
 (`reason: expired`). An input expires one hour after its last job ends.
 
@@ -250,7 +264,8 @@ the job is deleted, or for one hour (`retention.job_s`), when it is cleaned auto
 
 At startup, before the API serves, every job a previous runner left is ended. None is launched
 again:
-- `admitted` (J2, never started): `aborted`, `runner_restarted`;
+- `admitted` (J2, never started): `aborted`, `runner_restarted` (or `cancelled`, if a cancel
+  was journaled first);
 - `starting` or `running` (J3 or J4): the VMM is reaped by its recorded pid and start time
   (the startup sweep has already ended every VMM it could find). If that cannot be confirmed,
   the job is `unknown` and its slot fenced. Otherwise the runner looks for `result.json` on the
@@ -265,11 +280,51 @@ the startup sweep removes jails. So on KVM a job that wrote its result before th
 reported `aborted`, not `recovered`. Keeping the out drive through recovery is part of phase C.
 The process backend keeps its drives, and both variants are tested there.
 
+### Output
+
+The guest's program runs with stdin empty and its stdout and stderr on two guest-initiated
+streams, to host ports 1101 and 1102 (the guest contract, docs/architecture.md). The bytes are
+raw. The runner counts and stores them but never parses them. Each stream goes to its own
+spool, `state/jobs/<id>/stdout` and `stderr` (0600, owned by the runner).
+
+**Caps.** Each stream has its own cap, `stdout_bytes` and `stderr_bytes`. They are not shared.
+- A stream that reaches its cap exactly keeps all of it.
+- The first byte past the cap is not kept, and nor is anything after it. The job is stopped
+  (`output_limited`, `reason` naming the stream) and killed. The rest of the stream is read
+  to its end and only counted, so the guest never blocks while it is being stopped.
+- `truncated` counts the bytes received past the cap before the stream closed. It is at least
+  1 when the cap was passed. It is a lower bound of what the program tried to write.
+
+**No reader needed.** The runner reads both streams on its event loop as fast as they arrive,
+whether or not a client is reading. Its buffering is one fixed 16 KiB read buffer, and what a
+client has not read is the spool, never more than the cap. A slow or absent client never holds
+a job up: the job reaches its terminal state on its own.
+
+**Reading by offset.** `GET /v1/jobs/{j}/output/{stdout|stderr}?offset=N&max=M` returns
+`{ok, job, stream, offset, next, data, bytes, truncated, complete, state}`:
+- `data`: base64 of the kept bytes from `offset`, at most `max` of them (default 64 KiB, at
+  most 256 KiB);
+- `next`: the offset to resume from (`offset` plus the bytes returned);
+- `bytes`: how many bytes the stream has kept so far;
+- `complete`: nothing more will be kept (the stream closed, or the job ended).
+
+A spool only grows, and it stays until the job is cleaned up. So a client that resumes at the
+`next` it was given gets the following bytes, with no gap and nothing twice, however late it
+comes back. Reading an earlier offset again returns the same bytes. An offset past `bytes` is
+refused (`bad_offset`), so a gap cannot be asked for. After cleanup the output is gone:
+`cursor_expired`.
+
+`GET /v1/jobs/{j}` reports both streams as `output: {stdout: {bytes, truncated}, stderr: {…}}`.
+The job's journal keeps the same counts from J5 on.
+
+This route is an addition to the contract. The events (next change) will carry the same bytes,
+with the same per-stream offsets.
+
 ### Other routes
 
 - `GET /v1/jobs/{j}`: `{ok, job, op, state, terminal, profile, input, program, argv, env,
   limits, mandatory, exports, enforcement, reason, exit_code, signal, recovered, admitted_at,
-  started_at, ended_at, elapsed_ms?, artifacts, cleaned_up, cleanup?}`, or `404 not_found` for
+  started_at, ended_at, elapsed_ms?, output, artifacts, cleaned_up, cleanup?}`, or `404 not_found` for
   an unknown or foreign job.
 - `POST /v1/jobs/{j}/cancel`, body `{protocol, op}`: records intent and answers `202`
   (`cancel: requested`, or `already_terminal`). The outcome is the job's terminal state.
@@ -305,8 +360,23 @@ name two jobs.
   - one active job per user, cancel with no orphan, the deadline, and delete of a running job;
   - crash window (a) and (b), with `HULL_VM_TEST_JOB_HOLD_S` (dev only, refused in system mode)
     holding J5. In each, a retry with the same op returns the same job and no second VMM
-    starts.
-- `runner/tests/test_units.c` (`jobs.*`): the canonical form, limit names, enforcement by host
-  facts, admission's refusals, and the guest's reading of its command line.
+    starts. In (b), a cancel after the guest exited leaves the outcome `exited`.
+- `runner/tests/e2e_process.sh`, section "job output":
+  - exactly at both caps: everything kept, the job's own outcome, read after it ended with no
+    reader attached while it ran;
+  - one byte over stdout's cap: `output_limited`, exactly the cap kept, the rest counted; the
+    outcome kept through cleanup; `cursor_expired` after it;
+  - over stderr's cap while the job would go on: stopped at once, stdout intact, nothing left
+    running;
+  - a reader resuming at each `next` while the job writes in pieces gets the whole output with
+    no gap or duplicate; a re-read at an earlier offset returns the same bytes; `bad_offset`,
+    `bad_query`, an unknown stream;
+  - races: cancel first (`cancelled`); the output limit first, then a cancel (`output_limited`,
+    stable); the guest exiting with the excess still unread (`output_limited`). Each with one
+    J5 and at most one cleanup, counted in the runner's log.
+- `runner/tests/test_units.c` (`jobs.*`, `spool.*`): the canonical form, limit names,
+  enforcement by host facts, admission's refusals, the guest's reading of its command line,
+  and the spool's cap (exactly the cap, one byte over, far over, a writer still connected, an
+  existing file refused).
 - **Not covered by the process backend:** another uid. Dev mode serves a single uid, so that
   waits for the system-mode suites.

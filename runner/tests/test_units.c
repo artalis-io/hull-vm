@@ -10,6 +10,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include "utest.h"
@@ -791,6 +793,129 @@ UTEST(jobs, guest_spec_parses_only_the_profile_table)
     EXPECT_EQ(-1, hvj_parse("hullvm.job=test hullvm.env.LANG=C hullvm.env.LANG=D", &s));
     EXPECT_EQ(-1, hvj_parse("hullvm.job=test hullvm.env.TZ=0123456789012345678901234567890123", &s));
     EXPECT_EQ(-1, hvj_parse(NULL, &s));
+}
+
+/* ── job output spools (spool.c) ── */
+
+static int spool_client(const char *path)
+{
+    struct sockaddr_un a;
+    memset(&a, 0, sizeof a);
+    a.sun_family = AF_UNIX;
+    snprintf(a.sun_path, sizeof a.sun_path, "%s", path);
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd >= 0 && connect(fd, (struct sockaddr *)&a, sizeof a) != 0) {
+        close(fd);
+        fd = -1;
+    }
+    return fd;
+}
+
+static int spool_overs;
+static void spool_over(HvSpool *s, void *ud) { (void)s; (void)ud; spool_overs++; }
+
+/* Writes n bytes into a fresh spool of cap bytes, ends the stream (closing it
+ * if close_it), drains; returns the spool (the caller frees it). */
+static HvSpool *spool_run(KlEventCtx *ev, const char *dir, uint64_t cap, size_t n, int chunks, int close_it,
+                          int *client)
+{
+    char sock[200], file[200];
+    snprintf(sock, sizeof sock, "%s/s.sock", dir);
+    snprintf(file, sizeof file, "%s/out", dir);
+    unlink(file);
+    HvErr e = {0};
+    int lfd = hv_listen_unix(sock, 0, 0, 0, &e);
+    if (lfd < 0) return NULL;
+    HvSpool *s = hv_spool_new(ev, file, cap, lfd, spool_over, NULL);
+    int c = spool_client(sock);
+    char buf[100];
+    memset(buf, 'x', sizeof buf);
+    size_t each = n / (size_t)chunks, sent = 0;
+    for (int i = 0; i < chunks; i++) {
+        size_t m = i == chunks - 1 ? n - sent : each;
+        if (write(c, buf, m) != (ssize_t)m) break;
+        sent += m;
+    }
+    if (close_it) close(c);
+    else *client = c;
+    hv_spool_drain(s);
+    return s;
+}
+
+UTEST(spool, the_cap_is_exact)
+{
+    char dir[] = "/tmp/hv-spool-XXXXXX";
+    ASSERT_TRUE(mkdtemp(dir) != NULL);
+    KlEventCtx ev;
+    KlAllocator al = kl_allocator_default();
+    ASSERT_EQ(0, kl_event_ctx_init(&ev, &al));
+    char file[200];
+    snprintf(file, sizeof file, "%s/out", dir);
+    struct stat sb;
+
+    /* Exactly the cap, in pieces: all of it kept, not over. */
+    spool_overs = 0;
+    HvSpool *s = spool_run(&ev, dir, 64, 64, 3, 1, NULL);
+    ASSERT_TRUE(s != NULL);
+    EXPECT_EQ(64u, hv_spool_size(s));
+    EXPECT_EQ(0u, hv_spool_truncated(s));
+    EXPECT_EQ(0, hv_spool_over(s));
+    EXPECT_EQ(1, hv_spool_ended(s));
+    hv_spool_free(s);
+    EXPECT_EQ(0, stat(file, &sb));
+    EXPECT_EQ(64, (int)sb.st_size);
+    EXPECT_EQ(0, spool_overs);
+
+    /* One byte over: the cap kept, the byte not, over() once. */
+    s = spool_run(&ev, dir, 64, 65, 2, 1, NULL);
+    ASSERT_TRUE(s != NULL);
+    EXPECT_EQ(64u, hv_spool_size(s));
+    EXPECT_EQ(1u, hv_spool_truncated(s));
+    EXPECT_EQ(1, hv_spool_over(s));
+    hv_spool_free(s);
+    EXPECT_EQ(0, stat(file, &sb));
+    EXPECT_EQ(64, (int)sb.st_size);
+    EXPECT_EQ(1, spool_overs);
+
+    /* Far over, in many reads: still one over(), every dropped byte counted. */
+    spool_overs = 0;
+    s = spool_run(&ev, dir, 10, 1000, 10, 1, NULL);
+    ASSERT_TRUE(s != NULL);
+    EXPECT_EQ(10u, hv_spool_size(s));
+    EXPECT_EQ(990u, hv_spool_truncated(s));
+    EXPECT_EQ(1, spool_overs);
+    hv_spool_free(s);
+
+    /* A writer still connected: drain takes what is there and stops. */
+    int c = -1;
+    s = spool_run(&ev, dir, 64, 20, 1, 0, &c);
+    ASSERT_TRUE(s != NULL);
+    EXPECT_EQ(20u, hv_spool_size(s));
+    EXPECT_EQ(1, hv_spool_ended(s));
+    hv_spool_free(s);
+    if (c >= 0) close(c);
+
+    /* An existing file is never appended to or followed. */
+    char sock[200];
+    snprintf(sock, sizeof sock, "%s/s.sock", dir);
+    HvErr e = {0};
+    int lfd = hv_listen_unix(sock, 0, 0, 0, &e);
+    EXPECT_TRUE(hv_spool_new(&ev, file, 64, lfd, NULL, NULL) == NULL);
+    unlink(file);
+    unlink(sock);
+    kl_event_ctx_free(&ev);
+    rmdir(dir);
+}
+
+UTEST(util, base64)
+{
+    char *b;
+    b = hv_base64((const unsigned char *)"", 0);   EXPECT_STREQ("", b);         free(b);
+    b = hv_base64((const unsigned char *)"f", 1);  EXPECT_STREQ("Zg==", b);     free(b);
+    b = hv_base64((const unsigned char *)"fo", 2); EXPECT_STREQ("Zm8=", b);     free(b);
+    b = hv_base64((const unsigned char *)"foo", 3); EXPECT_STREQ("Zm9v", b);    free(b);
+    b = hv_base64((const unsigned char *)"foobar", 6); EXPECT_STREQ("Zm9vYmFy", b); free(b);
+    b = hv_base64((const unsigned char *)"\xff\x00\xfe", 3); EXPECT_STREQ("/wD+", b); free(b);
 }
 
 UTEST_MAIN();

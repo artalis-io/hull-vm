@@ -10,9 +10,11 @@
  *   build  hull-vm-build (guest/build/hull-vm-build.c, the steps the build guest runs) with
  *          SRC / OUT / HULL from the drives and the runner config.
  *   job    hull-vm-job (guest/build/hull-vm-job.c, the steps a job guest runs) the same
- *          way, with the guest command line in HV_JOB_ARGS.
+ *          way, with the guest command line in HV_JOB_ARGS. Its stdout and stderr
+ *          streams connect to the listeners stream_listen made (v.sock_<port> in
+ *          HV_JOB_STREAMS), as a guest's would to its vsock ports.
  *
- * Guest-initiated streams (the broker) are not produced: broker tests dial the
+ * The broker's guest-initiated streams are not produced: broker tests dial the
  * host listener directly.
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
@@ -195,7 +197,7 @@ static int p_start(const HvConfig *c, HvVm *vm, HvErr *e)
     hv_mkdirs(home + 5, 0700);
     const char *argv[16];
     const char *envp[8];
-    char srcv[800], outv[800], hullv[600], jobv[300];
+    char srcv[800], outv[800], hullv[600], jobv[300], strv[720];
     int build = !strcmp(vm->spec.kind, "build"), job = !strcmp(vm->spec.kind, "job");
     if (build || job) {
         char exe[512];
@@ -218,6 +220,9 @@ static int p_start(const HvConfig *c, HvVm *vm, HvErr *e)
         if (job) {
             snprintf(jobv, sizeof jobv, "HV_JOB_ARGS=%s", vm->spec.guest_args);
             envp[5] = jobv;            /* the job's own environment comes from its spec */
+            snprintf(strv, sizeof strv, "HV_JOB_STREAMS=%s", vm->be.root);
+            envp[6] = strv;
+            envp[7] = NULL;
         }
         snprintf(cwd, sizeof cwd, "%s", vm->be.root);
     } else {

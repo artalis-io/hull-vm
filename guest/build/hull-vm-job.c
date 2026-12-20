@@ -12,7 +12,10 @@
  *   1. copy SRC into OUT/work, the job's private copy (two jobs on one input
  *      never share anything writable);
  *   2. run `hull <test|build> .` in OUT/work with a fixed environment: no
- *      shell, no host environment, no inherited descriptor beyond the console;
+ *      shell, no host environment, stdin empty, and stdout and stderr on two
+ *      guest-initiated streams to the host (ports HVJ_STDOUT_PORT and
+ *      HVJ_STDERR_PORT), raw bytes with no framing: the runner spools and caps
+ *      them, and never parses them;
  *   3. write OUT/result.json atomically as the last act, so a complete one
  *      means the job finished (the runner's crash recovery relies on that).
  *
@@ -24,8 +27,9 @@
  *
  * Like hull-vm-build.c, it is C compiled into the guest init (the image has
  * no shell) and built standalone for the runner's test-only process backend
- * (cc -DHV_JOB_MAIN, which reads the command line from HV_JOB_ARGS), so both
- * run the same code. Runs as the guest's unprivileged uid.
+ * (cc -DHV_JOB_MAIN, which reads the command line from HV_JOB_ARGS and
+ * connects the two streams to the Unix sockets HV_JOB_STREAMS/v.sock_<port>),
+ * so both run the same code. Runs as the guest's unprivileged uid.
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
@@ -37,6 +41,8 @@
 #include <signal.h>
 
 #define HVJ_VALUE_MAX 32
+#define HVJ_STDOUT_PORT 1101               /* guest contract: docs/architecture.md */
+#define HVJ_STDERR_PORT 1102
 
 typedef struct {
     const char *sub;                       /* "test" | "build" */
@@ -122,7 +128,11 @@ static int hvj_failed(const char *out, const char *step)
     return 1;
 }
 
-static int hv_job_steps(const char *cmdline)
+/* Runs the job with its stdout on out_fd and its stderr on err_fd (the two
+ * streams; the caller has connected them, or -1 if it could not). Both are
+ * closed here once the program has them, so the host sees EOF when the
+ * program and everything it started are gone. */
+static int hv_job_steps(const char *cmdline, int out_fd, int err_fd)
 {
     const char *src = getenv("SRC"), *out = getenv("OUT"), *hull = getenv("HULL"), *home = getenv("HOME");
     if (!src || !out || !hull || !home) {
@@ -131,6 +141,7 @@ static int hv_job_steps(const char *cmdline)
     }
     HvJobSpec s;
     if (hvj_parse(cmdline, &s) != 0) return hvj_failed(out, "spec");
+    if (out_fd < 0 || err_fd < 0) return hvj_failed(out, "streams");
     char work[HVB_PATH];
     if (snprintf(work, sizeof work, "%s/work", out) >= (int)sizeof work) return hvj_failed(out, "workspace");
     umask(022);
@@ -141,6 +152,8 @@ static int hv_job_steps(const char *cmdline)
     pid_t pid = fork();
     if (pid < 0) return hvj_failed(out, "fork");
     if (pid == 0) {
+        int nul = open("/dev/null", O_RDONLY | O_CLOEXEC);
+        if (nul < 0 || dup2(nul, 0) < 0 || dup2(out_fd, 1) < 0 || dup2(err_fd, 2) < 0) _exit(126);
         if (chdir(work) != 0) _exit(126);
         char pathv[] = "PATH=/usr/local/bin:/usr/bin:/bin";
         char homev[HVB_PATH + 8], ev[3][HVJ_VALUE_MAX + 16];
@@ -164,6 +177,8 @@ static int hv_job_steps(const char *cmdline)
         fprintf(stderr, "hull-vm-job: exec %s: %s\n", hull, strerror(errno));
         _exit(127);
     }
+    close(out_fd);
+    close(err_fd);
     int status = 0;
     while (waitpid(pid, &status, 0) < 0) {
         if (errno != EINTR) return hvj_failed(out, "wait");
@@ -182,10 +197,33 @@ static int hv_job_steps(const char *cmdline)
 }
 
 #ifdef HV_JOB_MAIN
+#include <sys/socket.h>
+#include <sys/un.h>
+
+/* The process backend's stand-in for a guest-initiated vsock stream. */
+static int hvj_connect(const char *dir, unsigned port)
+{
+    struct sockaddr_un a;
+    memset(&a, 0, sizeof a);
+    a.sun_family = AF_UNIX;
+    if (!dir || snprintf(a.sun_path, sizeof a.sun_path, "%s/v.sock_%u", dir, port) >= (int)sizeof a.sun_path)
+        return -1;
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    if (connect(fd, (struct sockaddr *)&a, sizeof a) != 0) {
+        close(fd);
+        return -1;
+    }
+    (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+    return fd;
+}
+
 int main(void)
 {
     (void)hv_build_steps;              /* compiled in with the shared helpers */
-    return hv_job_steps(getenv("HV_JOB_ARGS"));
+    const char *dir = getenv("HV_JOB_STREAMS");
+    int o = hvj_connect(dir, HVJ_STDOUT_PORT), e = hvj_connect(dir, HVJ_STDERR_PORT);
+    return hv_job_steps(getenv("HV_JOB_ARGS"), o, e);
 }
 #endif
 
