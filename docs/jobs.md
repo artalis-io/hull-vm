@@ -11,11 +11,12 @@ reference for what the runner implements. The routes sit beside `/v1/runs`, whic
 - inputs, with every check that runs before staging;
 - jobs on the process backend: admission, the J2–J5 journal and its recovery, the deadline,
   cancel, and delete with a cleanup receipt (below);
-- stdout and stderr as two capped streams, read by byte offset (below, "Output").
+- stdout and stderr as two capped streams, read by byte offset (below, "Output");
+- events with cursors and long-poll (below, "Events").
 
 Not yet:
-- events with cursors, exports and `GET /v1/jobs/{j}/artifacts/{name}`. Until then
-  `artifacts` is empty;
+- exports and `GET /v1/jobs/{j}/artifacts/{name}`. Until then `artifacts` is empty and no job
+  enters `exporting`;
 - the guest init's job mode (phase C). Until the signed images have it, hosts that boot real
   guests (KVM, VZ) refuse `POST /v1/jobs` with `unsupported_profile`, and capabilities say
   `"jobs": false` on the profile.
@@ -317,14 +318,64 @@ refused (`bad_offset`), so a gap cannot be asked for. After cleanup the output i
 `GET /v1/jobs/{j}` reports both streams as `output: {stdout: {bytes, truncated}, stderr: {…}}`.
 The job's journal keeps the same counts from J5 on.
 
-This route is an addition to the contract. The events (next change) will carry the same bytes,
-with the same per-stream offsets.
+This route is an addition to the contract. The events carry the same bytes, with the same
+per-stream offsets.
+
+### Events
+
+`GET /v1/jobs/{j}/events?after=N&wait_ms=W` returns the events after `seq` N, in order:
+`{ok, job, events, next, more, state, final_seq}`.
+- `next`: the cursor to send as `after` next time (the last `seq` returned, or N if none).
+- `more`: there are events after `next` now that did not fit this reply (at most 512 events,
+  and at most 256 KiB of output).
+- `final_seq`: the `seq` of the end event once there is one, else `null`.
+
+Event types:
+
+```json
+{"seq": 1,  "t_ms": 0,    "type": "state",  "state": "admitted"}
+{"seq": 4,  "t_ms": 2215, "type": "output", "fd": 1, "offset": 8192, "data": "<base64>"}
+{"seq": 9,  "t_ms": 9800, "type": "end",    "outcome": "exited", "reason": null, "exit_code": 0,
+ "signal": null, "recovered": false, "truncated": {"stdout": 0, "stderr": 0}, "final_seq": 9}
+```
+
+- **Order:** `seq` starts at 1 and has no gaps. States come in order: `admitted`, `starting`,
+  `running`. A job that ends before it starts skips the later ones. The end is the last event
+  and there is exactly one. Every output event comes before it. `t_ms` counts from admission.
+- **Output:** every byte a stream kept is in exactly one output event, in order. `offset` is
+  the byte offset in that stream, the same one `/output/{stream}` uses. Bytes past a cap are
+  in no event. Across streams, `seq` is the order in which the host recorded the bytes, not
+  the order in which the guest wrote them. Output is collected into events every 100 ms while
+  the job runs, at most 64 KiB per event. So the number of events depends on the job's wall
+  time and caps, not on how it writes.
+- **The end** reports the outcome as `GET /v1/jobs/{j}` does, after J5 is written. **EOF is
+  never success:** only the end event, or a terminal state, says how a job ended.
+
+**Waiting.** With `wait_ms` (at most 30000) and no event after N yet, the reply waits. It
+returns as soon as there is a new event (output, a state, or the end), or when the wait is
+over, with `events: []`. A wait on a job that has ended returns at once. A client that
+disconnects changes nothing for the job. The runner holds at most 64 waits at a time. Past that
+a request is answered at once, as if `wait_ms` were 0.
+
+**Cursors.** Events are kept until the job is cleaned up. A cursor past the last event is
+refused (`bad_cursor`). After cleanup, every cursor gets `cursor_expired`, with `earliest: null`.
+
+**Storage and recovery.** The log is `state/jobs/<id>/events` (0600): one fixed 32-byte record
+per event. An output record names its range of the spool and holds no bytes. The runner keeps
+it open only while the job can still add events. After a restart, recovery keeps the events
+written before the crash. It turns output the spools kept but no event holds yet into events,
+then adds the end for the outcome recovery established. A record torn by the crash is dropped,
+so seqs stay dense.
+
+The end event's `reason`, `signal` and `recovered` fields and the `bad_cursor` refusal are
+additions to the contract's example.
 
 ### Other routes
 
 - `GET /v1/jobs/{j}`: `{ok, job, op, state, terminal, profile, input, program, argv, env,
   limits, mandatory, exports, enforcement, reason, exit_code, signal, recovered, admitted_at,
-  started_at, ended_at, elapsed_ms?, output, artifacts, cleaned_up, cleanup?}`, or `404 not_found` for
+  started_at, ended_at, elapsed_ms?, output, events, final_seq, artifacts, cleaned_up, cleanup?}`
+  (`events`: how many there are; `final_seq`: the end's seq, or `null`), or `404 not_found` for
   an unknown or foreign job.
 - `POST /v1/jobs/{j}/cancel`, body `{protocol, op}`: records intent and answers `202`
   (`cancel: requested`, or `already_terminal`). The outcome is the job's terminal state.
@@ -374,9 +425,22 @@ name two jobs.
   - races: cancel first (`cancelled`); the output limit first, then a cancel (`output_limited`,
     stable); the guest exiting with the excess still unread (`output_limited`). Each with one
     J5 and at most one cleanup, counted in the runner's log.
-- `runner/tests/test_units.c` (`jobs.*`, `spool.*`): the canonical form, limit names,
-  enforcement by host facts, admission's refusals, the guest's reading of its command line,
-  and the spool's cap (exactly the cap, one byte over, far over, a writer still connected, an
-  existing file refused).
+- `runner/tests/e2e_process.sh`, section "job events":
+  - a job that ended, read from 0: the states in order, its output, one end at `final_seq`;
+    seqs dense; offsets contiguous per stream; the output exactly what each stream kept;
+  - `final_seq` on `GET /v1/jobs/{j}`; a wait after the end returns at once; `bad_cursor`,
+    `bad_query`, and `cursor_expired` after cleanup;
+  - an `output_limited` end, with exactly the cap in its events;
+  - 600000 bytes over several replies, with no gap or duplicate and no event over 64 KiB;
+  - long-poll: a client that hangs up does not cancel the job; a wait with nothing new
+    returns empty when it is over; a waiting client gets output as it arrives, and is woken by
+    the end;
+  - crash windows (a) and (b): the events written before the crash stay, and recovery ends
+    them (`aborted` in (a); in (b), the output and `exited`, `recovered`).
+- `runner/tests/test_units.c` (`jobs.*`, `spool.*`, `evlog.*`): the canonical form, limit
+  names, enforcement by host facts, admission's refusals, the guest's reading of its command
+  line, the spool's cap (exactly the cap, one byte over, far over, a writer still connected, an
+  existing file refused), and the event log (dense seqs, a torn tail dropped, nothing after the
+  end, an existing file refused on create).
 - **Not covered by the process backend:** another uid. Dev mode serves a single uid, so that
   waits for the system-mode suites.

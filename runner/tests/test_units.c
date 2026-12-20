@@ -842,6 +842,62 @@ static HvSpool *spool_run(KlEventCtx *ev, const char *dir, uint64_t cap, size_t 
     return s;
 }
 
+UTEST(evlog, dense_seqs_and_a_torn_tail)
+{
+    char dir[] = "/tmp/hv-evlog-XXXXXX";
+    ASSERT_TRUE(mkdtemp(dir) != NULL);
+    char path[200];
+    snprintf(path, sizeof path, "%s/events", dir);
+    HvEvLog l;
+    ASSERT_EQ(0, hv_evlog_open(&l, path, 1));
+    ASSERT_EQ(-1, hv_evlog_open(&(HvEvLog){0}, path, 1));          /* never an existing file */
+    HvEvent st = {0, 5, 0, HV_EV_STATE, 2};
+    HvEvent o1 = {0, 10, 100, HV_EV_OUTPUT, 0};
+    HvEvent o2 = {100, 20, 50, HV_EV_OUTPUT, 0};
+    HvEvent e1 = {0, 30, 7, HV_EV_OUTPUT, 1};
+    ASSERT_EQ(0, hv_evlog_append(&l, &st));
+    ASSERT_EQ(0, hv_evlog_append(&l, &o1));
+    ASSERT_EQ(0, hv_evlog_append(&l, &o2));
+    ASSERT_EQ(0, hv_evlog_append(&l, &e1));
+    ASSERT_EQ(4u, l.n);
+    ASSERT_EQ(150u, (unsigned)l.emitted[0]);
+    ASSERT_EQ(7u, (unsigned)l.emitted[1]);
+    HvEvent got;
+    ASSERT_EQ(0, hv_evlog_get(&l, 3, &got));
+    ASSERT_EQ(100u, (unsigned)got.offset);
+    ASSERT_EQ(50u, got.len);
+    ASSERT_EQ(20u, got.t_ms);
+    ASSERT_EQ(HV_EV_OUTPUT, got.type);
+    ASSERT_EQ(-1, hv_evlog_get(&l, 0, &got));
+    ASSERT_EQ(-1, hv_evlog_get(&l, 5, &got));
+    hv_evlog_close(&l);
+    /* A crash mid-record: the tail goes, every seq before it stays. */
+    int fd = open(path, O_WRONLY | O_APPEND);
+    ASSERT_TRUE(fd >= 0);
+    ASSERT_EQ(11, (int)write(fd, "torn-record", 11));
+    close(fd);
+    ASSERT_EQ(0, hv_evlog_open(&l, path, 0));
+    ASSERT_EQ(4u, l.n);
+    ASSERT_EQ(150u, (unsigned)l.emitted[0]);
+    ASSERT_EQ(0, l.ended);
+    HvEvent end = {0, 40, 0, HV_EV_END, 3};
+    ASSERT_EQ(0, hv_evlog_append(&l, &end));
+    ASSERT_EQ(5u, l.n);
+    ASSERT_EQ(0, hv_evlog_get(&l, 5, &got));
+    ASSERT_EQ(HV_EV_END, got.type);
+    ASSERT_EQ(3, got.arg);
+    ASSERT_EQ(-1, hv_evlog_append(&l, &o1));                       /* nothing after the end */
+    hv_evlog_close(&l);
+    struct stat sb;
+    ASSERT_EQ(0, stat(path, &sb));
+    ASSERT_EQ(5 * 32, (int)sb.st_size);
+    ASSERT_EQ(0, hv_evlog_open(&l, path, 0));
+    ASSERT_EQ(1, l.ended);
+    hv_evlog_close(&l);
+    unlink(path);
+    rmdir(dir);
+}
+
 UTEST(spool, the_cap_is_exact)
 {
     char dir[] = "/tmp/hv-spool-XXXXXX";
