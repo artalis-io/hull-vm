@@ -393,9 +393,11 @@ jinput() {  # jinput OP DIR LIMITS -> input id
         http://x/v1/inputs | jq -r '.input // empty'
 }
 jobreq() {  # jobreq OP INPUT SUB LIMITS [EXTRA]
+    local extra='{}'
+    [ -n "${5:-}" ] && extra=$5
     jq -nc --arg op "$1" --arg in "$2" --arg sub "$3" --argjson l "$4" \
         "{protocol:\"hull-vm-jobs/1\",op:\$op,profile:\"hull-build-test-v1\",input:\$in,program:\"hull\",argv:[\$sub,\".\"],
-          env:{LANG:\"C.UTF-8\"},limits:\$l,mandatory:[\"wall_ms\"],on_output_limit:\"stop\",exports:[\"app\"]} + ${5:-{\}}"
+          env:{LANG:\"C.UTF-8\"},limits:\$l,mandatory:[\"wall_ms\"],on_output_limit:\"stop\",exports:[\"app\"]} + $extra"
 }
 wait_job() {  # wait_job ID -> final job json in $W/job.json
     for _ in $(seq 300); do
