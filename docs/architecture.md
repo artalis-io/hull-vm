@@ -141,7 +141,7 @@ same for every VMM:
 
 | Item | Contract |
 |---|---|
-| Boot args | From the core: `init=/sbin/hull-vm-init`, `hullvm.mode=run\|build`, `hullvm.port`, `hullvm.ingress`, `hullvm.egress`, `hullvm.control`, `hullvm.input`, `hullvm.test_exit_s`. From the driver: its console, root device and `hullvm.exit`. |
+| Boot args | From the core: `init=/sbin/hull-vm-init`, `hullvm.mode=run\|build\|job`, `hullvm.port`, `hullvm.ingress`, `hullvm.egress`, `hullvm.control`, `hullvm.input`, `hullvm.test_exit_s`; for a job, `hullvm.job=test\|build` and `hullvm.env.LANG\|LC_ALL\|TZ` (docs/jobs.md; the guest init's job mode is phase C). From the driver: its console, root device and `hullvm.exit`. |
 | Drives | By ext4 label, never by device name: run `pkg` (ro), `data`, `input` (ro); build `src` (ro), `out`. The root device is the driver's argument. |
 | Transport | AF_VSOCK in the guest: 80 ingress (host→guest), 1080 egress (guest→host), 7 control (host→guest). Linux exposes VZ virtio-vsock and Hyper-V `hv_sock` through the same AF_VSOCK API. |
 | Stop | "stop" from the host (CID 2) on the control port, or SIGINT/SIGTERM (the VMM's own stop, the fallback). The init sends SIGTERM to the app, waits 5 s, then SIGKILL. |

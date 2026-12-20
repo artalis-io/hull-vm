@@ -198,6 +198,11 @@ typedef struct {
      * staging that many seconds after its operation is recorded, so a crash
      * between J1 and J2 can be tested. Refused in system mode. 0 = off. */
     int test_input_hold_s;
+    /* Tests only, dev mode: HULL_VM_TEST_JOB_HOLD_S holds each job that many
+     * seconds after its guest exited and before its result is read and
+     * recorded (J5), so a crash in that window can be tested. Refused in
+     * system mode. 0 = off. */
+    int test_job_hold_s;
     char hypervisor[64];              /* probed at startup, for reporting ("kvm (x86_64)") */
     char deprecated[512];             /* deprecated config keys seen, for a startup warning */
 } HvConfig;
@@ -626,11 +631,21 @@ typedef struct Reply HvReply;
 /* Suspend a request; its eventual reply carries header (name: value) if set. */
 HvReply *hv_reply_suspend(HvManager *m, KlHttpRequest *req, const char *hname, const char *hvalue);
 void hv_reply_finish(HvReply *r, int status, char *body /* taken */);
+KlEventCtx *hv_manager_ev(HvManager *m);
+/* VM slots, shared by runs, builds and jobs. alloc: the lowest free slot, or
+ * -1. take: that slot if it is free (recovery and fencing), else -1. */
+int  hv_manager_slot_alloc(HvManager *m);
+int  hv_manager_slot_take(HvManager *m, int s);
+void hv_manager_slot_free(HvManager *m, int s);
+int  hv_manager_vms_total(HvManager *m);     /* live VMs: runs, builds and jobs */
 
-/* hull-vm-jobs/1 (jobs.c): capability discovery, operation records, inputs. */
+/* hull-vm-jobs/1 (jobs.c): capability discovery, operation records, inputs,
+ * jobs. */
 void hv_jobs_init(HvManager *m);
-int  hv_jobs_recover(void);                   /* before the API serves; operations failed */
+int  hv_jobs_recover(int *jobs_ended);        /* before the API serves; operations failed */
 void hv_jobs_gc(void);
 int  hv_jobs_register(KlHttpServer *srv);
+int  hv_jobs_vms(void);                       /* jobs holding a slot */
+void hv_jobs_shutdown(void);                  /* kill and record every live job's VMM */
 
 #endif /* HV_H */
