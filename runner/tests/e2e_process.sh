@@ -658,7 +658,8 @@ evcheck() {  # evcheck < events: seq 1..n with no gap, offsets contiguous per fd
 # A job that ended, read from the start: admitted, starting, running, its
 # output, the end; every kept byte once, in order.
 allev "$JO1" > "$W/ev1"
-[ "$(jq -r 'select(.type=="state") | .state' "$W/ev1" | tr '\n' ' ')" = "admitted starting running " ] && evcheck < "$W/ev1" \
+[ "$(jq -r 'select(.type=="state") | .state' "$W/ev1" | tr '\n' ' ')" = "admitted starting running exporting " ] && evcheck < "$W/ev1" \
+    && [ "$(jq -s -r '[.[] | select(.type=="output" or (.type=="state" and .state=="exporting"))] | last | .type' "$W/ev1")" = state ] \
     && [ "$(tail -1 "$W/ev1" | jq -r '.outcome, .exit_code' | tr '\n' ' ')" = "exited 0 " ] \
     && ok "events: states in order, then output, then one end at final_seq (exited 0)" || bad "events: shape" "$(cut -c1-200 "$W/ev1")"
 [ "$(evbytes 1 < "$W/ev1" | tr -d a | wc -c | tr -d ' ')" = 0 ] && [ "$(evbytes 1 < "$W/ev1" | wc -c | tr -d ' ')" = 1000 ] \
@@ -755,10 +756,67 @@ JE3=$(japi -d "$(jobreq e2e-job-ev-wait-00002 "$OIN" test "$OL")" http://x/v1/jo
 wait_state "$JE3" running
 n=$(jev "$JE3" 0 | jq -r .next)
 r=$(jev "$JE3" "$n" 20000)
+# Woken by each new event (exporting, then the end): follow until the end.
+for _ in 1 2 3; do
+    [ "$(echo "$r" | jq -r '.events[-1].type')" = end ] && break
+    r=$(jev "$JE3" "$(echo "$r" | jq -r .next)" 20000)
+done
 rm -f "$W/job-script"
 [ "$(echo "$r" | jq -r '.events[-1].type, .events[-1].outcome, .events[-1].exit_code' | tr '\n' ' ')" = "end exited 3 " ] \
     && ok "events: a waiting client is woken by the end (exited 3)" || bad "events: wake on end" "$r"
 ended_once "$JE3" && ok "events: one J5" || bad "events: J5 count"
+
+echo "== hull-vm-jobs/1: artifacts (exports)"
+sha256() { if command -v sha256sum >/dev/null; then sha256sum | cut -d' ' -f1; else shasum -a 256 | cut -d' ' -f1; fi; }
+jart() {  # jart ID NAME [CURL ARGS] -> the artifact route (NAME already percent-encoded)
+    local id=$1 nm=$2; shift 2
+    japi "$@" "http://x/v1/jobs/$id/artifacts/$nm"
+}
+AX='{exports:["out/report.json","bin/app","missing.txt","link.txt","dir","lnk/f","etc2/passwd"]}'
+printf '%s\n' 'mkdir -p out bin real dir; printf "{\"ok\":true}" > out/report.json; head -c 3000 /dev/zero | tr "\0" z > bin/app
+ln -s /etc/passwd link.txt; echo secret > real/f; ln -s real lnk; ln -s /etc etc2; exit 0' > "$W/job-script"
+JA1=$(japi -d "$(jobreq e2e-job-art-00000001 "$OIN" test "$OL" "$AX")" http://x/v1/jobs | jq -r '.job // empty')
+wait_job "$JA1"; rm -f "$W/job-script"
+a=$(jq -c '[.artifacts[] | [.name, .state, (.bytes // .reason)]]' "$W/job.json")
+[ "$(jq -r .state "$W/job.json")" = exited ] && [ "$a" = '[["out/report.json","exported",11],["bin/app","exported",3000],["missing.txt","missing",null],["link.txt","refused","not_a_file"],["dir","refused","not_a_file"],["lnk/f","refused","not_a_file"],["etc2/passwd","refused","not_a_file"]]' ] \
+    && ok "artifacts: files exported; absent missing; a link, a directory, a path through a link: refused" || bad "artifacts: list" "$a"
+jart "$JA1" out%2Freport.json -D "$W/ah.txt" -o "$W/a1.bin"
+[ "$(cat "$W/a1.bin")" = '{"ok":true}' ] && grep -qi "^x-hull-vm-sha256: $(sha256 < "$W/a1.bin")" "$W/ah.txt" \
+    && grep -qi '^content-length: 11' "$W/ah.txt" && [ "$(jq -r '.artifacts[0].sha256' "$W/job.json")" = "$(sha256 < "$W/a1.bin")" ] \
+    && ok "artifacts: bytes with Content-Length and X-Hull-VM-SHA256, equal to the listed sha256" || bad "artifacts: fetch" "$(cat "$W/ah.txt")"
+[ "$(jart "$JA1" bin%2Fapp | tr -d z | wc -c | tr -d ' ')" = 0 ] && [ "$(jart "$JA1" bin%2Fapp | wc -c | tr -d ' ')" = 3000 ] \
+    && ok "artifacts: a 3000-byte binary, intact" || bad "artifacts: binary"
+[ "$(jart "$JA1" missing.txt | jq -r .reason)" = not_exported ] && [ "$(jart "$JA1" lnk%2Ff | jq -r .reason)" = not_exported ] \
+    && [ "$(jart "$JA1" undeclared | jq -r .reason)" = not_found ] && [ "$(jart "$JA1" %zz | jq -r .reason)" = not_found ] \
+    && ok "artifacts: missing or refused: not_exported; undeclared or malformed: not_found" || bad "artifacts: refusals" "$(jart "$JA1" lnk%2Ff)"
+allev "$JA1" > "$W/eva"
+evcheck < "$W/eva" && [ "$(jq -r 'select(.type=="state" or .type=="end") | .state // .type' "$W/eva" | tr '\n' ' ')" = "admitted starting running exporting end " ] \
+    && ok "artifacts: the job passed through exporting before its end" || bad "artifacts: exporting state" "$(cat "$W/eva")"
+r=$(japi -X DELETE -d '{"protocol":"hull-vm-jobs/1","op":"e2e-job-art-delete-01"}' "http://x/v1/jobs/$JA1")
+[ "$(echo "$r" | jq -r .cleanup.artifacts_removed)" = 2 ] && [ "$(jart "$JA1" out%2Freport.json | jq -r .reason)" = artifact_removed ] \
+    && [ ! -e "$W/state/jobs/$JA1/artifacts" ] \
+    && ok "artifacts: delete removes them (artifacts_removed 2); then artifact_removed" || bad "artifacts: delete" "$r"
+
+# export_bytes bounds them all together, in the order declared: what does not
+# fit what is left is refused; a later one that fits is still exported.
+XL='{"wall_ms":300000,"export_bytes":5000}'
+XIN=$(jinput e2e-job-input-art-001 "$W/jfx" "$XL")
+printf '%s\n' 'head -c 3000 /dev/zero > a; head -c 3000 /dev/zero > b; head -c 1000 /dev/zero > c; exit 0' > "$W/job-script"
+JA2=$(japi -d "$(jobreq e2e-job-art-00000002 "$XIN" test "$XL" '{exports:["a","b","c"]}')" http://x/v1/jobs | jq -r '.job // empty')
+wait_job "$JA2"; rm -f "$W/job-script"
+a=$(jq -c '[.artifacts[] | [.name, .state, (.bytes // .reason)]]' "$W/job.json")
+[ "$a" = '[["a","exported",3000],["b","refused","export_bytes"],["c","exported",1000]]' ] && [ "$(jq -r .state "$W/job.json")" = exited ] \
+    && ok "artifacts: export_bytes over all of them, in order (3000 kept, 3000 refused, 1000 kept); the outcome unchanged" || bad "artifacts: cap" "$a"
+
+# Exports are collected only when the program ended on its own.
+printf '%s\n' 'echo x > out.txt; sleep 30; exit 0' > "$W/job-script"
+JA3=$(japi -d "$(jobreq e2e-job-art-00000003 "$OIN" test "$OL" '{exports:["out.txt"]}')" http://x/v1/jobs | jq -r '.job // empty')
+wait_state "$JA3" running
+japi -d '{"protocol":"hull-vm-jobs/1","op":"e2e-job-art-cancel-01"}' "http://x/v1/jobs/$JA3/cancel" >/dev/null
+wait_job "$JA3"; rm -f "$W/job-script"
+[ "$(jq -c '[.state, .artifacts]' "$W/job.json")" = '["cancelled",[]]' ] && [ "$(jart "$JA3" out.txt | jq -r .reason)" = not_exported ] \
+    && [ "$(japi "http://x/v1/jobs/$JO7" | jq -c .artifacts)" = '[]' ] \
+    && ok "artifacts: none for a cancelled or output_limited job" || bad "artifacts: forced" "$(cat "$W/job.json")"
 
 touch "$W/job-slow"           # (a) below needs a job still working
 
@@ -810,6 +868,8 @@ start_runner
 r=$(japi "http://x/v1/jobs/$JR")
 [ "$(echo "$r" | jq -r .state)" = exited ] && [ "$(echo "$r" | jq -r .exit_code)" = 0 ] && [ "$(echo "$r" | jq -r .recovered)" = true ] \
     && ok "jobs: (b) the outcome is established from its result: exited 0, recovered true (a cancel after the exit changed nothing)" || bad "jobs: crash b" "$r"
+[ "$(echo "$r" | jq -c '.artifacts')" = '[{"name":"app","state":"missing"}]' ] \
+    && ok "artifacts: (b) recovery collects the exports of a job that ended on its own" || bad "artifacts: crash b" "$(echo "$r" | jq -c .artifacts)"
 allev "$JR" > "$W/evr"
 evcheck < "$W/evr" && [ "$(tail -1 "$W/evr" | jq -r '.outcome, .exit_code, .recovered' | tr '\n' ' ')" = "exited 0 true " ] \
     && grep -q 'tests passed' <(evbytes 1 < "$W/evr"; evbytes 2 < "$W/evr") \
@@ -827,6 +887,27 @@ r=$(japi -X DELETE -d '{"protocol":"hull-vm-jobs/1","op":"e2e-job-delete-00004"}
 [ "$(echo "$r" | jq -r .cleanup.slot)" = freed ] && ok "jobs: a recovered job deletes with a receipt" || bad "jobs: recovered delete" "$r"
 JN=$(japi -d "$(jobreq e2e-job-after-crash1 "$JIN3" test "$L")" http://x/v1/jobs | jq -r '.job // empty')
 [ -z "$JN" ] && ok "jobs: inputs do not survive the restart either (the job's input is gone)" || bad "jobs: input after crash" "$JN"
+
+# (c) The runner dies while a job is exporting (the hook holds it there):
+# recovery establishes the outcome from its result and collects its exports.
+kill "$RPID"; wait "$RPID" 2>/dev/null; RPID=""
+export HULL_VM_TEST_EXPORT_HOLD_S=10
+start_runner
+unset HULL_VM_TEST_EXPORT_HOLD_S
+JIN5=$(jinput e2e-job-input-000005 "$W/jfx" "$L")
+printf '%s\n' 'echo report-body > report.txt; echo done; exit 0' > "$W/job-script"
+JX=$(japi -d "$(jobreq e2e-job-crash-c-0001 "$JIN5" test "$L" '{exports:["report.txt"]}')" http://x/v1/jobs | jq -r '.job // empty')
+wait_state "$JX" exporting && ok "jobs: (c) a job held in exporting" || bad "jobs: crash c setup" "$(japi "http://x/v1/jobs/$JX")"
+kill -9 "$RPID"; wait "$RPID" 2>/dev/null; RPID=""
+rm -f "$W/job-script"
+start_runner
+r=$(japi "http://x/v1/jobs/$JX")
+[ "$(echo "$r" | jq -c '[.state, .exit_code, .recovered, [.artifacts[] | [.name, .state, .bytes]]]')" = '["exited",0,true,[["report.txt","exported",12]]]' ] \
+    && [ "$(jart "$JX" report.txt)" = report-body ] \
+    && ok "artifacts: (c) a crash while exporting: exited 0, recovered, its export collected by recovery" || bad "artifacts: crash c" "$r"
+allev "$JX" > "$W/evx"
+evcheck < "$W/evx" && [ "$(jq -r 'select(.type=="state" or .type=="end") | .state // .type' "$W/evx" | tr '\n' ' ')" = "admitted starting running exporting end " ] \
+    && ok "events: (c) exporting, then the end recovery added" || bad "events: crash c" "$(cat "$W/evx")"
 
 # Every run's persisted state is valid JSON, finished runs included (their VM
 # was removed before the last write): recovery and listings read these files.

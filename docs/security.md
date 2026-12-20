@@ -16,7 +16,10 @@ CLI caller        ──UDS────▶ runner                               
 
   A job guest (docs/jobs.md) has no ingress or egress. Its program's stdout and stderr go to
   host ports 1101 and 1102, as raw bytes the runner counts and stores under a cap but never
-  parses.
+  parses. Its declared exports are read back from its drive as the job's slot uid. They must
+  be plain files under the job's `export_bytes`, with no link on the way. The runner then copies
+  each into a file of its own (opened without following links) and hashes it. It never parses
+  them, and it serves only its own copy.
 
   There is no network device and no shared host directory. The guest sees four block images:
   root (ro), package (ro), data (rw, its own) and the input (ro, optional).

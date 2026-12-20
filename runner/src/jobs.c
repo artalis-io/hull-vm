@@ -358,6 +358,7 @@ static void h_capabilities(KlHttpRequest *req, KlHttpResponse *res, void *ud)
     sh_json_write_string(w, "GET /v1/jobs/{j}");
     sh_json_write_string(w, "GET /v1/jobs/{j}/output/{stream}");
     sh_json_write_string(w, "GET /v1/jobs/{j}/events");
+    sh_json_write_string(w, "GET /v1/jobs/{j}/artifacts/{name}");
     sh_json_write_string(w, "POST /v1/jobs/{j}/cancel");
     sh_json_write_string(w, "DELETE /v1/jobs/{j}");
     sh_json_write_array_end(w);
@@ -954,16 +955,26 @@ static void h_inputs(KlHttpRequest *req, KlHttpResponse *res, void *ud)
  * with its slot fenced. */
 
 enum {
-    JS_ADMITTED, JS_STARTING, JS_RUNNING,
+    JS_ADMITTED, JS_STARTING, JS_RUNNING, JS_EXPORTING,
     JS_EXITED, JS_SIGNALLED, JS_CANCELLED, JS_TIMED_OUT, JS_OUTPUT_LIMITED, JS_ABORTED, JS_UNKNOWN,
     JS_COUNT
 };
 static const char *const JS_NAME[JS_COUNT] = {
-    "admitted", "starting", "running", "exited", "signalled", "cancelled", "timed_out",
+    "admitted", "starting", "running", "exporting", "exited", "signalled", "cancelled", "timed_out",
     "output_limited", "aborted", "unknown",
 };
 #define JS_TERMINAL(s) ((s) >= JS_EXITED)
 
+
+/* One declared export, once the job's exports are collected. */
+enum { ART_EXPORTED, ART_MISSING, ART_REFUSED };
+static const char *const ART_NAME[3] = {"exported", "missing", "refused"};
+typedef struct {
+    int state;
+    uint64_t bytes;
+    char sha256[65];
+    char reason[32];                       /* refused: export_bytes, not_a_file, unreadable */
+} Artifact;
 
 typedef struct Job {
     char id[32];
@@ -977,6 +988,8 @@ typedef struct Job {
     int mandatory[HV_LIM_COUNT];
     char exports[EXPORTS_MAX][256];
     int nexports;
+    Artifact art[EXPORTS_MAX];             /* by export index, once collected */
+    int collected;
     char input[32], manifest[72];
     Input *in;                             /* pinned while the job copies it */
     int state;
@@ -1138,6 +1151,25 @@ static void write_output(ShJsonWriter *w, const Job *j)
     sh_json_write_object_end(w);
 }
 
+/* Every declared export and what became of it, once collected; [] before. */
+static void write_artifacts(ShJsonWriter *w, const Job *j)
+{
+    sh_json_write_array_start(w);
+    for (int k = 0; j->collected && k < j->nexports; k++) {
+        const Artifact *a = &j->art[k];
+        sh_json_write_object_start(w);
+        sh_json_write_kv_string(w, "name", j->exports[k]);
+        sh_json_write_kv_string(w, "state", ART_NAME[a->state]);
+        if (a->state == ART_EXPORTED) {
+            sh_json_write_kv_int(w, "bytes", (int64_t)a->bytes);
+            sh_json_write_kv_string(w, "sha256", a->sha256);
+        }
+        if (a->state == ART_REFUSED) sh_json_write_kv_string(w, "reason", a->reason);
+        sh_json_write_object_end(w);
+    }
+    sh_json_write_array_end(w);
+}
+
 /* The journal: everything recovery needs, and nothing it must not trust. */
 static int job_write(Job *j)
 {
@@ -1159,6 +1191,9 @@ static int job_write(Job *j)
     else sh_json_write_kv_null(w, "stopping");
     sh_json_write_key(w, "output");
     write_output(w, j);
+    sh_json_write_kv_bool(w, "collected", j->collected);
+    sh_json_write_key(w, "artifacts");
+    write_artifacts(w, j);
     sh_json_write_kv_int(w, "slot", j->slot);
     sh_json_write_kv_bool(w, "fenced", j->fenced);
     sh_json_write_key(w, "drives");
@@ -1211,8 +1246,7 @@ static char *job_json(const Job *j)
     if (j->ev.ended) sh_json_write_kv_int(w, "final_seq", j->ev.n);
     else sh_json_write_kv_null(w, "final_seq");
     sh_json_write_key(w, "artifacts");
-    sh_json_write_array_start(w);              /* exports arrive with the next change */
-    sh_json_write_array_end(w);
+    write_artifacts(w, j);
     sh_json_write_kv_bool(w, "cleaned_up", j->cleanup != NULL);
     if (j->cleanup) member_raw(w, "cleanup", j->cleanup);
     sh_json_write_object_end(w);
@@ -1279,8 +1313,11 @@ static void ev_wake(Job *j)
     }
 }
 
+/* A state, after every byte the host read before it: output never shows up
+ * after a state it preceded (all of it precedes exporting and the end). */
 static void job_state_event(Job *j)
 {
+    job_flush_output(j);
     job_event(j, HV_EV_STATE, j->state, 0, 0);
     ev_wake(j);
 }
@@ -1872,6 +1909,106 @@ static int job_read_result(Job *j, HvVmRef vm, const char *scratch_dir)
     return state;
 }
 
+/* The job's declared exports, from /work on its out drive, in the order
+ * declared. Each is extracted unprivileged (as the VM's identity), under
+ * what is left of export_bytes, then copied into a file of the runner's own
+ * and hashed: the runner never reads a guest-owned file it has not opened
+ * itself without following a link. Absent: missing. Not a plain file, behind
+ * a link, or over what is left: refused. Never changes the outcome. Safe to
+ * run again (recovery): it starts from an empty artifacts directory. Reads
+ * only what does not change after admission, and fills `art`, not the job:
+ * a pool job runs it while the loop may be reading the job. */
+static void job_collect_exports(const Job *j, HvVmRef vm, Artifact *art)
+{
+    char adir[700], tmp[700];
+    snprintf(adir, sizeof adir, "%s/artifacts", j->dir);
+    snprintf(tmp, sizeof tmp, "%s/export-tmp", j->dir);
+    hv_rmtree(adir);
+    hv_rmtree(tmp);
+    int ok = hv_mkdirs(adir, 0700) == 0;
+    uint64_t left = (uint64_t)j->lim[HV_LIM_EXPORT_BYTES];
+    for (int k = 0; k < j->nexports; k++) {
+        Artifact *a = &art[k];
+        memset(a, 0, sizeof *a);
+        char gp[300], name[16], got[800], dst[800];
+        snprintf(gp, sizeof gp, "/work/%s", j->exports[k]);
+        snprintf(name, sizeof name, "%d", k);
+        snprintf(got, sizeof got, "%s/%d", tmp, k);
+        snprintf(dst, sizeof dst, "%s/%d", adir, k);
+        const char *gps[1] = {gp}, *names[1] = {name};
+        uint64_t caps[1] = {left};
+        HvErr e = {0};
+        if (!ok) {
+            a->state = ART_REFUSED;
+            snprintf(a->reason, sizeof a->reason, "unreadable");
+        } else if (hv_priv_extract(vm, "out", j->dir, gps, names, caps, 1, tmp, &e) != 0) {
+            a->state = ART_REFUSED;
+            snprintf(a->reason, sizeof a->reason, "%s",
+                     !strcmp(e.reason, "extract_over_cap")   ? "export_bytes"
+                     : !strcmp(e.reason, "extract_not_file") ? "not_a_file"
+                                                             : "unreadable");
+        } else {
+            int in = open(got, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+            struct stat sb;
+            if (in < 0 && errno == ENOENT) {
+                a->state = ART_MISSING;
+            } else if (in < 0 || fstat(in, &sb) != 0 || !S_ISREG(sb.st_mode) || (uint64_t)sb.st_size > left) {
+                a->state = ART_REFUSED;
+                snprintf(a->reason, sizeof a->reason, in >= 0 && S_ISREG(sb.st_mode) ? "export_bytes" : "not_a_file");
+            } else {
+                int out = open(dst, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+                char buf[65536];
+                ssize_t r = 0;
+                uint64_t total = 0;
+                while (out >= 0 && (r = read(in, buf, sizeof buf)) > 0) {
+                    total += (uint64_t)r;
+                    if (total > left || write(out, buf, (size_t)r) != r) {
+                        r = -1;
+                        break;
+                    }
+                }
+                int closed = out >= 0 ? close(out) : -1;
+                uint64_t size = 0;
+                if (out < 0 || r < 0 || closed != 0 || hv_sha256_file(dst, a->sha256, &size) != 0 || size != total) {
+                    unlink(dst);
+                    a->state = ART_REFUSED;
+                    snprintf(a->reason, sizeof a->reason, total > left ? "export_bytes" : "unreadable");
+                    a->sha256[0] = 0;
+                } else {
+                    a->state = ART_EXPORTED;
+                    a->bytes = total;
+                    left -= total;
+                }
+            }
+            if (in >= 0) close(in);
+        }
+        hv_err_clear(&e);
+        hv_rmtree(tmp);
+    }
+}
+
+typedef struct {
+    Job *j;
+    Artifact art[EXPORTS_MAX];
+} ExportJob;
+static void job_export_work(void *ud)
+{
+    Job *j = ((ExportJob *)ud)->j;
+    /* Dev-mode test hook: the job is in `exporting`; nothing is collected yet. */
+    if (J.c->test_export_hold_s) sleep((unsigned)J.c->test_export_hold_s);
+    job_collect_exports(j, j->vm, ((ExportJob *)ud)->art);
+}
+static void job_export_done(void *ud)
+{
+    ExportJob *x = ud;
+    Job *j = x->j;
+    memcpy(j->art, x->art, sizeof j->art);
+    j->collected = 1;
+    free(x);
+    j->working = 0;
+    job_finish(j, j->result, NULL);
+}
+
 static void job_extract_work(void *ud)
 {
     Job *j = ud;
@@ -1886,6 +2023,27 @@ static void job_extract_done(void *ud)
     j->working = 0;
     int st = j->result;
     if (st < 0) return job_finish(j, JS_ABORTED, "no_result");
+    if ((st == JS_EXITED || st == JS_SIGNALLED) && j->nexports > 0 && j->forced < 0) {
+        /* The program ended on its own: its declared exports are collected
+         * before the outcome is recorded. The outcome is already decided
+         * (j->result); exporting never changes it. */
+        j->state = JS_EXPORTING;
+        job_write(j);
+        job_state_event(j);
+        ExportJob *x = hv_xcalloc(1, sizeof *x);
+        x->j = j;
+        j->working = 1;
+        if (hv_manager_submit(J.m, job_export_work, job_export_done, x) != 0) {
+            free(x);
+            j->working = 0;
+            j->collected = 1;              /* none collected: each is listed as refused */
+            for (int k = 0; k < j->nexports; k++) {
+                j->art[k] = (Artifact){ART_REFUSED, 0, "", "unreadable"};
+            }
+            job_finish(j, st, NULL);
+        }
+        return;
+    }
     job_finish(j, st, st == JS_ABORTED ? j->reason : NULL);
 }
 
@@ -1911,7 +2069,7 @@ static int64_t tree_bytes(const char *path, int depth)
  * into its cleanup receipt. Safe to run again (recovery). */
 static void job_reclaim(Job *j)
 {
-    static const char *const names[] = {"drives", "src-tree", "out-files", NULL};
+    static const char *const names[] = {"drives", "src-tree", "out-files", "export-tmp", NULL};
     for (int i = 0; names[i]; i++) {
         char p[800];
         snprintf(p, sizeof p, "%s/%s", j->dir, names[i]);
@@ -2034,7 +2192,9 @@ static void job_clean(Job *j, const char *why)
         else unlink(p);
     }
     if (d) closedir(d);
-    j->cleanup = job_cleanup_receipt(j, why, bytes, 0);
+    int arts = 0;
+    for (int k = 0; j->collected && k < j->nexports; k++) arts += j->art[k].state == ART_EXPORTED;
+    j->cleanup = job_cleanup_receipt(j, why, bytes, arts);
     j->cleaned_at = hv_wall();
     ev_wake(j);                            /* none should wait on a terminal job; any get cursor_expired */
     hv_log("a job was cleaned up", "\"job\":\"%s\",\"reason\":\"%s\",\"outcome\":\"%s\"", j->id, why,
@@ -2423,6 +2583,79 @@ static void h_job_events(KlHttpRequest *req, KlHttpResponse *res, void *ud)
     ev_service();
 }
 
+static int hexv(char c)
+{
+    return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+}
+
+/* GET /v1/jobs/{j}/artifacts/{name}: the bytes of one exported file, with
+ * Content-Length and X-Hull-VM-SHA256. {name} is the declared export path,
+ * percent-encoded as one segment (`/` as %2F). Served from the runner's own
+ * copy, never from the guest's drive. */
+static void h_job_artifact(KlHttpRequest *req, KlHttpResponse *res, void *ud)
+{
+    (void)ud;
+    HvErr e = {0};
+    uid_t uid;
+    gid_t gid;
+    if (front(req, &uid, &gid, &e) != 0) return respond_err(res, &e);
+    char id[32], name[256];
+    Job *j = job_param(req, id, sizeof id) == 0 ? job_find(id, uid) : NULL;
+    size_t rl = 0, n = 0;
+    const char *raw = kl_http_request_param(req, "name", &rl);
+    int bad = !raw || rl == 0;
+    for (size_t i = 0; !bad && i < rl; i++) {
+        int c = (unsigned char)raw[i];
+        if (c == '%') {
+            int h = i + 2 < rl ? hexv(raw[i + 1]) : -1, l = i + 2 < rl ? hexv(raw[i + 2]) : -1;
+            if (h < 0 || l < 0) bad = 1;
+            c = h * 16 + l;
+            i += 2;
+        }
+        if (bad || c == 0 || n + 1 >= sizeof name) bad = 1;
+        else name[n++] = (char)c;
+    }
+    name[bad ? 0 : n] = 0;
+    int k = -1;
+    for (int i = 0; j && !bad && i < j->nexports; i++)
+        if (!strcmp(j->exports[i], name)) k = i;
+    if (!j || k < 0) {
+        hv_err_set(&e, HV_NOT_FOUND, "not_found", j ? "the job declared no such export" : "no such job");
+        return respond_err(res, &e);
+    }
+    if (j->cleanup) {
+        hv_err_set(&e, HV_NOT_FOUND, "artifact_removed", "the job's artifacts were removed when it was cleaned up");
+        return respond_err(res, &e);
+    }
+    if (!j->collected) {
+        hv_err_set(&e, JS_TERMINAL(j->state) ? HV_NOT_FOUND : HV_BUSY,
+                   JS_TERMINAL(j->state) ? "not_exported" : "not_ready",
+                   JS_TERMINAL(j->state) ? "the job's exports were not collected (it did not end on its own)"
+                                         : "the job has not finished exporting");
+        return respond_err(res, &e);
+    }
+    const Artifact *a = &j->art[k];
+    if (a->state != ART_EXPORTED) {
+        hv_err_set(&e, HV_NOT_FOUND, "not_exported", "%s was %s%s%s", j->exports[k], ART_NAME[a->state],
+                   a->state == ART_REFUSED ? ": " : "", a->state == ART_REFUSED ? a->reason : "");
+        return respond_err(res, &e);
+    }
+    char p[700];
+    snprintf(p, sizeof p, "%s/artifacts/%d", j->dir, k);
+    int fd = open(p, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    struct stat sb;
+    if (fd < 0 || fstat(fd, &sb) != 0 || !S_ISREG(sb.st_mode) || (uint64_t)sb.st_size != a->bytes) {
+        if (fd >= 0) close(fd);
+        hv_err_set(&e, HV_FAILED, "artifact_unreadable", "cannot read %s", j->exports[k]);
+        return respond_err(res, &e);
+    }
+    kl_http_response_status(res, 200);
+    kl_http_response_header(res, "Content-Type", "application/octet-stream");
+    kl_http_response_header(res, PROTO_HDR, PROTO);
+    kl_http_response_header(res, "X-Hull-VM-SHA256", a->sha256);
+    kl_http_response_file(res, fd, a->bytes);
+}
+
 /* POST /v1/jobs/{j}/cancel: records intent; the outcome is the job's
  * terminal state. Idempotent, with op. */
 static void h_job_cancel(KlHttpRequest *req, KlHttpResponse *res, void *ud)
@@ -2716,6 +2949,34 @@ static Job *job_load(const char *dir, const char *name)
         const char *x = sh_json_as_string(xs->u.array_val.items[k], "");
         if (export_ok(x)) snprintf(j->exports[j->nexports++], sizeof j->exports[0], "%s", x);
     }
+    const ShJsonValue *cv = sh_json_get(v, "collected");
+    const ShJsonValue *av = sh_json_get(v, "artifacts");
+    if (cv && sh_json_type(cv) == SH_JSON_BOOL && cv->u.bool_val && av && sh_json_type(av) == SH_JSON_ARRAY &&
+        av->u.array_val.count == (size_t)j->nexports) {
+        j->collected = 1;
+        for (int k = 0; k < j->nexports; k++) {
+            const ShJsonValue *it = av->u.array_val.items[k];
+            const char *nm = hv_json_str(it, "name"), *as = hv_json_str(it, "state");
+            const char *sha = hv_json_str(it, "sha256"), *ar = hv_json_str(it, "reason");
+            int64_t b = 0;
+            Artifact *x = &j->art[k];
+            x->state = ART_REFUSED;
+            snprintf(x->reason, sizeof x->reason, "unreadable");
+            if (!nm || strcmp(nm, j->exports[k]) || !as) continue;
+            if (!strcmp(as, "missing")) {
+                x->state = ART_MISSING;
+                x->reason[0] = 0;
+            } else if (!strcmp(as, "exported") && sha && strlen(sha) == 64 && is_int(sh_json_get(it, "bytes"), &b) &&
+                       b >= 0) {
+                x->state = ART_EXPORTED;
+                x->bytes = (uint64_t)b;
+                snprintf(x->sha256, sizeof x->sha256, "%s", sha);
+                x->reason[0] = 0;
+            } else if (!strcmp(as, "refused") && ar) {
+                snprintf(x->reason, sizeof x->reason, "%s", ar);
+            }
+        }
+    }
     const char *rs = hv_json_str(v, "reason");
     if (rs) snprintf(j->reason, sizeof j->reason, "%s", rs);
     int64_t x = 0;
@@ -2821,6 +3082,11 @@ static void job_recover_live(Job *j)
         struct stat sb;
         if (lstat(sp->drives[1].host_path, &sb) == 0 && hv_priv_prepare(sp, &vm, &e) == 0) {
             st = job_read_result(j, vm, j->dir);
+            /* As a live job would have: its exports, if it ended on its own. */
+            if ((st == JS_EXITED || st == JS_SIGNALLED) && j->forced < 0 && j->nexports > 0) {
+                job_collect_exports(j, vm, j->art);   /* recovery: before the API serves */
+                j->collected = 1;
+            }
             hv_priv_remove(vm);
         }
         hv_err_clear(&e);
@@ -3034,6 +3300,7 @@ int hv_jobs_register(KlHttpServer *s)
     rc |= kl_http_server_route(s, "GET", "/v1/jobs/:id", h_job_get, NULL, NULL);
     rc |= kl_http_server_route(s, "GET", "/v1/jobs/:id/output/:stream", h_job_output, NULL, NULL);
     rc |= kl_http_server_route(s, "GET", "/v1/jobs/:id/events", h_job_events, NULL, NULL);
+    rc |= kl_http_server_route(s, "GET", "/v1/jobs/:id/artifacts/:name", h_job_artifact, NULL, NULL);
     rc |= kl_http_server_route(s, "POST", "/v1/jobs/:id/cancel", h_job_cancel, max, buf);
     rc |= kl_http_server_route(s, "DELETE", "/v1/jobs/:id", h_job_delete, max, buf);
     return rc;

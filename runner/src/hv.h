@@ -204,6 +204,10 @@ typedef struct {
      * recorded (J5), so a crash in that window can be tested. Refused in
      * system mode. 0 = off. */
     int test_job_hold_s;
+    /* Tests only, dev mode: HULL_VM_TEST_EXPORT_HOLD_S holds each job that
+     * many seconds in `exporting`, before its exports are collected, so a
+     * crash there can be tested. Refused in system mode. 0 = off. */
+    int test_export_hold_s;
     char hypervisor[64];              /* probed at startup, for reporting ("kvm (x86_64)") */
     char deprecated[512];             /* deprecated config keys seen, for a startup warning */
 } HvConfig;
@@ -405,8 +409,10 @@ typedef struct HvBackend {
     int  (*prepare)(const HvConfig *c, HvVm *vm, HvErr *e);
     /* Read files back from a guest-written drive (e.g. "out") into dest
      * (created; flat: names[i]), each at most caps[i] bytes. A guest file that
-     * is missing is absent from dest; one over its cap fails the call. The
-     * drive is guest-controlled: it is parsed unprivileged, and the uid used is
+     * is missing is absent from dest; one over its cap fails the call
+     * (reason extract_over_cap), and so does one that is not a plain file or
+     * is reached through a link (extract_not_file). The drive is
+     * guest-controlled: it is parsed unprivileged, and the uid used is
      * returned so the core can re-stage dest as that uid. scratch is a private
      * core-owned directory the backend may use. */
     int  (*disk_extract)(const HvConfig *c, HvVm *vm, const char *drive, const char *scratch,

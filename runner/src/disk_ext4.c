@@ -86,7 +86,7 @@ int hv_ext4_disk_extract(const HvConfig *c, HvVm *vm, const char *drive, const c
         size_t on = 0;
         if (hv_run(&s, &st, &o, &on) != 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0) {
             if (WIFSIGNALED(st) && WTERMSIG(st) == SIGXFSZ)
-                hv_err_set(e, HV_FAILED, "disk_extract", "%s in the %s drive is over %llu bytes",
+                hv_err_set(e, HV_FAILED, "extract_over_cap", "%s in the %s drive is over %llu bytes",
                            gpaths[i], drive, (unsigned long long)caps[i]);
             else
                 hv_err_set(e, HV_FAILED, "disk_extract", "debugfs: %s", o ? o : "did not run");

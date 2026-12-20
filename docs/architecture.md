@@ -107,7 +107,9 @@ VMM-neutral contract:
 The disk format is how a staged tree becomes a drive, and how a guest-written drive becomes a
 tree again:
 - `make(tree) -> drive`;
-- `extract(drive, paths) -> tree`, used for the build output.
+- `extract(drive, paths) -> tree`, used for the build output, a job's `result.json` and its
+  exports. Each path must be a plain file under its cap, reached through no link. Anything else
+  fails with `extract_not_file` or `extract_over_cap`; an absent path is skipped.
 
 It is chosen by the VMM's capability: raw ext4 for Firecracker and VZ, VHDX for Hyper-V, a
 directory for the process double. **Extraction parses guest-controlled data**, so it always runs

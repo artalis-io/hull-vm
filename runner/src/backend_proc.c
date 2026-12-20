@@ -107,8 +107,47 @@ static const char *drive(HvVm *vm, const char *name)
     return NULL;
 }
 
+/* rel ("/a/b/c") opened under root one component at a time, none followed
+ * if it is a link: a guest that turns a directory into a link to somewhere
+ * else gets ELOOP or ENOTDIR, never that somewhere. */
+static int open_beneath(const char *root, const char *rel)
+{
+    int dfd = open(root, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    char buf[1024];
+    if (dfd < 0 || snprintf(buf, sizeof buf, "%s", rel) >= (int)sizeof buf) {
+        if (dfd >= 0) close(dfd);
+        errno = ENAMETOOLONG;
+        return -1;
+    }
+    char *save = NULL;
+    char *c = strtok_r(buf, "/", &save);
+    while (c) {
+        char *next = strtok_r(NULL, "/", &save);
+        if (!strcmp(c, ".") || !strcmp(c, "..")) {
+            close(dfd);
+            errno = EACCES;
+            return -1;
+        }
+        int fd = openat(dfd, c, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | (next ? O_DIRECTORY : 0));
+        int err = errno;
+        close(dfd);
+        if (fd < 0) {
+            errno = err;
+            return -1;
+        }
+        if (!next) return fd;
+        dfd = fd;
+        c = next;
+    }
+    close(dfd);
+    errno = ENOENT;
+    return -1;
+}
+
 /* The "drive" is a directory the guest process wrote: plain files only, each
- * under its cap (test backend: no privilege change). */
+ * under its cap, no link followed on the way (test backend: no privilege
+ * change). An absent file is skipped; anything else that is not a plain
+ * file under its cap is refused (extract_not_file, extract_over_cap). */
 static int p_disk_extract(const HvConfig *c, HvVm *vm, const char *drv, const char *scratch,
                           const char *const *gpaths, const char *const *names,
                           const uint64_t *caps, int n, const char *dest, uid_t *uid_out,
@@ -122,32 +161,48 @@ static int p_disk_extract(const HvConfig *c, HvVm *vm, const char *drv, const ch
         return -1;
     }
     for (int i = 0; i < n; i++) {
-        char s[1200], d[1200];
-        if (snprintf(s, sizeof s, "%s%s", root, gpaths[i]) >= (int)sizeof s ||
-            snprintf(d, sizeof d, "%s/%s", dest, names[i]) >= (int)sizeof d)
-            goto fail;
-        int in = open(s, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+        char d[1200];
+        if (snprintf(d, sizeof d, "%s/%s", dest, names[i]) >= (int)sizeof d) goto fail;
+        int in = open_beneath(root, gpaths[i]);
         if (in < 0) {
             if (errno == ENOENT) continue;          /* absent in the guest */
+            if (errno == ELOOP || errno == ENOTDIR || errno == EACCES) {
+                hv_err_set(e, HV_FAILED, "extract_not_file", "%s in the %s drive is not a plain file", gpaths[i], drv);
+                return -1;
+            }
             goto fail;
         }
         struct stat st;
-        if (fstat(in, &st) != 0 || !S_ISREG(st.st_mode) || (uint64_t)st.st_size > caps[i]) {
+        if (fstat(in, &st) != 0 || !S_ISREG(st.st_mode)) {
             close(in);
-            hv_err_set(e, HV_FAILED, "disk_extract", "%s in the %s drive is not a file under %llu bytes",
-                       gpaths[i], drv, (unsigned long long)caps[i]);
+            hv_err_set(e, HV_FAILED, "extract_not_file", "%s in the %s drive is not a plain file", gpaths[i], drv);
+            return -1;
+        }
+        if ((uint64_t)st.st_size > caps[i]) {
+            close(in);
+            hv_err_set(e, HV_FAILED, "extract_over_cap", "%s in the %s drive is over %llu bytes", gpaths[i], drv,
+                       (unsigned long long)caps[i]);
             return -1;
         }
         int out = open(d, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, st.st_mode & 0700);
         char buf[65536];
         ssize_t r = 0;
         uint64_t total = 0;
+        int over = 0;
         while (out >= 0 && (r = read(in, buf, sizeof buf)) > 0) {
             total += (uint64_t)r;
-            if (total > caps[i] || write(out, buf, (size_t)r) != r) { r = -1; break; }
+            if (total > caps[i]) { over = 1; r = -1; break; }   /* it grew while being read */
+            if (write(out, buf, (size_t)r) != r) { r = -1; break; }
         }
         close(in);
-        if (out < 0 || r < 0 || close(out) != 0) goto fail;
+        if (out >= 0 && close(out) != 0) r = -1;
+        if (over) {
+            unlink(d);
+            hv_err_set(e, HV_FAILED, "extract_over_cap", "%s in the %s drive is over %llu bytes", gpaths[i], drv,
+                       (unsigned long long)caps[i]);
+            return -1;
+        }
+        if (out < 0 || r < 0) goto fail;
     }
     *uid_out = getuid();
     *gid_out = getgid();
