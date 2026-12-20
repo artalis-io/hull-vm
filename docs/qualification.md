@@ -1427,3 +1427,26 @@ candidate's own suite, before the merge (`34a29cf`).
 | Installed CLI | `5a6193e4…` | `47d5a9ee…` |
 | KVM suite (every hook, development Hull v0.30.3 built on the host) | **85 passed, 0 failed**, 0 not applicable | **85 passed, 0 failed**, 0 not applicable |
 | Syscall denials since the install | journal 0, kernel 0 | journal 0, kernel 0 |
+
+## `hull-vm-jobs/1` jobs (#37, `de4fc8e`)
+
+The second guest-jobs change ([docs/jobs.md](jobs.md)): `POST /v1/jobs` with the J2–J5
+journal and restart recovery, cancel, and delete with a receipt. Jobs run on the process
+backend only and are refused on guest_vm hosts (`unsupported_profile`), so the process suite
+covers them. This run checks that the shared runner paths they touch (slot allocation, the
+manager's recovery and shutdown, the operation records) still work in the installed KVM
+configuration. [Run 50599820749](https://github.com/artalis-io/hull-vm/actions/runs/50599820749)
+qualified the attested candidate from `refs/heads/jobs-run` (release run 50598755994), with the
+candidate's own suite, before the merge (`7bdab5d`).
+
+| | x86-64 (core-1) | ARM64 (spark-3eb0) |
+|---|---|---|
+| Version | `0.5.0-dev.de4fc8e` | `0.5.0-dev.de4fc8e` |
+| Attestation | `release.yml`, `refs/heads/jobs-run` | `release.yml`, `refs/heads/jobs-run` |
+| Bundle | `f19f86f2d6e0a54f817c18c9932dc5caca7f05fa0e749e96aeb6ad8f88bf8693` | `ad262b6674342a399462980b1b3279c3ba9c7884d5552f93f52af812064db939` |
+| `install.sh`, `SHA256SUMS` | `59c9a388…`, `0aa55e41…` | `59c9a388…`, `0aa55e41…` |
+| Installed files = bundle | 11 of 11 | 11 of 11 |
+| Installed runner | `10cb8d38…` | `cd429ef8…` |
+| Installed CLI | `5a6193e4…` | `47d5a9ee…` |
+| KVM suite (every hook, development Hull v0.30.3 built on the host) | **85 passed, 0 failed**, 0 not applicable | **85 passed, 0 failed**, 0 not applicable |
+| Syscall denials since the install | journal 0, kernel 0 | journal 0, kernel 0 |
