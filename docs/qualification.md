@@ -1474,3 +1474,32 @@ candidate's own suite, before the merge (`dcc2f63`).
 | Installed CLI | `5a6193e4…` | `47d5a9ee…` |
 | KVM suite (every hook, development Hull v0.30.3 built on the host) | **85 passed, 0 failed**, 0 not applicable | **85 passed, 0 failed**, 0 not applicable |
 | Syscall denials since the install | journal 0, kernel 0 | journal 0, kernel 0 |
+
+## `hull-vm-jobs/1` job events (#41, `6ffe81f`)
+
+The fourth guest-jobs change ([docs/jobs.md](jobs.md) "Events"):
+`GET /v1/jobs/{j}/events?after=N&wait_ms=W`.
+- Each job has a fixed-record event log with dense seqs: states, output that names ranges of
+  the spools, and exactly one end.
+- Waits use long-poll, with at most 64 held.
+- Recovery ends the events of a job that was live at a crash.
+
+Jobs still run on the process backend only, so the process suite covers events. That includes
+the replay, cross-interface, saturation, descriptor and recovery-idempotence checks asked for
+before the merge. This run checks that the shared runner paths these touch (the jobs module's
+timers, suspended replies and recovery) leave the installed KVM configuration working.
+[Run 50682956276](https://github.com/artalis-io/hull-vm/actions/runs/50682956276) qualified the
+attested candidate from `refs/heads/jobs-events` (release run 50677228180), with the
+candidate's own suite, before the merge (`a3b2820`, on Mark's sign-off).
+
+| | x86-64 (core-1) | ARM64 (spark-3eb0) |
+|---|---|---|
+| Version | `0.5.0-dev.6ffe81f` | `0.5.0-dev.6ffe81f` |
+| Attestation | `release.yml`, `refs/heads/jobs-events` | `release.yml`, `refs/heads/jobs-events` |
+| Bundle | `7884a937200c72d7d8cb81b1cb8bfb5170fcc006ede327b5a46feefab2475216` | `ab2a3d4833f4135ec5a6c6ca9325db1522320b4d22a053017cbf2ef432e94e3d` |
+| `install.sh`, `SHA256SUMS` | `a370dbc1…`, `a660a158…` | `a370dbc1…`, `a660a158…` |
+| Installed files = bundle | 11 of 11 | 11 of 11 |
+| Installed runner | `52e608fc…` | `4aaa0055…` |
+| Installed CLI | `5a6193e4…` | `47d5a9ee…` |
+| KVM suite (every hook, development Hull v0.30.3 built on the host) | **85 passed, 0 failed**, 0 not applicable | **85 passed, 0 failed**, 0 not applicable |
+| Syscall denials since the install | journal 0, kernel 0 | journal 0, kernel 0 |
