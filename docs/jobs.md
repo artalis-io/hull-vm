@@ -435,8 +435,15 @@ name two jobs.
   - long-poll: a client that hangs up does not cancel the job; a wait with nothing new
     returns empty when it is over; a waiting client gets output as it arrives, and is woken by
     the end;
+  - the same cursor returns the same events while they are kept; the events' bytes equal the
+    output route's, and the end equals the job's status;
+  - 70 waits on a running job: 64 held and 6 answered at once; status and cancel unaffected;
+    the end wakes all 64;
+  - 20 more finished jobs leave the runner's descriptor count unchanged (a regression control:
+    resources follow active jobs and requests, never finished ones);
   - crash windows (a) and (b): the events written before the crash stay, and recovery ends
-    them (`aborted` in (a); in (b), the output and `exited`, `recovered`).
+    them (`aborted` in (a); in (b), the output and `exited`, `recovered`). After two more
+    restarts, one of them a crash, the events are the same: nothing is added twice.
 - `runner/tests/test_units.c` (`jobs.*`, `spool.*`, `evlog.*`): the canonical form, limit
   names, enforcement by host facts, admission's refusals, the guest's reading of its command
   line, the spool's cap (exactly the cap, one byte over, far over, a writer still connected, an
