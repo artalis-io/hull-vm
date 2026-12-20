@@ -79,12 +79,16 @@ GLUE       := $(BUILD)/keel_tls_mbedtls.o
 MAIN_OBJS  := $(OBJS)
 LIB_OBJS   := $(filter-out $(BUILD)/main.o,$(OBJS))
 
-all: $(BUILD)/hull-vm-runner $(BUILD)/hull-vm-build
+all: $(BUILD)/hull-vm-runner $(BUILD)/hull-vm-build $(BUILD)/hull-vm-job
 
 # The build guest's steps (compiled into the guest init), standalone for the
 # test-only process backend: the same code the build guest runs.
 $(BUILD)/hull-vm-build: ../guest/build/hull-vm-build.c | $(BUILD)
 	$(CC) $(OPT) $(SANFLAGS) $(PREFIX_MAP) -std=c11 $(WARN) -D_GNU_SOURCE -D_DARWIN_C_SOURCE $(HARDEN) -DHV_BUILD_MAIN $(LDFLAGS) -o $@ $<
+
+# A job guest's steps, likewise (hull-vm-jobs/1, docs/jobs.md).
+$(BUILD)/hull-vm-job: ../guest/build/hull-vm-job.c ../guest/build/hull-vm-build.c | $(BUILD)
+	$(CC) $(OPT) $(SANFLAGS) $(PREFIX_MAP) -std=c11 $(WARN) -D_GNU_SOURCE -D_DARWIN_C_SOURCE $(HARDEN) -DHV_JOB_MAIN $(LDFLAGS) -o $@ $<
 
 # macOS: the Virtualization.framework VMM helper (backend_vz.c execs it), signed
 # ad hoc with the virtualization entitlement it needs. The target and the

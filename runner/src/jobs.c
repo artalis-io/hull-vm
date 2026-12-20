@@ -47,13 +47,17 @@
 #define JOBS_BODY_MAX (64u << 10)
 #define EXPORTS_MAX 16
 #define RECEIPT_MAX (64u << 10)
+#define JOBS_ACTIVE_PER_USER 1
+#define JOB_RETENTION_S 3600.0
+#define JOB_RESULT_MAX (64u << 10)
+#define ENV_VALUE_MAX 32
 
 /* ── profiles ───────────────────────────────────────────────────────────── */
 
 /* The program table and its argument rules belong to the runner (trust
  * decisions stay in the privileged service). v1 has one profile: the signed
  * build guest image, `hull test .` and `hull build .` (D2). */
-typedef struct {
+typedef struct Profile {
     const char *name;
     const char *program;
     const char *rules[2][2];             /* argv rules, literal */
@@ -83,7 +87,7 @@ static const char *const OP_STATE[] = {"pending", "done", "failed"};
 typedef struct Op {
     uid_t uid;
     char op[OP_MAX + 1];
-    char verb[48];
+    char verb[64];
     char object[32];               /* assigned at J1; "" if none */
     char digest[72];               /* sha256:<hex> of verb + canonical body */
     int state;
@@ -101,10 +105,18 @@ typedef struct Input {
     char manifest[72];
     int64_t bytes;
     int files;
-    uint64_t created_ms;
+    HvFileSet set;                 /* its files, as sealed */
+    uint64_t created_ms;           /* staged, or its last job's end: expiry counts from it */
     char op[OP_MAX + 1];
+    /* The binding it was checked for: a job must match it. */
+    const struct Profile *profile;
+    int64_t eff[HV_LIM_VALUED];
+    int mandatory[HV_LIM_COUNT];
+    int pins;                      /* jobs copying it; expiry waits */
     struct Input *next;
 } Input;
+
+struct Job;
 
 static struct {
     HvManager *m;
@@ -114,6 +126,7 @@ static struct {
     char image_sha[65];            /* the build guest image, or "" */
     Op *ops;
     Input *inputs;
+    struct Job *jobs;
     HvInFlight staging[HV_INFLIGHT_SLOTS];
 } J;
 
@@ -320,6 +333,10 @@ static void h_capabilities(KlHttpRequest *req, KlHttpResponse *res, void *ud)
     sh_json_write_string(w, "GET /v1/jobs/capabilities");
     sh_json_write_string(w, "POST /v1/inputs");
     sh_json_write_string(w, "GET /v1/operations/{op}");
+    sh_json_write_string(w, "POST /v1/jobs");
+    sh_json_write_string(w, "GET /v1/jobs/{j}");
+    sh_json_write_string(w, "POST /v1/jobs/{j}/cancel");
+    sh_json_write_string(w, "DELETE /v1/jobs/{j}");
     sh_json_write_array_end(w);
     sh_json_write_key(w, "host");
     sh_json_write_object_start(w);
@@ -336,6 +353,9 @@ static void h_capabilities(KlHttpRequest *req, KlHttpResponse *res, void *ud)
         const Profile *p = &PROFILES[i];
         sh_json_write_object_start(w);
         sh_json_write_kv_string(w, "name", p->name);
+        /* Jobs need the guest's job mode, which the signed images gain in
+         * phase C; the process backend runs the same steps on the host. */
+        sh_json_write_kv_bool(w, "jobs", !J.facts.guest_vm);
         sh_json_write_key(w, "image");
         sh_json_write_object_start(w);
         sh_json_write_kv_string(w, "role", "build");
@@ -378,12 +398,14 @@ static void h_capabilities(KlHttpRequest *req, KlHttpResponse *res, void *ud)
     sh_json_write_object_start(w);
     sh_json_write_kv_int(w, "input_s", (int64_t)(INPUT_TTL_MS / 1000));
     sh_json_write_kv_int(w, "operation_s_after_cleanup", (int64_t)RECORD_KEEP_S);
+    sh_json_write_kv_int(w, "job_s", (int64_t)JOB_RETENTION_S);
     sh_json_write_object_end(w);
     sh_json_write_key(w, "quotas");
     sh_json_write_object_start(w);
     sh_json_write_kv_int(w, "inputs_per_user", J.c->limits.max_stages_per_user);
     sh_json_write_kv_int(w, "input_mib_per_user", J.c->limits.max_stage_mib_per_user);
     sh_json_write_kv_int(w, "operations_per_user", OPS_PER_USER);
+    sh_json_write_kv_int(w, "active_jobs_per_user", JOBS_ACTIVE_PER_USER);
     sh_json_write_object_end(w);
     sh_json_write_key(w, "op");
     sh_json_write_object_start(w);
@@ -396,6 +418,16 @@ static void h_capabilities(KlHttpRequest *req, KlHttpResponse *res, void *ud)
 }
 
 /* ── operations ─────────────────────────────────────────────────────────── */
+
+static int job_cleaned(uid_t uid, const char *id);
+
+/* Whether the operation's object is gone. For a cancel or a delete, the
+ * object is the job it named. */
+static int op_object_cleaned(const Op *o)
+{
+    if (!strcmp(o->verb, "POST /v1/inputs") || !strcmp(o->verb, "POST /v1/jobs")) return o->cleanup != NULL;
+    return o->object[0] && job_cleaned(o->uid, o->object);
+}
 
 static char *op_json(const Op *o)
 {
@@ -410,9 +442,10 @@ static char *op_json(const Op *o)
     if (o->object[0] && o->state == OP_DONE) {
         sh_json_write_kv_string(&j.w, "object", o->object);
         if (!strncmp(o->object, "i-", 2)) sh_json_write_kv_string(&j.w, "input", o->object);
+        if (!strncmp(o->object, "j-", 2)) sh_json_write_kv_string(&j.w, "job", o->object);
     }
     /* Explicit, so a recorded success is never read as an available object. */
-    sh_json_write_kv_bool(&j.w, "cleaned_up", o->cleanup != NULL);
+    sh_json_write_kv_bool(&j.w, "cleaned_up", op_object_cleaned(o));
     if (o->receipt) member_raw(&j.w, "receipt", o->receipt);
     if (o->cleanup) member_raw(&j.w, "cleanup", o->cleanup);
     sh_json_write_object_end(&j.w);
@@ -473,7 +506,10 @@ static void replay(KlHttpResponse *res, const Op *o, const char *verb, const cha
         return respond_err(res, &e);
     }
     if (o->state == OP_PENDING) return respond(res, 202, op_json(o));
-    if (o->state == OP_DONE) return respond(res, o->status, done_replay_json(o));
+    /* An operation that created an object says whether the object is still
+     * there; a cancel's or a delete's receipt is returned as it was. */
+    if (o->state == OP_DONE && (!strcmp(o->verb, "POST /v1/inputs") || !strcmp(o->verb, "POST /v1/jobs")))
+        return respond(res, o->status, done_replay_json(o));
     respond(res, o->status, hv_strdup(o->receipt ? o->receipt : "{}"));
 }
 
@@ -534,26 +570,41 @@ static int is_int(const ShJsonValue *v, int64_t *out)
     return 1;
 }
 
-/* Step 4: the request's shape. Unknown fields are refused, not ignored. */
-static int input_shape(const ShJsonValue *v, InputReq *r, HvErr *e)
+/* Unknown fields are refused, not ignored. */
+static int known_fields(const ShJsonValue *v, const char *const *known, HvErr *e)
 {
-    static const char *const KNOWN[] = {"protocol", "op", "path", "profile", "limits", "mandatory", NULL};
-    memset(r, 0, sizeof *r);
     for (size_t i = 0; i < v->u.object_val.count; i++) {
         const char *k = v->u.object_val.members[i].key;
         int ok = 0;
-        for (int n = 0; KNOWN[n]; n++) ok |= !strcmp(k, KNOWN[n]);
+        for (int n = 0; known[n]; n++) ok |= !strcmp(k, known[n]);
         if (!ok) {
             hv_err_set(e, HV_USAGE, "bad_field", "unknown field %.64s", k);
             return -1;
         }
     }
+    return 0;
+}
+
+static int limits_shape(const ShJsonValue *v, InputReq *r, HvErr *e);
+
+/* Step 4: the request's shape. */
+static int input_shape(const ShJsonValue *v, InputReq *r, HvErr *e)
+{
+    static const char *const KNOWN[] = {"protocol", "op", "path", "profile", "limits", "mandatory", NULL};
+    memset(r, 0, sizeof *r);
+    if (known_fields(v, KNOWN, e) != 0) return -1;
     const char *path = hv_json_str(v, "path");
     if (!path || !*path || strlen(path) >= sizeof r->path || !hv_is_abs_clean(path)) {
         hv_err_set(e, HV_USAGE, "bad_field", "path must be an absolute, clean path");
         return -1;
     }
     snprintf(r->path, sizeof r->path, "%s", path);
+    return limits_shape(v, r, e);
+}
+
+/* The profile, limits and mandatory list: an input's and its job's. */
+static int limits_shape(const ShJsonValue *v, InputReq *r, HvErr *e)
+{
     const char *prof = hv_json_str(v, "profile");
     if (!prof || !*prof || strlen(prof) > 64) {
         hv_err_set(e, HV_USAGE, "bad_field", "profile must be a profile name");
@@ -733,12 +784,15 @@ static void input_done(void *ud)
         in->files = j->files.n;
         in->created_ms = hv_now_ms();
         snprintf(in->op, sizeof in->op, "%s", j->op->op);
+        in->profile = j->profile;
+        memcpy(in->eff, j->eff, sizeof in->eff);
+        memcpy(in->mandatory, j->mandatory, sizeof in->mandatory);
         char *receipt = input_receipt(j, in);
         if (op_finish(j->op, OP_DONE, 200, hv_strdup(receipt)) == 0) {
+            in->set = j->files;            /* the job copies exactly these */
             in->next = J.inputs;
             J.inputs = in;
             hv_reply_finish(j->reply, 200, receipt);
-            hv_files_free(&j->files);
             free(j);
             return;
         }
@@ -861,6 +915,1082 @@ static void h_inputs(KlHttpRequest *req, KlHttpResponse *res, void *ud)
     }
 }
 
+/* ── jobs ───────────────────────────────────────────────────────────────── */
+
+/* A job is one VM booted from its profile's image over a private copy of its
+ * input. Its journal (state/jobs/<id>/job.json, 0600) is written and synced
+ * at each step, before the step takes effect:
+ *
+ *   J2  admitted, with its limits and receipt (then the operation is done)
+ *   J3  starting, with its slot, before the VMM is prepared or started
+ *   J4  running, with the VMM's record (pid and start time)
+ *   J5  terminal, with its outcome
+ *
+ * A job is never launched again: recovery (hv_jobs_recover) ends every job a
+ * previous runner left, with an established outcome, aborted, or unknown
+ * with its slot fenced. */
+
+enum {
+    JS_ADMITTED, JS_STARTING, JS_RUNNING,
+    JS_EXITED, JS_SIGNALLED, JS_CANCELLED, JS_TIMED_OUT, JS_OUTPUT_LIMITED, JS_ABORTED, JS_UNKNOWN,
+    JS_COUNT
+};
+static const char *const JS_NAME[JS_COUNT] = {
+    "admitted", "starting", "running", "exited", "signalled", "cancelled", "timed_out",
+    "output_limited", "aborted", "unknown",
+};
+#define JS_TERMINAL(s) ((s) >= JS_EXITED)
+
+
+typedef struct Job {
+    char id[32];
+    uid_t owner;
+    char op[OP_MAX + 1];
+    char dir[600];
+    const Profile *profile;
+    int rule;                              /* index into profile->rules */
+    char env[3][ENV_VALUE_MAX + 1];        /* by profile->env index; "" if unset */
+    int64_t lim[HV_LIM_VALUED];
+    int mandatory[HV_LIM_COUNT];
+    char exports[EXPORTS_MAX][256];
+    int nexports;
+    char input[32], manifest[72];
+    Input *in;                             /* pinned while the job copies it */
+    int state;
+    char reason[64];
+    int exit_code, has_exit, signal_no, has_signal, recovered;
+    double admitted_at, started_at, ended_at;
+    int slot, fenced;
+    HvVmSpec spec;
+    HvVmRef vm;
+    pid_t vm_pid;
+    int vm_started, vm_exited;
+    char *vm_record;                       /* the backend's record, from J4 */
+    int64_t timer;
+    int forced;                            /* the outcome a kill was for, or -1 */
+    int result;                            /* what result.json reported (a pool job sets it) */
+    int cancel_requested;
+    int working;                           /* a pool job holds a pointer */
+    HvLogSink *sink;
+    char *receipt;                         /* the admission receipt */
+    char *cleanup;                         /* the cleanup receipt, once cleaned */
+    double cleaned_at;
+    int drives_removed;
+    int64_t bytes_reclaimed;
+    Op *delete_op;                         /* a DELETE waiting for the job to end */
+    HvReply *delete_reply;
+    HvErr err;
+    struct Job *next;
+} Job;
+
+static Job *job_find(const char *id, uid_t uid)
+{
+    for (Job *j = J.jobs; j; j = j->next)
+        if (j->owner == uid && !strcmp(j->id, id)) return j;
+    return NULL;
+}
+
+static int job_cleaned(uid_t uid, const char *id)
+{
+    const Job *j = job_find(id, uid);
+    return !j || j->cleanup != NULL;       /* a job no longer held was cleaned */
+}
+
+static int jobs_active_of(uid_t uid)
+{
+    int n = 0;
+    for (Job *j = J.jobs; j; j = j->next) n += j->owner == uid && !JS_TERMINAL(j->state);
+    return n;
+}
+
+int hv_jobs_vms(void)
+{
+    int n = 0;
+    for (Job *j = J.jobs; j; j = j->next) n += j->slot >= 0 && !j->fenced;
+    return n;
+}
+
+static int env_value_ok(const char *v)
+{
+    size_t n = strlen(v);
+    if (n == 0 || n > ENV_VALUE_MAX) return 0;
+    for (size_t i = 0; i < n; i++) {
+        char c = v[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' ||
+              c == '_' || c == '-' || c == '+' || c == '/' || c == '@' || c == ':'))
+            return 0;
+    }
+    return 1;
+}
+
+/* A relative path under /work: no empty, "." or ".." component, printable,
+ * at most 255 bytes. Links and devices are checked on extraction. */
+static int export_ok(const char *p)
+{
+    size_t n = strlen(p);
+    if (n == 0 || n > 255 || p[0] == '/' || p[n - 1] == '/') return 0;
+    for (size_t i = 0; i < n; i++)
+        if ((unsigned char)p[i] < 0x20 || p[i] == 0x7f || p[i] == '\\') return 0;
+    const char *c = p;
+    while (*c) {
+        const char *e = strchr(c, '/');
+        size_t l = e ? (size_t)(e - c) : strlen(c);
+        if (l == 0 || (l == 1 && c[0] == '.') || (l == 2 && c[0] == '.' && c[1] == '.')) return 0;
+        c += l + (e ? 1 : 0);
+    }
+    return 1;
+}
+
+static void write_json_limits(ShJsonWriter *w, const int64_t *lim)
+{
+    sh_json_write_object_start(w);
+    for (int i = 0; i < HV_LIM_VALUED; i++) sh_json_write_kv_int(w, hv_limit_name(i), lim[i]);
+    sh_json_write_object_end(w);
+}
+
+static void write_mandatory(ShJsonWriter *w, const int *mand)
+{
+    sh_json_write_array_start(w);
+    for (int i = 0; i < HV_LIM_COUNT; i++)
+        if (mand[i]) sh_json_write_string(w, hv_limit_name(i));
+    sh_json_write_array_end(w);
+}
+
+static void write_job_request(ShJsonWriter *w, const Job *j)
+{
+    sh_json_write_kv_string(w, "profile", j->profile->name);
+    sh_json_write_kv_string(w, "input", j->input);
+    sh_json_write_kv_string(w, "program", j->profile->program);
+    sh_json_write_key(w, "argv");
+    sh_json_write_array_start(w);
+    for (int k = 0; k < 2; k++) sh_json_write_string(w, j->profile->rules[j->rule][k]);
+    sh_json_write_array_end(w);
+    sh_json_write_key(w, "env");
+    sh_json_write_object_start(w);
+    for (int k = 0; k < 3; k++)
+        if (j->env[k][0]) sh_json_write_kv_string(w, j->profile->env[k], j->env[k]);
+    sh_json_write_object_end(w);
+    sh_json_write_key(w, "limits");
+    write_json_limits(w, j->lim);
+    sh_json_write_key(w, "mandatory");
+    write_mandatory(w, j->mandatory);
+    sh_json_write_kv_string(w, "on_output_limit", "stop");
+    sh_json_write_key(w, "exports");
+    sh_json_write_array_start(w);
+    for (int k = 0; k < j->nexports; k++) sh_json_write_string(w, j->exports[k]);
+    sh_json_write_array_end(w);
+}
+
+static void write_outcome(ShJsonWriter *w, const Job *j)
+{
+    if (j->reason[0]) sh_json_write_kv_string(w, "reason", j->reason);
+    else sh_json_write_kv_null(w, "reason");
+    if (j->has_exit) sh_json_write_kv_int(w, "exit_code", j->exit_code);
+    else sh_json_write_kv_null(w, "exit_code");
+    if (j->has_signal) sh_json_write_kv_int(w, "signal", j->signal_no);
+    else sh_json_write_kv_null(w, "signal");
+    sh_json_write_kv_bool(w, "recovered", j->recovered);
+}
+
+/* The journal: everything recovery needs, and nothing it must not trust. */
+static int job_write(Job *j)
+{
+    char p[700];
+    snprintf(p, sizeof p, "%s/job.json", j->dir);
+    HvJson x;
+    hv_json_init(&x);
+    ShJsonWriter *w = &x.w;
+    sh_json_write_object_start(w);
+    sh_json_write_kv_string(w, "job", j->id);
+    sh_json_write_kv_int(w, "owner", (int64_t)j->owner);
+    sh_json_write_kv_string(w, "op", j->op);
+    write_job_request(w, j);
+    sh_json_write_kv_int(w, "rule", j->rule);
+    sh_json_write_kv_string(w, "manifest", j->manifest);
+    sh_json_write_kv_string(w, "state", JS_NAME[j->state]);
+    write_outcome(w, j);
+    sh_json_write_kv_int(w, "slot", j->slot);
+    sh_json_write_kv_bool(w, "fenced", j->fenced);
+    sh_json_write_key(w, "drives");
+    sh_json_write_object_start(w);
+    for (int i = 0; i < j->spec.ndrives; i++)
+        sh_json_write_kv_string(w, j->spec.drives[i].name, j->spec.drives[i].host_path);
+    sh_json_write_object_end(w);
+    member_raw(w, "backend", j->state == JS_RUNNING || j->state == JS_STARTING ? j->vm_record : NULL);
+    hv_json_kv_fixed(w, "admitted_at", j->admitted_at, 3);
+    hv_json_kv_fixed(w, "started_at", j->started_at, 3);
+    hv_json_kv_fixed(w, "ended_at", j->ended_at, 3);
+    hv_json_kv_fixed(w, "cleaned_at", j->cleaned_at, 3);
+    member_raw(w, "receipt", j->receipt);
+    member_raw(w, "cleanup", j->cleanup);
+    sh_json_write_object_end(w);
+    char *t = hv_json_take(&x);
+    int rc = t ? hv_write_file_sync(p, t, strlen(t), 0600) : -1;
+    free(t);
+    if (rc != 0) hv_log("cannot write a job's journal", "\"job\":\"%s\"", j->id);
+    return rc;
+}
+
+static char *job_json(const Job *j)
+{
+    HvJson x;
+    hv_json_init(&x);
+    ShJsonWriter *w = &x.w;
+    sh_json_write_object_start(w);
+    sh_json_write_kv_bool(w, "ok", true);
+    sh_json_write_kv_string(w, "job", j->id);
+    sh_json_write_kv_string(w, "op", j->op);
+    sh_json_write_kv_string(w, "state", JS_NAME[j->state]);
+    sh_json_write_kv_bool(w, "terminal", JS_TERMINAL(j->state));
+    write_job_request(w, j);
+    sh_json_write_key(w, "enforcement");
+    write_enforcement(w);
+    write_outcome(w, j);
+    hv_json_kv_fixed(w, "admitted_at", j->admitted_at, 3);
+    if (j->started_at > 0) hv_json_kv_fixed(w, "started_at", j->started_at, 3);
+    else sh_json_write_kv_null(w, "started_at");
+    if (j->ended_at > 0) hv_json_kv_fixed(w, "ended_at", j->ended_at, 3);
+    else sh_json_write_kv_null(w, "ended_at");
+    if (j->started_at > 0) {
+        double end = j->ended_at > 0 ? j->ended_at : hv_wall();
+        sh_json_write_kv_int(w, "elapsed_ms", (int64_t)((end - j->started_at) * 1000.0));
+    }
+    sh_json_write_key(w, "artifacts");
+    sh_json_write_array_start(w);              /* exports arrive with the next change */
+    sh_json_write_array_end(w);
+    sh_json_write_kv_bool(w, "cleaned_up", j->cleanup != NULL);
+    if (j->cleanup) member_raw(w, "cleanup", j->cleanup);
+    sh_json_write_object_end(w);
+    return hv_json_take(&x);
+}
+
+static char *job_receipt(const Job *j)
+{
+    HvJson x;
+    hv_json_init(&x);
+    ShJsonWriter *w = &x.w;
+    sh_json_write_object_start(w);
+    sh_json_write_kv_bool(w, "ok", true);
+    sh_json_write_kv_string(w, "op", j->op);
+    sh_json_write_kv_string(w, "job", j->id);
+    sh_json_write_kv_string(w, "state", "admitted");
+    write_job_request(w, j);
+    sh_json_write_key(w, "enforcement");
+    write_enforcement(w);
+    sh_json_write_object_end(w);
+    return hv_json_take(&x);
+}
+
+/* ── the job's request ── */
+
+typedef struct {
+    InputReq lim;                          /* profile, limits, mandatory (as for an input) */
+    char input[32];
+    int rule;
+    char env[3][ENV_VALUE_MAX + 1];
+    char exports[EXPORTS_MAX][256];
+    int nexports;
+} JobReq;
+
+/* Step 4 for a job: no unknown fields; the program, argv, env and exports
+ * from the profile's table. The profile, limits and mandatory list are read
+ * as for an input. */
+static int job_shape(const ShJsonValue *v, JobReq *r, HvErr *e)
+{
+    static const char *const KNOWN[] = {"protocol", "op", "profile", "input", "program", "argv", "env",
+                                        "limits", "mandatory", "on_output_limit", "exports", NULL};
+    memset(r, 0, sizeof *r);
+    if (known_fields(v, KNOWN, e) != 0 || limits_shape(v, &r->lim, e) != 0) return -1;
+    const Profile *p = r->lim.profile;
+    const char *in = hv_json_str(v, "input");
+    if (!in || strncmp(in, "i-", 2) || strlen(in) >= sizeof r->input) {
+        hv_err_set(e, HV_USAGE, "bad_field", "input must be an input id");
+        return -1;
+    }
+    snprintf(r->input, sizeof r->input, "%s", in);
+    const char *prog = hv_json_str(v, "program");
+    if (!prog || strcmp(prog, p->program)) {
+        hv_err_set(e, HV_REFUSED, "bad_program", "program must be %s for profile %s", p->program, p->name);
+        return -1;
+    }
+    const ShJsonValue *av = sh_json_get(v, "argv");
+    r->rule = -1;
+    if (av && sh_json_type(av) == SH_JSON_ARRAY && av->u.array_val.count == 2) {
+        for (int rr = 0; rr < 2 && r->rule < 0; rr++) {
+            int same = 1;
+            for (int k = 0; k < 2; k++) {
+                const ShJsonValue *it = av->u.array_val.items[k];
+                const char *s = it && sh_json_type(it) == SH_JSON_STRING ? sh_json_as_string(it, NULL) : NULL;
+                if (!s || strcmp(s, p->rules[rr][k])) same = 0;
+            }
+            if (same) r->rule = rr;
+        }
+    }
+    if (r->rule < 0) {
+        hv_err_set(e, HV_REFUSED, "bad_argv", "argv must be one of the profile's argument rules");
+        return -1;
+    }
+    const ShJsonValue *ev = sh_json_get(v, "env");
+    if (ev) {
+        if (sh_json_type(ev) != SH_JSON_OBJECT) {
+            hv_err_set(e, HV_USAGE, "bad_field", "env must be an object");
+            return -1;
+        }
+        for (size_t i = 0; i < ev->u.object_val.count; i++) {
+            const char *k = ev->u.object_val.members[i].key;
+            const ShJsonValue *val = ev->u.object_val.members[i].value;
+            const char *s = val && sh_json_type(val) == SH_JSON_STRING ? sh_json_as_string(val, NULL) : NULL;
+            int idx = -1;
+            for (int n = 0; n < 3; n++)
+                if (!strcmp(k, p->env[n])) idx = n;
+            if (idx < 0) {
+                hv_err_set(e, HV_REFUSED, "bad_env", "env key %.64s is not allowed by profile %s", k, p->name);
+                return -1;
+            }
+            if (!s || !env_value_ok(s) || r->env[idx][0]) {
+                hv_err_set(e, HV_USAGE, "bad_field",
+                           "env.%s must be 1 to %d characters of A-Za-z0-9._-+/@:", k, ENV_VALUE_MAX);
+                return -1;
+            }
+            snprintf(r->env[idx], sizeof r->env[idx], "%s", s);
+        }
+    }
+    const char *ool = hv_json_str(v, "on_output_limit");
+    if (sh_json_get(v, "on_output_limit") && (!ool || strcmp(ool, "stop"))) {
+        hv_err_set(e, HV_USAGE, "bad_field", "on_output_limit must be \"stop\"");
+        return -1;
+    }
+    const ShJsonValue *xv = sh_json_get(v, "exports");
+    if (xv) {
+        if (sh_json_type(xv) != SH_JSON_ARRAY || xv->u.array_val.count > EXPORTS_MAX) {
+            hv_err_set(e, HV_USAGE, "bad_field", "exports must be an array of at most %d paths", EXPORTS_MAX);
+            return -1;
+        }
+        for (size_t i = 0; i < xv->u.array_val.count; i++) {
+            const ShJsonValue *it = xv->u.array_val.items[i];
+            const char *s = it && sh_json_type(it) == SH_JSON_STRING ? sh_json_as_string(it, NULL) : NULL;
+            if (!s || !export_ok(s)) {
+                hv_err_set(e, HV_USAGE, "bad_field", "exports must be relative paths under /work");
+                return -1;
+            }
+            for (int k = 0; k < r->nexports; k++)
+                if (!strcmp(r->exports[k], s)) {
+                    hv_err_set(e, HV_USAGE, "bad_field", "exports names %.64s twice", s);
+                    return -1;
+                }
+            snprintf(r->exports[r->nexports++], sizeof r->exports[0], "%s", s);
+        }
+    }
+    return 0;
+}
+
+/* The job's input, and its binding: the same profile, effective limits and
+ * mandatory list the input was checked for. */
+static Input *job_input(uid_t uid, const JobReq *r, const int64_t *eff, HvErr *e)
+{
+    Input *in = NULL;
+    for (Input *x = J.inputs; x; x = x->next)
+        if (x->owner == uid && !strcmp(x->id, r->input)) in = x;
+    if (!in) {
+        hv_err_set(e, HV_NOT_FOUND, "not_found", "no such input (staged inputs do not survive a restart)");
+        return NULL;
+    }
+    if (in->profile != r->lim.profile || memcmp(in->eff, eff, sizeof in->eff) ||
+        memcmp(in->mandatory, r->lim.mandatory, sizeof in->mandatory)) {
+        hv_err_set(e, HV_REFUSED, "input_binding",
+                   "the job's profile, limits or mandatory list differ from the input's");
+        return NULL;
+    }
+    return in;
+}
+
+/* ── the job's life ── */
+
+static void job_finish(Job *j, int state, const char *reason);
+static void op_cleaned_with(Op *o, char *note);
+static void job_delete_now(Job *j, Op *o, HvReply *reply, const char *why);
+
+static void job_prep_work(void *ud)
+{
+    Job *j = ud;
+    HvErr *e = &j->err;
+    const HvBackend *be = hv_manager_backend(J.m);
+    char src[700], tree[800], ddir[700], base[800], got[72];
+    snprintf(src, sizeof src, "%s/tree", j->in->dir);
+    snprintf(tree, sizeof tree, "%s/src-tree", j->dir);
+    /* The private copy, checked against the input's manifest: what the job
+     * gets is what was staged and reported. */
+    if (hv_copy_plain(src, tree, &j->in->set, e) != 0) return;
+    if (hv_rehash(tree, &j->in->set, got, e) != 0) return;
+    if (strcmp(got, j->manifest)) {
+        hv_err_set(e, HV_VERIFY, "input_changed", "the input no longer matches its manifest");
+        return;
+    }
+    snprintf(ddir, sizeof ddir, "%s/drives", j->dir);
+    if (hv_mkdirs(ddir, 0700) != 0) {
+        hv_err_set(e, HV_FAILED, "disk_make", "cannot create the job's drives");
+        return;
+    }
+    HvDrive *d = j->spec.drives;
+    snprintf(base, sizeof base, "%s/src", ddir);
+    d[0] = (HvDrive){"src", "", 1};
+    if (be->drive_from_tree(J.c, tree, base, "src", 1, (int)(j->in->bytes * 5 / 4 / (1 << 20)) + 32, 0,
+                            d[0].host_path, sizeof d[0].host_path, e) != 0)
+        return;
+    snprintf(base, sizeof base, "%s/out", ddir);
+    d[1] = (HvDrive){"out", "", 0};
+    /* The private copy and everything the job writes share disk_mib (D3). */
+    if (be->drive_from_tree(J.c, NULL, base, "out", 0, (int)j->lim[HV_LIM_DISK_MIB], 1000, d[1].host_path,
+                            sizeof d[1].host_path, e) != 0)
+        return;
+    j->spec.ndrives = 2;
+    hv_rmtree(tree);
+}
+
+static void job_prepare_work(void *ud)
+{
+    Job *j = ud;
+    if (hv_priv_prepare(&j->spec, &j->vm, &j->err) != 0 && !j->err.code)
+        hv_err_set(&j->err, HV_FAILED, "prepare", "cannot prepare the job's VM");
+}
+
+static void job_timeout(void *ud)
+{
+    Job *j = ud;
+    j->timer = -1;
+    if (j->forced < 0) j->forced = JS_TIMED_OUT;
+    hv_priv_kill(j->vm);
+}
+
+static void job_vm_exit(pid_t pid, int status, void *ud);
+static void job_extract_work(void *ud);
+static void job_extract_done(void *ud);
+
+static void job_start(void *ud)
+{
+    Job *j = ud;
+    j->working = 0;
+    int cfd = -1;
+    if (j->err.code) {
+        j->vm_started = 1;                 /* so removal undoes what prepare made */
+        job_finish(j, JS_ABORTED, j->err.reason);
+        return;
+    }
+    if (j->cancel_requested) {
+        j->vm_started = 1;
+        job_finish(j, JS_CANCELLED, "cancelled before the VM started");
+        return;
+    }
+    if (hv_priv_start(j->vm, &j->vm_pid, &cfd, &j->err) != 0) {
+        j->vm_started = 1;
+        job_finish(j, JS_ABORTED, j->err.reason[0] ? j->err.reason : "vmm_start");
+        return;
+    }
+    j->vm_started = 1;
+    HvJson x;
+    hv_json_init(&x);
+    if (hv_priv_record(j->vm, &x.w) == 0) j->vm_record = hv_json_take(&x);
+    else hv_json_free(&x);
+    j->state = JS_RUNNING;                 /* J4 */
+    j->started_at = hv_wall();
+    job_write(j);
+    hv_logsink_attach(j->sink, cfd);
+    hv_children_watch(j->vm_pid, job_vm_exit, j);
+    j->timer = kl_timer_add(hv_manager_ev(J.m), (uint64_t)j->lim[HV_LIM_WALL_MS], job_timeout, j);
+}
+
+static void job_prep_done(void *ud)
+{
+    Job *j = ud;
+    j->working = 0;
+    if (j->in) {
+        j->in->pins--;
+        j->in->created_ms = hv_now_ms();
+        j->in = NULL;
+    }
+    if (j->err.code) return job_finish(j, JS_ABORTED, j->err.reason);
+    if (j->cancel_requested) return job_finish(j, JS_CANCELLED, "cancelled before the VM started");
+    HvVmSpec *sp = &j->spec;
+    snprintf(sp->run_id, sizeof sp->run_id, "%s", j->id);
+    snprintf(sp->kind, sizeof sp->kind, "job");
+    snprintf(sp->kernel, sizeof sp->kernel, "%s", J.c->vm.kernel);
+    snprintf(sp->rootfs, sizeof sp->rootfs, "%s", J.c->vm.build_rootfs);
+    sp->vcpus = (int)j->lim[HV_LIM_VCPUS];
+    sp->mem_mib = (int)j->lim[HV_LIM_MEM_MIB];
+    sp->slot = j->slot;
+    HvBuf g = {0};
+    hv_buf_fmt(&g, "init=/sbin/hull-vm-init hullvm.mode=job hullvm.job=%s", j->profile->rules[j->rule][0]);
+    for (int k = 0; k < 3; k++)
+        if (j->env[k][0]) hv_buf_fmt(&g, " hullvm.env.%s=%s", j->profile->env[k], j->env[k]);
+    int fits = g.len < sizeof sp->guest_args;
+    if (fits) snprintf(sp->guest_args, sizeof sp->guest_args, "%s", g.p);
+    hv_buf_free(&g);
+    if (!fits) {
+        hv_err_set(&j->err, HV_FAILED, "guest_args", "the job's settings do not fit the command line");
+        return job_finish(j, JS_ABORTED, j->err.reason);
+    }
+    snprintf(sp->log_path, sizeof sp->log_path, "%s/console.log", j->dir);
+    j->state = JS_STARTING;                /* J3: a VM may exist from here */
+    if (job_write(j) != 0) {
+        hv_err_set(&j->err, HV_FAILED, "journal", "cannot record the job");
+        return job_finish(j, JS_ABORTED, j->err.reason);
+    }
+    j->working = 1;
+    if (hv_manager_submit(J.m, job_prepare_work, job_start, j) != 0) {
+        j->working = 0;
+        job_finish(j, JS_ABORTED, "busy");
+    }
+}
+
+static void job_vm_exit(pid_t pid, int status, void *ud)
+{
+    (void)pid;
+    (void)status;
+    Job *j = ud;
+    j->vm_exited = 1;
+    hv_priv_exited(j->vm);
+    hv_logsink_close(j->sink);
+    if (j->timer >= 0) kl_timer_cancel(hv_manager_ev(J.m), j->timer);
+    j->timer = -1;
+    if (j->forced >= 0) {
+        const char *why = j->forced == JS_CANCELLED ? "cancelled" : "wall_ms";
+        return job_finish(j, j->forced, why);
+    }
+    j->working = 1;
+    if (hv_manager_submit(J.m, job_extract_work, job_extract_done, j) != 0) {
+        j->working = 0;
+        job_finish(j, JS_ABORTED, "busy");
+    }
+}
+
+/* What the guest reported in result.json, from the parse worker's summary
+ * (never parsed as root). Returns the terminal state, or -1 if there is no
+ * complete report. */
+static int job_read_result(Job *j, HvVmRef vm, const char *scratch_dir)
+{
+    char out[800], rp[900];
+    snprintf(out, sizeof out, "%s/out-files", scratch_dir);
+    hv_rmtree(out);
+    static const char *const gpaths[] = {"/result.json"};
+    static const char *const gnames[] = {"result.json"};
+    static const uint64_t gcaps[] = {JOB_RESULT_MAX};
+    HvErr e = {0};
+    if (hv_priv_extract(vm, "out", j->dir, gpaths, gnames, gcaps, 1, out, &e) != 0) {
+        hv_err_clear(&e);
+        return -1;
+    }
+    snprintf(rp, sizeof rp, "%s/result.json", out);
+    struct stat sb;
+    if (lstat(rp, &sb) != 0) {
+        hv_rmtree(out);
+        return -1;
+    }
+    SHArena *a = NULL;
+    ShJsonValue *v = NULL;
+    int state = -1;
+    if (hv_priv_parse("result", rp, &vm, &a, &v, &e) == 0) {
+        const ShJsonValue *valid = sh_json_get(v, "valid");
+        const ShJsonValue *doc = sh_json_get(v, "document");
+        const char *st = valid && sh_json_type(valid) == SH_JSON_BOOL && valid->u.bool_val
+                             ? hv_json_str(v, "status") : NULL;
+        int64_t n = 0;
+        if (st && !strcmp(st, "exited") && is_int(sh_json_get(doc, "exit_code"), &n) && n >= 0 && n <= 255) {
+            state = JS_EXITED;
+            j->exit_code = (int)n;
+            j->has_exit = 1;
+        } else if (st && !strcmp(st, "signalled") && is_int(sh_json_get(doc, "signal"), &n) && n >= 1 &&
+                   n <= 128) {
+            state = JS_SIGNALLED;
+            j->signal_no = (int)n;
+            j->has_signal = 1;
+        } else if (st && !strcmp(st, "failed")) {
+            state = JS_ABORTED;
+            snprintf(j->reason, sizeof j->reason, "guest_setup_failed");
+        }
+    }
+    hv_err_clear(&e);
+    if (a) sh_arena_free(a);
+    hv_rmtree(out);
+    return state;
+}
+
+static void job_extract_work(void *ud)
+{
+    Job *j = ud;
+    /* Dev-mode test hook: the guest has written its result; J5 is not yet. */
+    if (J.c->test_job_hold_s) sleep((unsigned)J.c->test_job_hold_s);
+    j->result = job_read_result(j, j->vm, j->dir);
+}
+
+static void job_extract_done(void *ud)
+{
+    Job *j = ud;
+    j->working = 0;
+    int st = j->result;
+    if (st < 0) return job_finish(j, JS_ABORTED, "no_result");
+    job_finish(j, st, st == JS_ABORTED ? j->reason : NULL);
+}
+
+static int64_t tree_bytes(const char *path, int depth)
+{
+    struct stat sb;
+    if (depth > 64 || lstat(path, &sb) != 0) return 0;
+    if (!S_ISDIR(sb.st_mode)) return S_ISREG(sb.st_mode) ? (int64_t)sb.st_blocks * 512 : 0;
+    int64_t n = 0;
+    DIR *d = opendir(path);
+    struct dirent *de;
+    while (d && (de = readdir(d))) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+        char p[1200];
+        if (snprintf(p, sizeof p, "%s/%s", path, de->d_name) >= (int)sizeof p) continue;
+        n += tree_bytes(p, depth + 1);
+    }
+    if (d) closedir(d);
+    return n;
+}
+
+/* The job's drives and scratch trees: what it held while it ran. Counted
+ * into its cleanup receipt. Safe to run again (recovery). */
+static void job_reclaim(Job *j)
+{
+    static const char *const names[] = {"drives", "src-tree", "out-files", NULL};
+    for (int i = 0; names[i]; i++) {
+        char p[800];
+        snprintf(p, sizeof p, "%s/%s", j->dir, names[i]);
+        struct stat sb;
+        if (lstat(p, &sb) != 0) continue;
+        if (!strcmp(names[i], "drives")) {
+            DIR *d = opendir(p);
+            struct dirent *de;
+            while (d && (de = readdir(d))) j->drives_removed += de->d_name[0] != '.';
+            if (d) closedir(d);
+        }
+        j->bytes_reclaimed += tree_bytes(p, 0);
+        hv_rmtree(p);
+    }
+}
+
+typedef struct { Job *j; } ReclaimJob;
+static void job_reclaim_work(void *ud) { job_reclaim(((ReclaimJob *)ud)->j); }
+static void job_reclaim_done(void *ud)
+{
+    ReclaimJob *r = ud;
+    Job *j = r->j;
+    free(r);
+    j->working = 0;
+    if (j->delete_op) {
+        Op *o = j->delete_op;
+        HvReply *rep = j->delete_reply;
+        j->delete_op = NULL;
+        j->delete_reply = NULL;
+        job_delete_now(j, o, rep, "deleted");
+    }
+}
+
+/* J5: the outcome, recorded; then the VM, its slot and its drives go. */
+static void job_finish(Job *j, int state, const char *reason)
+{
+    if (JS_TERMINAL(j->state)) return;
+    if (j->in) {
+        j->in->pins--;
+        j->in = NULL;
+    }
+    /* An input expires an hour after its last job ends. */
+    for (Input *in = J.inputs; in; in = in->next)
+        if (in->owner == j->owner && !strcmp(in->id, j->input)) in->created_ms = hv_now_ms();
+    j->state = state;
+    if (reason && !j->reason[0]) snprintf(j->reason, sizeof j->reason, "%s", reason);
+    j->ended_at = hv_wall();
+    if (j->timer >= 0) kl_timer_cancel(hv_manager_ev(J.m), j->timer);
+    j->timer = -1;
+    job_write(j);
+    if (j->vm_started) hv_priv_remove(j->vm);
+    j->vm_started = 0;
+    if (j->slot >= 0 && !j->fenced) hv_manager_slot_free(J.m, j->slot);
+    if (!j->fenced) j->slot = -1;
+    if (j->sink) {
+        hv_logsink_free(j->sink);
+        j->sink = NULL;
+    }
+    ReclaimJob *r = hv_xcalloc(1, sizeof *r);
+    r->j = j;
+    j->working = 1;
+    if (hv_manager_submit(J.m, job_reclaim_work, job_reclaim_done, r) != 0) {
+        job_reclaim(j);
+        job_reclaim_done(r);
+    }
+}
+
+/* Stop a job that has not ended, for a cancel or a delete: the outcome is
+ * recorded when its VMM is gone (or at once if it never started). */
+static void job_cancel(Job *j)
+{
+    if (JS_TERMINAL(j->state)) return;
+    j->cancel_requested = 1;
+    if (j->vm_started && !j->vm_exited) {
+        if (j->forced < 0) j->forced = JS_CANCELLED;
+        hv_priv_kill(j->vm);
+    }
+    /* Otherwise the step in flight sees cancel_requested and ends it. */
+}
+
+/* ── cleanup ── */
+
+static char *job_cleanup_receipt(Job *j, const char *why, int64_t extra_bytes, int artifacts)
+{
+    HvJson x;
+    hv_json_init(&x);
+    ShJsonWriter *w = &x.w;
+    sh_json_write_object_start(w);
+    sh_json_write_kv_string(w, "reason", why);
+    sh_json_write_kv_string(w, "vm", j->fenced ? "fenced" : j->state == JS_UNKNOWN ? "unknown" : "reaped");
+    sh_json_write_kv_string(w, "slot", j->fenced ? "fenced" : "freed");
+    sh_json_write_kv_int(w, "drives_removed", j->drives_removed);
+    sh_json_write_kv_int(w, "bytes_reclaimed", j->bytes_reclaimed + extra_bytes);
+    sh_json_write_kv_int(w, "artifacts_removed", artifacts);
+    hv_json_kv_fixed(w, "at", hv_wall(), 3);
+    sh_json_write_object_end(w);
+    return hv_json_take(&x);
+}
+
+/* A terminal job's files go; its journal stays, with the cleanup receipt,
+ * as long as its operation record (24 hours). */
+static void job_clean(Job *j, const char *why)
+{
+    if (j->cleanup) return;
+    int64_t bytes = 0;
+    DIR *d = opendir(j->dir);
+    struct dirent *de;
+    while (d && (de = readdir(d))) {
+        if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..") || !strcmp(de->d_name, "job.json")) continue;
+        char p[900];
+        snprintf(p, sizeof p, "%s/%s", j->dir, de->d_name);
+        bytes += tree_bytes(p, 0);
+        struct stat sb;
+        if (lstat(p, &sb) == 0 && S_ISDIR(sb.st_mode)) hv_rmtree(p);
+        else unlink(p);
+    }
+    if (d) closedir(d);
+    j->cleanup = job_cleanup_receipt(j, why, bytes, 0);
+    j->cleaned_at = hv_wall();
+    job_write(j);
+    Op *o = op_find(j->owner, j->op);
+    if (o) op_cleaned_with(o, hv_strdup(j->cleanup));
+}
+
+static char *job_delete_json(const Job *j, const Op *o)
+{
+    HvJson x;
+    hv_json_init(&x);
+    sh_json_write_object_start(&x.w);
+    sh_json_write_kv_bool(&x.w, "ok", true);
+    sh_json_write_kv_string(&x.w, "op", o->op);
+    sh_json_write_kv_string(&x.w, "job", j->id);
+    sh_json_write_kv_string(&x.w, "state", JS_NAME[j->state]);
+    member_raw(&x.w, "cleanup", j->cleanup);
+    sh_json_write_object_end(&x.w);
+    return hv_json_take(&x);
+}
+
+static void job_delete_now(Job *j, Op *o, HvReply *reply, const char *why)
+{
+    job_clean(j, why);
+    char *body = job_delete_json(j, o);
+    if (op_finish(o, OP_DONE, 200, hv_strdup(body)) != 0)
+        hv_log("cannot record an operation's outcome", "\"op\":\"%s\"", o->op);
+    if (reply) hv_reply_finish(reply, 200, body);
+    else free(body);
+}
+
+/* ── routes ── */
+
+static ShJsonValue *jobs_body(KlHttpRequest *req, SHArena **a, HvErr *e)
+{
+    KlHttpBufReader *br = (KlHttpBufReader *)req->body_reader;
+    ShJsonValue *v = br && br->len ? hv_json_parse(br->data, br->len, a) : NULL;
+    if (!v || sh_json_type(v) != SH_JSON_OBJECT) {
+        hv_err_set(e, HV_USAGE, "bad_json", "the request body must be a JSON object");
+        return NULL;
+    }
+    return v;
+}
+
+/* Protocol (body), op id and digest; then the operation: a replay or a
+ * conflict is answered here (returns 1), a new one gets J1 (*out). */
+static int op_begin(KlHttpRequest *req, KlHttpResponse *res, ShJsonValue *v, uid_t uid, const char *verb,
+                    const char *object, Op **out, HvErr *e)
+{
+    const char *bp = hv_json_str(v, "protocol");
+    const char *hp = kl_http_request_header(req, PROTO_HDR);
+    const char *op = hv_json_str(v, "op");
+    char digest[72];
+    if (!bp || !hp || strcmp(bp, hp))
+        hv_err_set(e, HV_USAGE, "unsupported_protocol", "the body's protocol must match %s", PROTO_HDR);
+    else if (!valid_op(op))
+        hv_err_set(e, HV_USAGE, "bad_field", "op must be %d to %d characters of A-Za-z0-9_-", OP_MIN, OP_MAX);
+    else if (request_digest(verb, v, digest) != 0)
+        hv_err_set(e, HV_USAGE, "bad_json", "the request repeats a key");
+    if (e->code) return -1;
+    Op *o = op_find(uid, op);
+    if (o) {
+        replay(res, o, verb, digest);
+        return 1;
+    }
+    if (ops_of(uid) >= OPS_PER_USER) {
+        hv_err_set(e, HV_BUSY, "over_quota", "you have %d operation records (limit %d)", OPS_PER_USER,
+                   OPS_PER_USER);
+        return -1;
+    }
+    o = hv_xcalloc(1, sizeof *o);
+    o->uid = uid;
+    snprintf(o->op, sizeof o->op, "%s", op);
+    snprintf(o->verb, sizeof o->verb, "%s", verb);
+    snprintf(o->digest, sizeof o->digest, "%s", digest);
+    snprintf(o->object, sizeof o->object, "%s", object);
+    o->state = OP_PENDING;
+    o->created = hv_wall();
+    if (op_write(o) != 0) {            /* J1 */
+        op_free(o);
+        hv_err_set(e, HV_FAILED, "journal", "cannot record the operation");
+        return -1;
+    }
+    o->next = J.ops;
+    J.ops = o;
+    *out = o;
+    return 0;
+}
+
+/* POST /v1/jobs: checks 1 to 8 again (capacity can change after staging),
+ * the input's binding, one active job per user and a free slot, all before
+ * anything is allocated. Answers 202 at J2 and never waits for the job. */
+static void h_jobs(KlHttpRequest *req, KlHttpResponse *res, void *ud)
+{
+    (void)ud;
+    static const char VERB[] = "POST /v1/jobs";
+    HvErr e = {0};
+    uid_t uid;
+    gid_t gid;
+    SHArena *a = NULL;
+    if (front(req, &uid, &gid, &e) != 0 || no_query(req, &e) != 0) return respond_err(res, &e);
+    ShJsonValue *v = jobs_body(req, &a, &e);
+    if (!v) {
+        if (a) sh_arena_free(a);
+        return respond_err(res, &e);
+    }
+    char id[32];
+    hv_random_id("j-", id, sizeof id);
+    Op *o = NULL;
+    int rc = op_begin(req, res, v, uid, VERB, id, &o, &e);
+    if (rc != 0) {
+        sh_arena_free(a);
+        if (rc < 0) respond_err(res, &e);
+        return;
+    }
+    JobReq r;
+    int64_t eff[HV_LIM_VALUED];
+    Input *in = NULL;
+    int slot = -1;
+    if (job_shape(v, &r, &e) == 0 &&
+        hv_admit_limits(&J.facts, &J.table, r.lim.req, r.lim.req_set, r.lim.mandatory, eff, &e) == 0) {
+        if (J.facts.guest_vm)
+            /* The signed guest images have no job mode yet (phase C). */
+            hv_err_set(&e, HV_USAGE, "unsupported_profile",
+                       "profile %s needs a guest image with job mode; this host's has none yet", r.lim.profile->name);
+        else if (jobs_active_of(uid) >= JOBS_ACTIVE_PER_USER)
+            hv_err_set(&e, HV_BUSY, "over_quota", "you have %d active job (limit %d)", jobs_active_of(uid),
+                       JOBS_ACTIVE_PER_USER);
+        else if ((in = job_input(uid, &r, eff, &e)) == NULL)
+            ;
+        else if (hv_manager_vms_total(J.m) >= J.c->limits.max_runs ||
+                 (slot = hv_manager_slot_alloc(J.m)) < 0)
+            hv_err_set(&e, HV_BUSY, "no_slots", "no free VM slot; retry later with a new op");
+    }
+    sh_arena_free(a);
+    if (e.code) {
+        op_fail(o, &e);
+        return respond_err(res, &e);
+    }
+    Job *j = hv_xcalloc(1, sizeof *j);
+    snprintf(j->id, sizeof j->id, "%s", id);
+    j->owner = uid;
+    snprintf(j->op, sizeof j->op, "%s", o->op);
+    hv_state(J.c, j->dir, sizeof j->dir, "jobs", j->id);
+    j->profile = r.lim.profile;
+    j->rule = r.rule;
+    memcpy(j->env, r.env, sizeof j->env);
+    memcpy(j->lim, eff, sizeof j->lim);
+    memcpy(j->mandatory, r.lim.mandatory, sizeof j->mandatory);
+    memcpy(j->exports, r.exports, sizeof j->exports);
+    j->nexports = r.nexports;
+    snprintf(j->input, sizeof j->input, "%s", in->id);
+    snprintf(j->manifest, sizeof j->manifest, "%s", in->manifest);
+    j->state = JS_ADMITTED;
+    j->slot = slot;
+    j->timer = -1;
+    j->forced = -1;
+    j->admitted_at = hv_wall();
+    j->receipt = job_receipt(j);
+    /* J2: the job, then the operation. A crash between the two leaves a job
+     * whose operation recovery completes, so a retry still finds it. */
+    if (hv_mkdirs(j->dir, 0711) != 0 || chmod(j->dir, 0711) != 0 || job_write(j) != 0) {
+        hv_rmtree(j->dir);
+        hv_manager_slot_free(J.m, slot);
+        free(j->receipt);
+        free(j);
+        hv_err_set(&e, HV_FAILED, "journal", "cannot record the job");
+        op_fail(o, &e);
+        return respond_err(res, &e);
+    }
+    j->next = J.jobs;
+    J.jobs = j;
+    if (op_finish(o, OP_DONE, 202, hv_strdup(j->receipt)) != 0)
+        hv_log("cannot record an operation's outcome; recovery completes it", "\"op\":\"%s\"", o->op);
+    {
+        char lp[700];
+        snprintf(lp, sizeof lp, "%s/console.log", j->dir);
+        j->sink = hv_logsink_new(hv_manager_ev(J.m), lp, (uint64_t)J.c->vm.max_log_mib << 20);
+    }
+    j->in = in;
+    in->pins++;
+    respond(res, 202, hv_strdup(j->receipt));
+    j->working = 1;
+    if (hv_manager_submit(J.m, job_prep_work, job_prep_done, j) != 0) {
+        j->working = 0;
+        job_finish(j, JS_ABORTED, "busy");
+    }
+}
+
+static int job_param(KlHttpRequest *req, char *out, size_t n)
+{
+    size_t l = 0;
+    const char *v = kl_http_request_param(req, "id", &l);
+    if (!v || l == 0 || l >= n) return -1;
+    memcpy(out, v, l);
+    out[l] = 0;
+    if (strncmp(out, "j-", 2) || l < 3) return -1;
+    for (size_t i = 2; i < l; i++)
+        if (!((out[i] >= '0' && out[i] <= '9') || (out[i] >= 'a' && out[i] <= 'f'))) return -1;
+    return 0;
+}
+
+static void h_job_get(KlHttpRequest *req, KlHttpResponse *res, void *ud)
+{
+    (void)ud;
+    HvErr e = {0};
+    uid_t uid;
+    gid_t gid;
+    if (front(req, &uid, &gid, &e) != 0 || no_query(req, &e) != 0) return respond_err(res, &e);
+    char id[32];
+    Job *j = job_param(req, id, sizeof id) == 0 ? job_find(id, uid) : NULL;
+    if (!j) {
+        hv_err_set(&e, HV_NOT_FOUND, "not_found", "no such job");
+        return respond_err(res, &e);
+    }
+    respond(res, 200, job_json(j));
+}
+
+/* POST /v1/jobs/{j}/cancel: records intent; the outcome is the job's
+ * terminal state. Idempotent, with op. */
+static void h_job_cancel(KlHttpRequest *req, KlHttpResponse *res, void *ud)
+{
+    (void)ud;
+    HvErr e = {0};
+    uid_t uid;
+    gid_t gid;
+    SHArena *a = NULL;
+    if (front(req, &uid, &gid, &e) != 0 || no_query(req, &e) != 0) return respond_err(res, &e);
+    char id[32] = "", verb[64];
+    int idok = job_param(req, id, sizeof id) == 0;
+    snprintf(verb, sizeof verb, "POST /v1/jobs/%s/cancel", idok ? id : "?");
+    ShJsonValue *v = jobs_body(req, &a, &e);
+    if (!v) {
+        if (a) sh_arena_free(a);
+        return respond_err(res, &e);
+    }
+    Op *o = NULL;
+    int rc = op_begin(req, res, v, uid, verb, idok ? id : "", &o, &e);
+    if (rc != 0) {
+        sh_arena_free(a);
+        if (rc < 0) respond_err(res, &e);
+        return;
+    }
+    if (v->u.object_val.count != 2)
+        hv_err_set(&e, HV_USAGE, "bad_field", "a cancel carries only protocol and op");
+    sh_arena_free(a);
+    Job *j = e.code || !idok ? NULL : job_find(id, uid);
+    if (!e.code && !j) hv_err_set(&e, HV_NOT_FOUND, "not_found", "no such job");
+    if (e.code) {
+        op_fail(o, &e);
+        return respond_err(res, &e);
+    }
+    int was_terminal = JS_TERMINAL(j->state);
+    job_cancel(j);
+    HvJson x;
+    hv_json_init(&x);
+    sh_json_write_object_start(&x.w);
+    sh_json_write_kv_bool(&x.w, "ok", true);
+    sh_json_write_kv_string(&x.w, "op", o->op);
+    sh_json_write_kv_string(&x.w, "job", j->id);
+    sh_json_write_kv_string(&x.w, "cancel", was_terminal ? "already_terminal" : "requested");
+    sh_json_write_object_end(&x.w);
+    char *body = hv_json_take(&x);
+    if (op_finish(o, OP_DONE, 202, hv_strdup(body)) != 0)
+        hv_log("cannot record an operation's outcome", "\"op\":\"%s\"", o->op);
+    respond(res, 202, body);
+}
+
+/* DELETE /v1/jobs/{j}: cancels a job that has not ended, removes its files,
+ * and returns the cleanup receipt once all of it is gone. Idempotent, with
+ * op; a job already cleaned returns its receipt again. */
+static void h_job_delete(KlHttpRequest *req, KlHttpResponse *res, void *ud)
+{
+    (void)ud;
+    HvErr e = {0};
+    uid_t uid;
+    gid_t gid;
+    SHArena *a = NULL;
+    if (front(req, &uid, &gid, &e) != 0 || no_query(req, &e) != 0) return respond_err(res, &e);
+    char id[32] = "", verb[64];
+    int idok = job_param(req, id, sizeof id) == 0;
+    snprintf(verb, sizeof verb, "DELETE /v1/jobs/%s", idok ? id : "?");
+    ShJsonValue *v = jobs_body(req, &a, &e);
+    if (!v) {
+        if (a) sh_arena_free(a);
+        return respond_err(res, &e);
+    }
+    Op *o = NULL;
+    int rc = op_begin(req, res, v, uid, verb, idok ? id : "", &o, &e);
+    if (rc != 0) {
+        sh_arena_free(a);
+        if (rc < 0) respond_err(res, &e);
+        return;
+    }
+    if (v->u.object_val.count != 2)
+        hv_err_set(&e, HV_USAGE, "bad_field", "a delete carries only protocol and op");
+    sh_arena_free(a);
+    Job *j = e.code || !idok ? NULL : job_find(id, uid);
+    if (!e.code && !j) hv_err_set(&e, HV_NOT_FOUND, "not_found", "no such job");
+    if (!e.code && j->delete_op) hv_err_set(&e, HV_BUSY, "busy", "a delete of this job is in progress");
+    if (e.code) {
+        op_fail(o, &e);
+        return respond_err(res, &e);
+    }
+    if (JS_TERMINAL(j->state) && !j->working) {
+        char *body;
+        job_clean(j, "deleted");
+        body = job_delete_json(j, o);
+        if (op_finish(o, OP_DONE, 200, hv_strdup(body)) != 0)
+            hv_log("cannot record an operation's outcome", "\"op\":\"%s\"", o->op);
+        return respond(res, 200, body);
+    }
+    /* Not ended yet, or its drives are still being reclaimed: answered when
+     * they are (job_reclaim_done). */
+    j->delete_op = o;
+    j->delete_reply = hv_reply_suspend(J.m, req, PROTO_HDR, PROTO);
+    if (!j->delete_reply) respond(res, 202, op_json(o));   /* pending: GET /v1/operations follows it */
+    job_cancel(j);
+}
+
 /* ── lifecycle ──────────────────────────────────────────────────────────── */
 
 static char *cleanup_note(const char *reason, int64_t bytes)
@@ -869,11 +1999,19 @@ static char *cleanup_note(const char *reason, int64_t bytes)
     hv_json_init(&j);
     sh_json_write_object_start(&j.w);
     sh_json_write_kv_string(&j.w, "reason", reason);
-    sh_json_write_kv_string(&j.w, "input", "removed");
+    sh_json_write_kv_string(&j.w, "input", "removed");  /* an input's note; a job's is its receipt */
     if (bytes >= 0) sh_json_write_kv_int(&j.w, "bytes_reclaimed", bytes);
     hv_json_kv_fixed(&j.w, "at", hv_wall(), 3);
     sh_json_write_object_end(&j.w);
     return hv_json_take(&j);
+}
+
+static void op_cleaned_with(Op *o, char *note /* taken */)
+{
+    free(o->cleanup);
+    o->cleanup = note;
+    o->cleaned = hv_wall();
+    if (op_write(o) != 0) hv_log("cannot record an operation's cleanup", "\"op\":\"%s\"", o->op);
 }
 
 static void op_cleaned(Op *o, const char *reason, int64_t bytes)
@@ -889,17 +2027,34 @@ void hv_jobs_gc(void)
     uint64_t now = hv_now_ms();
     for (Input **pp = &J.inputs; *pp;) {
         Input *in = *pp;
-        if (now - in->created_ms > INPUT_TTL_MS) {
+        if (in->pins == 0 && now - in->created_ms > INPUT_TTL_MS) {
             *pp = in->next;
             remove_tree(in->dir);
             Op *o = op_find(in->owner, in->op);
             if (o) op_cleaned(o, "expired", in->bytes);
+            hv_files_free(&in->set);
             free(in);
         } else {
             pp = &in->next;
         }
     }
     double t = hv_wall();
+    for (Job **pp = &J.jobs; *pp;) {
+        Job *j = *pp;
+        if (JS_TERMINAL(j->state) && !j->working && !j->delete_op) {
+            if (!j->cleanup && t - j->ended_at > JOB_RETENTION_S) job_clean(j, "expired");
+            if (j->cleanup && t - j->cleaned_at > RECORD_KEEP_S && !j->fenced) {
+                *pp = j->next;
+                hv_rmtree(j->dir);
+                free(j->vm_record);
+                free(j->receipt);
+                free(j->cleanup);
+                free(j);
+                continue;
+            }
+        }
+        pp = &j->next;
+    }
     for (Op **pp = &J.ops; *pp;) {
         Op *o = *pp;
         double since = o->state == OP_FAILED ? o->finished : o->cleaned;
@@ -960,12 +2115,234 @@ static Op *op_load(const char *path, uid_t uid, const char *name)
     return o;
 }
 
-int hv_jobs_recover(void)
+/* ── recovery ── */
+
+static Job *job_load(const char *dir, const char *name)
+{
+    char p[900];
+    snprintf(p, sizeof p, "%s/%s/job.json", dir, name);
+    char *t = NULL;
+    size_t n = 0;
+    if (hv_read_file(p, 1u << 20, &t, &n) != 0) return NULL;
+    SHArena *a = NULL;
+    ShJsonValue *v = hv_json_parse(t, n, &a);
+    free(t);
+    Job *j = NULL;
+    const char *id = v ? hv_json_str(v, "job") : NULL, *op = v ? hv_json_str(v, "op") : NULL;
+    const char *st = v ? hv_json_str(v, "state") : NULL, *prof = v ? hv_json_str(v, "profile") : NULL;
+    const char *input = v ? hv_json_str(v, "input") : NULL, *man = v ? hv_json_str(v, "manifest") : NULL;
+    int64_t owner = -1, rule = -1, slot = -1;
+    int state = -1;
+    for (int i = 0; st && i < JS_COUNT; i++)
+        if (!strcmp(st, JS_NAME[i])) state = i;
+    const Profile *pr = profile_named(prof);
+    if (!v || !id || strcmp(id, name) || !op || !valid_op(op) || state < 0 || !pr || !input || !man ||
+        strlen(input) >= sizeof j->input || strlen(man) >= sizeof j->manifest ||
+        !is_int(sh_json_get(v, "owner"), &owner) || owner < 0 || !is_int(sh_json_get(v, "rule"), &rule) ||
+        rule < 0 || rule > 1 || !is_int(sh_json_get(v, "slot"), &slot)) {
+        if (a) sh_arena_free(a);
+        return NULL;
+    }
+    j = hv_xcalloc(1, sizeof *j);
+    snprintf(j->id, sizeof j->id, "%s", id);
+    j->owner = (uid_t)owner;
+    snprintf(j->op, sizeof j->op, "%s", op);
+    snprintf(j->dir, sizeof j->dir, "%s/%s", dir, name);
+    j->profile = pr;
+    j->rule = (int)rule;
+    snprintf(j->input, sizeof j->input, "%s", input);
+    snprintf(j->manifest, sizeof j->manifest, "%s", man);
+    j->state = state;
+    j->slot = (int)slot;
+    j->timer = -1;
+    j->forced = -1;
+    const ShJsonValue *fv = sh_json_get(v, "fenced");
+    j->fenced = fv && sh_json_type(fv) == SH_JSON_BOOL && fv->u.bool_val;
+    const ShJsonValue *env = sh_json_get(v, "env");
+    for (int k = 0; k < 3; k++) {
+        const char *ev = env ? hv_json_str(env, pr->env[k]) : NULL;
+        if (ev && env_value_ok(ev)) snprintf(j->env[k], sizeof j->env[k], "%s", ev);
+    }
+    const ShJsonValue *lim = sh_json_get(v, "limits");
+    for (int k = 0; k < HV_LIM_VALUED; k++) {
+        int64_t x = 0;
+        if (lim && is_int(sh_json_get(lim, hv_limit_name(k)), &x)) j->lim[k] = x;
+    }
+    const ShJsonValue *man_l = sh_json_get(v, "mandatory");
+    for (size_t k = 0; man_l && sh_json_type(man_l) == SH_JSON_ARRAY && k < man_l->u.array_val.count; k++) {
+        int idx = hv_limit_index(sh_json_as_string(man_l->u.array_val.items[k], ""));
+        if (idx >= 0) j->mandatory[idx] = 1;
+    }
+    const ShJsonValue *xs = sh_json_get(v, "exports");
+    for (size_t k = 0; xs && sh_json_type(xs) == SH_JSON_ARRAY && k < xs->u.array_val.count &&
+                       j->nexports < EXPORTS_MAX; k++) {
+        const char *x = sh_json_as_string(xs->u.array_val.items[k], "");
+        if (export_ok(x)) snprintf(j->exports[j->nexports++], sizeof j->exports[0], "%s", x);
+    }
+    const char *rs = hv_json_str(v, "reason");
+    if (rs) snprintf(j->reason, sizeof j->reason, "%s", rs);
+    int64_t x = 0;
+    if (is_int(sh_json_get(v, "exit_code"), &x)) j->exit_code = (int)x, j->has_exit = 1;
+    if (is_int(sh_json_get(v, "signal"), &x)) j->signal_no = (int)x, j->has_signal = 1;
+    const ShJsonValue *rec = sh_json_get(v, "recovered");
+    j->recovered = rec && sh_json_type(rec) == SH_JSON_BOOL && rec->u.bool_val;
+    j->admitted_at = sh_json_as_double(sh_json_get(v, "admitted_at"), 0);
+    j->started_at = sh_json_as_double(sh_json_get(v, "started_at"), 0);
+    j->ended_at = sh_json_as_double(sh_json_get(v, "ended_at"), 0);
+    j->cleaned_at = sh_json_as_double(sh_json_get(v, "cleaned_at"), 0);
+    const ShJsonValue *dr = sh_json_get(v, "drives");
+    static const char *const DN[2] = {"src", "out"};
+    for (int k = 0; k < 2; k++) {
+        const char *hp = dr ? hv_json_str(dr, DN[k]) : NULL;
+        if (!hp || strlen(hp) >= sizeof j->spec.drives[0].host_path) break;
+        j->spec.drives[k] = (HvDrive){"", "", k == 0};
+        snprintf(j->spec.drives[k].name, sizeof j->spec.drives[k].name, "%s", DN[k]);
+        snprintf(j->spec.drives[k].host_path, sizeof j->spec.drives[k].host_path, "%s", hp);
+        j->spec.ndrives = k + 1;
+    }
+    HvJson w;
+    const ShJsonValue *o;
+    if ((o = sh_json_get(v, "receipt")) && sh_json_type(o) == SH_JSON_OBJECT) {
+        hv_json_init(&w);
+        hv_json_write_value(&w.w, o);
+        j->receipt = hv_json_take(&w);
+    }
+    if ((o = sh_json_get(v, "cleanup")) && sh_json_type(o) == SH_JSON_OBJECT) {
+        hv_json_init(&w);
+        hv_json_write_value(&w.w, o);
+        j->cleanup = hv_json_take(&w);
+    }
+    if ((o = sh_json_get(v, "backend")) && sh_json_type(o) == SH_JSON_OBJECT) {
+        hv_json_init(&w);
+        hv_json_write_value(&w.w, o);
+        j->vm_record = hv_json_take(&w);
+    }
+    if (a) sh_arena_free(a);
+    return j;
+}
+
+/* A job a previous runner left starting or running (J3 or J4). Its VMM is
+ * reaped by its record (the sweep has already ended every VMM it could
+ * find); then a complete result.json on its out drive means it finished. */
+static void job_recover_live(Job *j)
+{
+    int gone = 1;
+    if (j->vm_record) {
+        SHArena *a = NULL;
+        ShJsonValue *meta = hv_json_parse(j->vm_record, strlen(j->vm_record), &a);
+        gone = meta && hv_priv_reap(meta) >= 0;
+        if (a) sh_arena_free(a);
+    }
+    if (!gone) {
+        /* Not confirmed gone: never reuse its slot until it is. */
+        j->fenced = j->slot >= 0 && hv_manager_slot_take(J.m, j->slot) >= 0;
+        j->state = JS_UNKNOWN;
+        snprintf(j->reason, sizeof j->reason, "vmm_not_confirmed_gone");
+        j->ended_at = hv_wall();
+        return;
+    }
+    int st = -1;
+    if (j->spec.ndrives == 2 && j->slot >= 0 && hv_manager_slot_take(J.m, j->slot) >= 0) {
+        /* The same slot, so extraction runs as the uid the job ran as. */
+        HvVmSpec *sp = &j->spec;
+        snprintf(sp->run_id, sizeof sp->run_id, "%s", j->id);
+        snprintf(sp->kind, sizeof sp->kind, "job");
+        snprintf(sp->kernel, sizeof sp->kernel, "%s", J.c->vm.kernel);
+        snprintf(sp->rootfs, sizeof sp->rootfs, "%s", J.c->vm.build_rootfs);
+        sp->vcpus = (int)j->lim[HV_LIM_VCPUS];
+        sp->mem_mib = (int)j->lim[HV_LIM_MEM_MIB];
+        sp->slot = j->slot;
+        HvVmRef vm;
+        HvErr e = {0};
+        struct stat sb;
+        if (lstat(sp->drives[1].host_path, &sb) == 0 && hv_priv_prepare(sp, &vm, &e) == 0) {
+            st = job_read_result(j, vm, j->dir);
+            hv_priv_remove(vm);
+        }
+        hv_err_clear(&e);
+        hv_manager_slot_free(J.m, j->slot);
+    }
+    if (st >= 0) {
+        j->state = st;
+        j->recovered = 1;
+    } else {
+        j->state = JS_ABORTED;
+        snprintf(j->reason, sizeof j->reason, "runner_restarted");
+    }
+    j->ended_at = hv_wall();
+}
+
+/* A pending operation on a job, finished against the job as recovery left it
+ * (terminal). Returns 0 if it was one; -1 if the operation began nothing. */
+static int op_recover_job(Op *o)
+{
+    Job *j = NULL;
+    for (Job *x = J.jobs; x; x = x->next)
+        if (x->owner == o->uid && !strcmp(x->id, o->object)) j = x;
+    if (!j) return -1;
+    if (!strcmp(o->verb, "POST /v1/jobs")) {
+        /* J2 was written for the job: the operation is its admission. */
+        if (op_finish(o, OP_DONE, 202, hv_strdup(j->receipt ? j->receipt : "{}")) != 0)
+            hv_log("cannot record an operation's outcome", "\"op\":\"%s\"", o->op);
+        if (j->cleanup) op_cleaned_with(o, hv_strdup(j->cleanup));
+        return 0;
+    }
+    if (!strncmp(o->verb, "DELETE /v1/jobs/", 16)) {
+        job_delete_now(j, o, NULL, "deleted");
+        return 0;
+    }
+    if (!strncmp(o->verb, "POST /v1/jobs/", 14)) {
+        HvBuf b = {0};
+        hv_buf_fmt(&b, "{\"ok\":true,\"op\":\"%s\",\"job\":\"%s\",\"cancel\":\"already_terminal\"}", o->op, j->id);
+        if (op_finish(o, OP_DONE, 202, hv_buf_take(&b)) != 0)
+            hv_log("cannot record an operation's outcome", "\"op\":\"%s\"", o->op);
+        return 0;
+    }
+    return -1;
+}
+
+int hv_jobs_recover(int *jobs_ended)
 {
     int failed = 0;
-    char base[700], inputs[700];
+    *jobs_ended = 0;
+    char base[700], inputs[700], jobs[700];
     hv_state(J.c, base, sizeof base, "ops", NULL);
     hv_state(J.c, inputs, sizeof inputs, "inputs", NULL);
+    hv_state(J.c, jobs, sizeof jobs, "jobs", NULL);
+    /* Jobs first: a pending operation may name one. */
+    DIR *jd = opendir(jobs);
+    struct dirent *je;
+    while (jd && (je = readdir(jd))) {
+        if (je->d_name[0] == '.') continue;
+        Job *j = job_load(jobs, je->d_name);
+        if (!j) {
+            char p[900];
+            snprintf(p, sizeof p, "%s/%s", jobs, je->d_name);
+            hv_log("removing a job directory with no readable journal", "\"job\":\"%s\"", je->d_name);
+            hv_rmtree(p);
+            continue;
+        }
+        if (!JS_TERMINAL(j->state)) {
+            if (j->state == JS_ADMITTED) {
+                /* J2, never started: no VM was ever started. */
+                j->state = JS_ABORTED;
+                snprintf(j->reason, sizeof j->reason, "runner_restarted");
+                j->ended_at = hv_wall();
+            } else {
+                job_recover_live(j);
+            }
+            (*jobs_ended)++;
+            if (!j->fenced) j->slot = -1;
+            job_write(j);
+        } else if (j->fenced) {
+            hv_manager_slot_take(J.m, j->slot);
+        }
+        /* A fenced job's VMM may still hold its drives: they stay with it. */
+        if (!j->fenced) job_reclaim(j);
+        j->next = J.jobs;
+        J.jobs = j;
+    }
+    if (jd) closedir(jd);
     DIR *d = opendir(base);
     struct dirent *de;
     while (d && (de = readdir(d))) {
@@ -991,7 +2368,9 @@ int hv_jobs_recover(void)
             }
             o->next = J.ops;
             J.ops = o;
-            if (o->state == OP_PENDING) {
+            if (o->state == OP_PENDING && op_recover_job(o) == 0) {
+                continue;
+            } else if (o->state == OP_PENDING) {
                 /* Between J1 and J2: nothing was admitted. What it began goes. */
                 HvErr e = {0};
                 hv_err_set(&e, HV_FAILED, "runner_restarted_before_admission",
@@ -1009,6 +2388,27 @@ int hv_jobs_recover(void)
     hv_rmtree(inputs);
     hv_mkdirs(inputs, 0711);
     return failed;
+}
+
+void hv_jobs_shutdown(void)
+{
+    for (Job *j = J.jobs; j; j = j->next) {
+        if (JS_TERMINAL(j->state)) continue;
+        if (j->vm_started && !j->vm_exited) {
+            hv_priv_kill(j->vm);
+            int st;
+            hv_reap_bounded(j->vm_pid, 0, &st, hv_now_ms() + 5000);
+            j->vm_exited = 1;
+            hv_priv_exited(j->vm);
+        }
+        if (j->vm_started) hv_priv_remove(j->vm);
+        j->vm_started = 0;
+        j->state = JS_ABORTED;
+        snprintf(j->reason, sizeof j->reason, "runner_shutdown");
+        j->ended_at = hv_wall();
+        if (!j->fenced) j->slot = -1;
+        job_write(j);
+    }
 }
 
 static void hash_image(void)
@@ -1036,6 +2436,7 @@ void hv_jobs_init(HvManager *m)
     char dir[700];
     hv_mkdirs(hv_state(J.c, dir, sizeof dir, "ops", NULL), 0700);
     hv_mkdirs(hv_state(J.c, dir, sizeof dir, "inputs", NULL), 0711);
+    hv_mkdirs(hv_state(J.c, dir, sizeof dir, "jobs", NULL), 0711);
     hash_image();
 }
 
@@ -1047,5 +2448,9 @@ int hv_jobs_register(KlHttpServer *s)
     rc |= kl_http_server_route(s, "GET", "/v1/jobs/capabilities", h_capabilities, NULL, NULL);
     rc |= kl_http_server_route(s, "POST", "/v1/inputs", h_inputs, max, buf);
     rc |= kl_http_server_route(s, "GET", "/v1/operations/:op", h_operation, NULL, NULL);
+    rc |= kl_http_server_route(s, "POST", "/v1/jobs", h_jobs, max, buf);
+    rc |= kl_http_server_route(s, "GET", "/v1/jobs/:id", h_job_get, NULL, NULL);
+    rc |= kl_http_server_route(s, "POST", "/v1/jobs/:id/cancel", h_job_cancel, max, buf);
+    rc |= kl_http_server_route(s, "DELETE", "/v1/jobs/:id", h_job_delete, max, buf);
     return rc;
 }

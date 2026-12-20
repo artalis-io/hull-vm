@@ -792,6 +792,16 @@ int hv_manager_submit(HvManager *m, void (*work)(void *), void (*done)(void *), 
 
 const HvConfig *hv_manager_config(HvManager *m) { return m->c; }
 const HvBackend *hv_manager_backend(HvManager *m) { return m->be; }
+KlEventCtx *hv_manager_ev(HvManager *m) { return m->ev; }
+int hv_manager_slot_alloc(HvManager *m) { return alloc_slot(m); }
+void hv_manager_slot_free(HvManager *m, int s) { free_slot(m, s); }
+
+int hv_manager_slot_take(HvManager *m, int s)
+{
+    if (s < 0 || s >= m->c->vm.slots || m->slots[s]) return -1;
+    m->slots[s] = 1;
+    return s;
+}
 
 static void ensure_dirs(HvManager *m)
 {
@@ -1455,8 +1465,10 @@ static int vms_total(HvManager *m)
     int all = 0;
     for (Run *r = m->runs; r; r = r->next)
         if (active(r->status)) all++;
-    return all + hv_inflight_total(m->building);
+    return all + hv_inflight_total(m->building) + hv_jobs_vms();
 }
+
+int hv_manager_vms_total(HvManager *m) { return vms_total(m); }
 
 static int quota_run(HvManager *m, uid_t uid, HvErr *e)
 {
@@ -3059,10 +3071,13 @@ int hv_manager_recover(HvManager *m, int *reaped)
     /* Nothing is live yet: whatever the backend could have left (jails,
      * per-VM cgroups and any process still in them) goes, recorded or not. */
     *reaped += hv_priv_sweep();
-    int failed = hv_jobs_recover();
+    int jobs_ended = 0, failed = hv_jobs_recover(&jobs_ended);
     if (failed)
         hv_log("operations left pending by a previous runner failed; nothing they began remains",
                "\"operations\":%d", failed);
+    if (jobs_ended)
+        hv_log("jobs left by a previous runner were ended; none is launched again", "\"jobs\":%d",
+               jobs_ended);
     return aborted;
 }
 
@@ -3090,6 +3105,7 @@ void hv_manager_shutdown(HvManager *m)
         }
         finalize(m, r);
     }
+    hv_jobs_shutdown();
     /* Builds: their VMMs end with the runner too (and their slots). */
     while (m->live_builds) {
         BuildJob *b = m->live_builds;

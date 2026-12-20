@@ -373,6 +373,189 @@ IN2=$(echo "$r" | jq -r '.input // empty')
     && ok "jobs: staged again under a fresh op: a new, available input ($IN2)" || bad "jobs: restage" "$r"
 grep -q '"operations":1' "$W/runner.out" && ok "jobs: the runner reports the failed operation at startup" || bad "jobs: startup report"
 
+echo "== hull-vm-jobs/1: jobs (admission, outcomes, cancel, delete)"
+# The runner's Hull, behind a wrapper that counts starts and can be made slow:
+# a job's VMM starting twice would show here.
+cat > "$W/jobhull" <<EOF
+#!/bin/sh
+echo start >> "$W/job-starts"
+[ -f "$W/job-slow" ] && sleep 30
+exec "$HULL" "\$@"
+EOF
+chmod 755 "$W/jobhull"
+jq --arg h "$W/jobhull" '.hull=$h' "$W/runner.json" > "$W/runner.json.new" && mv "$W/runner.json.new" "$W/runner.json" && chmod 600 "$W/runner.json"
+kill "$RPID"; wait "$RPID" 2>/dev/null; RPID=""
+start_runner
+mkdir -p "$W/jfx" && cp -R "$SAMPLE/app.ts" "$SAMPLE/tests" "$W/jfx/"
+jinput() {  # jinput OP DIR LIMITS -> input id
+    japi -d "$(jq -nc --arg p "$2" --arg op "$1" --argjson l "$3" \
+        '{protocol:"hull-vm-jobs/1",op:$op,path:$p,profile:"hull-build-test-v1",limits:$l,mandatory:["wall_ms"]}')" \
+        http://x/v1/inputs | jq -r '.input // empty'
+}
+jobreq() {  # jobreq OP INPUT SUB LIMITS [EXTRA]
+    local extra='{}'
+    [ -n "${5:-}" ] && extra=$5
+    jq -nc --arg op "$1" --arg in "$2" --arg sub "$3" --argjson l "$4" \
+        "{protocol:\"hull-vm-jobs/1\",op:\$op,profile:\"hull-build-test-v1\",input:\$in,program:\"hull\",argv:[\$sub,\".\"],
+          env:{LANG:\"C.UTF-8\"},limits:\$l,mandatory:[\"wall_ms\"],on_output_limit:\"stop\",exports:[\"app\"]} + $extra"
+}
+wait_job() {  # wait_job ID -> final job json in $W/job.json
+    for _ in $(seq 300); do
+        japi "http://x/v1/jobs/$1" > "$W/job.json"
+        [ "$(jq -r .terminal "$W/job.json")" = true ] && return 0
+        sleep 0.2
+    done
+    return 1
+}
+wait_state() {  # wait_state ID STATE
+    for _ in $(seq 100); do [ "$(japi "http://x/v1/jobs/$1" | jq -r .state)" = "$2" ] && return 0; sleep 0.1; done
+    return 1
+}
+L='{"wall_ms":300000}'
+JIN=$(jinput e2e-job-input-000001 "$W/jfx" "$L")
+[ -n "$JIN" ] && ok "jobs: input for the jobs ($JIN)" || bad "jobs: input for the jobs"
+
+r=$(japi -d "$(jobreq e2e-job-binding-0001 "$JIN" test '{"wall_ms":200000}')" http://x/v1/jobs)
+[ "$(echo "$r" | jq -r .reason)" = input_binding ] && ok "jobs: limits that differ from the input's binding: refused" || bad "jobs: binding" "$r"
+r=$(japi -d "$(jobreq e2e-job-argv-000001 "$JIN" run "$L")" http://x/v1/jobs)
+[ "$(echo "$r" | jq -r .reason)" = bad_argv ] && ok "jobs: argv outside the profile's rules: refused" || bad "jobs: argv" "$r"
+r=$(japi -d "$(jobreq e2e-job-env-0000001 "$JIN" test "$L" '{env:{PATH:"/tmp"}}')" http://x/v1/jobs)
+[ "$(echo "$r" | jq -r .reason)" = bad_env ] && ok "jobs: an env key the profile does not allow: refused" || bad "jobs: env" "$r"
+r=$(japi -d "$(jobreq e2e-job-export-00001 "$JIN" test "$L" '{exports:["../x"]}')" http://x/v1/jobs)
+[ "$(echo "$r" | jq -r .reason)" = bad_field ] && ok "jobs: an export outside /work: refused" || bad "jobs: export" "$r"
+r=$(japi -d "$(jobreq e2e-job-noinput-0001 i-000000000000 test "$L")" http://x/v1/jobs)
+[ "$(echo "$r" | jq -r .reason)" = not_found ] && ok "jobs: an unknown input: not_found" || bad "jobs: no input" "$r"
+r=$(japi -d "$(jobreq e2e-job-network-0001 "$JIN" test "$L" '{network:"none"}')" http://x/v1/jobs)
+[ "$(echo "$r" | jq -r .reason)" = bad_field ] && ok "jobs: network is not a v1 field: refused" || bad "jobs: network" "$r"
+[ -z "$(ls "$W/state/jobs")" ] && ok "jobs: no refusal allocated anything" || bad "jobs: refusals allocated" "$(ls "$W/state/jobs")"
+
+# Job A: hull test . on the input.
+rm -f "$W/job-starts"
+JA_OP=e2e-job-test-0000001
+r=$(japi -D "$W/jh.txt" -d "$(jobreq $JA_OP "$JIN" test "$L")" http://x/v1/jobs)
+JA=$(echo "$r" | jq -r '.job // empty')
+grep -q '^HTTP/1.1 202' "$W/jh.txt" && [ -n "$JA" ] && [ "$(echo "$r" | jq -r .state)" = admitted ] \
+    && [ "$(echo "$r" | jq -r .limits.wall_ms)" = 300000 ] && [ "$(echo "$r" | jq -r .enforcement.wall_ms)" = host ] \
+    && ok "jobs: admitted with 202, effective limits and enforcement ($JA)" || bad "jobs: admit" "$r $(head -1 "$W/jh.txt")"
+r=$(japi -d "$(jobreq $JA_OP "$JIN" test "$L")" http://x/v1/jobs)
+[ "$(echo "$r" | jq -r .job)" = "$JA" ] && ok "jobs: a retry with the same op returns the same job" || bad "jobs: replay" "$r"
+r=$(japi -d "$(jobreq $JA_OP "$JIN" build "$L")" http://x/v1/jobs)
+[ "$(echo "$r" | jq -r .reason)" = op_conflict ] && ok "jobs: the same op for another job: op_conflict" || bad "jobs: conflict" "$r"
+wait_job "$JA"
+[ "$(jq -r .state "$W/job.json")" = exited ] && [ "$(jq -r .exit_code "$W/job.json")" = 0 ] && [ "$(jq -r .recovered "$W/job.json")" = false ] \
+    && ok "jobs: hull test . exited 0" || bad "jobs: job A" "$(cat "$W/job.json")"
+grep -q 'tests passed' "$W/state/jobs/$JA/console.log" && ok "jobs: its output reached the job's log" || bad "jobs: job A output" "$(tail -3 "$W/state/jobs/$JA/console.log")"
+[ ! -e "$W/state/jobs/$JA/drives" ] && ok "jobs: its drives are gone once it ended" || bad "jobs: drives left" "$(ls "$W/state/jobs/$JA")"
+[ "$(stat -c %a "$W/state/jobs/$JA/job.json" 2>/dev/null || stat -f %Lp "$W/state/jobs/$JA/job.json")" = 600 ] \
+    && ok "jobs: the journal is private" || bad "jobs: journal mode"
+r=$(japi "http://x/v1/operations/$JA_OP")
+[ "$(echo "$r" | jq -r .state)" = done ] && [ "$(echo "$r" | jq -r .job)" = "$JA" ] && ok "jobs: the operation resolves to the job" || bad "jobs: job op" "$r"
+
+# Job B: hull build . on the same input, as an independent job.
+JB=$(japi -d "$(jobreq e2e-job-build-000001 "$JIN" build "$L")" http://x/v1/jobs | jq -r '.job // empty')
+wait_job "$JB"
+[ "$(jq -r .state "$W/job.json")" = exited ] && [ "$(jq -r .exit_code "$W/job.json")" = 0 ] \
+    && ok "jobs: hull build . on the same input exited 0" || bad "jobs: job B" "$(cat "$W/job.json")"
+[ ! -e "$W/state/inputs/$JIN/tree/app" ] && ok "jobs: the build wrote only its private copy; the input is unchanged" || bad "jobs: input written"
+[ "$(wc -l < "$W/job-starts" | tr -d ' ')" = 2 ] && ok "jobs: one VMM start per job" || bad "jobs: starts" "$(wc -l < "$W/job-starts")"
+
+# A job whose program fails: its exit status, not a runner failure.
+mkdir -p "$W/jfx2" && cp "$SAMPLE/app.ts" "$W/jfx2/"
+JIN2=$(jinput e2e-job-input-000002 "$W/jfx2" "$L")
+JC=$(japi -d "$(jobreq e2e-job-notests-0001 "$JIN2" test "$L")" http://x/v1/jobs | jq -r '.job // empty')
+wait_job "$JC"
+[ "$(jq -r .state "$W/job.json")" = exited ] && [ "$(jq -r .exit_code "$W/job.json")" = 1 ] \
+    && ok "jobs: hull test . with no tests: exited 1" || bad "jobs: job C" "$(cat "$W/job.json")"
+
+# Delete with a receipt; idempotent.
+r=$(japi -X DELETE -d '{"protocol":"hull-vm-jobs/1","op":"e2e-job-delete-00001"}' "http://x/v1/jobs/$JA")
+[ "$(echo "$r" | jq -r .ok)" = true ] && [ "$(echo "$r" | jq -r .cleanup.drives_removed)" = 2 ] && [ "$(echo "$r" | jq -r .cleanup.slot)" = freed ] \
+    && [ "$(echo "$r" | jq -r '.cleanup.bytes_reclaimed > 0')" = true ] \
+    && ok "jobs: DELETE returns the cleanup receipt" || bad "jobs: delete" "$r"
+[ "$(ls "$W/state/jobs/$JA")" = job.json ] && ok "jobs: only the journal stays" || bad "jobs: after delete" "$(ls "$W/state/jobs/$JA")"
+r2=$(japi -X DELETE -d '{"protocol":"hull-vm-jobs/1","op":"e2e-job-delete-00001"}' "http://x/v1/jobs/$JA")
+[ "$(echo "$r2" | jq -c .cleanup)" = "$(echo "$r" | jq -c .cleanup)" ] && ok "jobs: a repeated DELETE (same op) returns the same receipt" || bad "jobs: delete replay" "$r2"
+r=$(japi "http://x/v1/jobs/$JA")
+[ "$(echo "$r" | jq -r .state)" = exited ] && [ "$(echo "$r" | jq -r .cleaned_up)" = true ] && ok "jobs: a deleted job still reports its outcome, cleaned_up true" || bad "jobs: deleted get" "$r"
+r=$(japi "http://x/v1/operations/$JA_OP")
+[ "$(echo "$r" | jq -r .cleaned_up)" = true ] && [ "$(echo "$r" | jq -r .cleanup.reason)" = deleted ] && ok "jobs: its admission's record says cleaned_up" || bad "jobs: op after delete" "$r"
+r=$(japi -X DELETE -d '{"protocol":"hull-vm-jobs/1","op":"e2e-job-delete-00002","x":1}' "http://x/v1/jobs/$JB")
+[ "$(echo "$r" | jq -r .reason)" = bad_field ] && ok "jobs: a delete with unknown fields: refused" || bad "jobs: delete fields" "$r"
+
+# Slow jobs: one active job per user, cancel, the deadline, delete while running.
+touch "$W/job-slow"
+JS=$(japi -d "$(jobreq e2e-job-slow-0000001 "$JIN" test "$L")" http://x/v1/jobs | jq -r '.job // empty')
+wait_state "$JS" running && ok "jobs: a slow job is running" || bad "jobs: slow running" "$(japi "http://x/v1/jobs/$JS")"
+r=$(japi -d "$(jobreq e2e-job-second-00001 "$JIN" test "$L")" http://x/v1/jobs)
+[ "$(echo "$r" | jq -r .reason)" = over_quota ] && ok "jobs: a second active job for the user: over_quota" || bad "jobs: active quota" "$r"
+r=$(japi -d '{"protocol":"hull-vm-jobs/1","op":"e2e-job-cancel-00001"}' "http://x/v1/jobs/$JS/cancel")
+[ "$(echo "$r" | jq -r .cancel)" = requested ] && ok "jobs: cancel recorded" || bad "jobs: cancel" "$r"
+wait_job "$JS"
+[ "$(jq -r .state "$W/job.json")" = cancelled ] && ok "jobs: the job ended cancelled" || bad "jobs: cancelled" "$(cat "$W/job.json")"
+r=$(japi -d '{"protocol":"hull-vm-jobs/1","op":"e2e-job-cancel-00002"}' "http://x/v1/jobs/$JS/cancel")
+[ "$(echo "$r" | jq -r .cancel)" = already_terminal ] && ok "jobs: a later cancel: already_terminal, one terminal state" || bad "jobs: cancel again" "$r"
+pgrep -f "$W/jobhull" >/dev/null && bad "jobs: no orphan after cancel" "$(pgrep -fl "$W/jobhull")" || ok "jobs: no orphan after cancel"
+
+JTIN=$(jinput e2e-job-input-000003 "$W/jfx" '{"wall_ms":1500}')
+JT=$(japi -d "$(jobreq e2e-job-deadline-001 "$JTIN" test '{"wall_ms":1500}')" http://x/v1/jobs | jq -r '.job // empty')
+wait_job "$JT"
+[ "$(jq -r .state "$W/job.json")" = timed_out ] && [ "$(jq -r .reason "$W/job.json")" = wall_ms ] \
+    && ok "jobs: over its wall_ms: timed_out" || bad "jobs: deadline" "$(cat "$W/job.json")"
+
+JD=$(japi -d "$(jobreq e2e-job-delrun-00001 "$JIN" test "$L")" http://x/v1/jobs | jq -r '.job // empty')
+wait_state "$JD" running
+r=$(japi -X DELETE -d '{"protocol":"hull-vm-jobs/1","op":"e2e-job-delete-00003"}' "http://x/v1/jobs/$JD")
+[ "$(echo "$r" | jq -r .state)" = cancelled ] && [ "$(echo "$r" | jq -r .cleanup.vm)" = reaped ] \
+    && ok "jobs: DELETE of a running job cancels it and returns once it is cleaned" || bad "jobs: delete running" "$r"
+
+echo "== hull-vm-jobs/1: the crash window (J4 to J5)"
+# (a) The guest is still working when the runner dies: aborted, its VMM reaped,
+# and a retry with the same op returns the same job without a second start.
+JK_OP=e2e-job-crash-a-0001
+JK=$(japi -d "$(jobreq $JK_OP "$JIN" test "$L")" http://x/v1/jobs | jq -r '.job // empty')
+wait_state "$JK" running
+kpid=$(jq -r .backend.pid "$W/state/jobs/$JK/job.json")
+starts=$(wc -l < "$W/job-starts" | tr -d ' ')
+kill -9 "$RPID"; wait "$RPID" 2>/dev/null; RPID=""
+start_runner
+r=$(japi "http://x/v1/jobs/$JK")
+[ "$(echo "$r" | jq -r .state)" = aborted ] && [ "$(echo "$r" | jq -r .reason)" = runner_restarted ] && [ "$(echo "$r" | jq -r .recovered)" = false ] \
+    && ok "jobs: (a) a job still working when the runner died: aborted (runner_restarted)" || bad "jobs: crash a" "$r"
+kill -0 "$kpid" 2>/dev/null && bad "jobs: (a) its VMM reaped" || ok "jobs: (a) its VMM reaped"
+r=$(japi -d "$(jobreq $JK_OP "$JIN" test "$L")" http://x/v1/jobs)
+[ "$(echo "$r" | jq -r .job)" = "$JK" ] && ok "jobs: (a) a retry with the same op returns the same job" || bad "jobs: crash a retry" "$r"
+sleep 1
+[ "$(wc -l < "$W/job-starts" | tr -d ' ')" = "$starts" ] && ok "jobs: (a) no second VMM started" || bad "jobs: crash a starts" "$(wc -l < "$W/job-starts")"
+[ ! -e "$W/state/jobs/$JK/drives" ] && ok "jobs: (a) its drives reclaimed" || bad "jobs: crash a drives"
+grep -q '"jobs":1' "$W/runner.out" && ok "jobs: (a) the runner reports the job it ended" || bad "jobs: crash a report"
+
+# (b) The guest wrote result.json but the host had not recorded it (the hook
+# holds J5): the outcome is established, recovered true.
+rm -f "$W/job-slow"
+kill "$RPID"; wait "$RPID" 2>/dev/null; RPID=""
+export HULL_VM_TEST_JOB_HOLD_S=10
+start_runner
+unset HULL_VM_TEST_JOB_HOLD_S
+JIN3=$(jinput e2e-job-input-000004 "$W/jfx" "$L")
+JR_OP=e2e-job-crash-b-0001
+JR=$(japi -d "$(jobreq $JR_OP "$JIN3" test "$L")" http://x/v1/jobs | jq -r '.job // empty')
+for _ in $(seq 100); do [ -n "$(find "$W/state/jobs/$JR/drives" -name result.json 2>/dev/null)" ] && break; sleep 0.1; done
+[ -n "$(find "$W/state/jobs/$JR/drives" -name result.json 2>/dev/null)" ] && [ "$(japi "http://x/v1/jobs/$JR" | jq -r .state)" = running ] \
+    && ok "jobs: (b) the guest wrote its result; the job is not yet recorded" || bad "jobs: crash b setup" "$(japi "http://x/v1/jobs/$JR")"
+starts=$(wc -l < "$W/job-starts" | tr -d ' ')
+kill -9 "$RPID"; wait "$RPID" 2>/dev/null; RPID=""
+start_runner
+r=$(japi "http://x/v1/jobs/$JR")
+[ "$(echo "$r" | jq -r .state)" = exited ] && [ "$(echo "$r" | jq -r .exit_code)" = 0 ] && [ "$(echo "$r" | jq -r .recovered)" = true ] \
+    && ok "jobs: (b) the outcome is established from its result: exited 0, recovered true" || bad "jobs: crash b" "$r"
+r=$(japi -d "$(jobreq $JR_OP "$JIN3" test "$L")" http://x/v1/jobs)
+[ "$(echo "$r" | jq -r .job)" = "$JR" ] && [ "$(wc -l < "$W/job-starts" | tr -d ' ')" = "$starts" ] \
+    && ok "jobs: (b) the same op returns the same job; no second VMM" || bad "jobs: crash b retry" "$r"
+r=$(japi -X DELETE -d '{"protocol":"hull-vm-jobs/1","op":"e2e-job-delete-00004"}' "http://x/v1/jobs/$JR")
+[ "$(echo "$r" | jq -r .cleanup.slot)" = freed ] && ok "jobs: a recovered job deletes with a receipt" || bad "jobs: recovered delete" "$r"
+JN=$(japi -d "$(jobreq e2e-job-after-crash1 "$JIN3" test "$L")" http://x/v1/jobs | jq -r '.job // empty')
+[ -z "$JN" ] && ok "jobs: inputs do not survive the restart either (the job's input is gone)" || bad "jobs: input after crash" "$JN"
+
 # Every run's persisted state is valid JSON, finished runs included (their VM
 # was removed before the last write): recovery and listings read these files.
 nbad=0

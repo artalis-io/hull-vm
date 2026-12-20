@@ -768,4 +768,29 @@ UTEST(jobs, admission_refuses_unenforceable_and_over_ceiling)
     EXPECT_EQ(100, eff[HV_LIM_DISK_MIB]);
 }
 
+/* The job guest's reading of its command line (guest/build/hull-vm-job.c):
+ * the same code runs in the guest init and in the process backend. */
+#include "../../guest/build/hull-vm-job.c"
+
+UTEST(jobs, guest_spec_parses_only_the_profile_table)
+{
+    (void)hv_job_steps;            /* compiled in, exercised by the e2e suite */
+    (void)hv_build_steps;
+    HvJobSpec s;
+    EXPECT_EQ(0, hvj_parse("init=/sbin/hull-vm-init hullvm.mode=job hullvm.job=test", &s));
+    EXPECT_STREQ("test", s.sub);
+    EXPECT_STREQ("", s.env[0]);
+    EXPECT_EQ(0, hvj_parse("hullvm.job=build hullvm.env.LANG=C.UTF-8 hullvm.env.TZ=Europe/Budapest", &s));
+    EXPECT_STREQ("build", s.sub);
+    EXPECT_STREQ("C.UTF-8", s.env[0]);
+    EXPECT_STREQ("Europe/Budapest", s.env[2]);
+    EXPECT_EQ(-1, hvj_parse("hullvm.mode=job", &s));                         /* no program */
+    EXPECT_EQ(-1, hvj_parse("hullvm.job=sh", &s));                           /* not in the table */
+    EXPECT_EQ(-1, hvj_parse("hullvm.job=test hullvm.env.PATH=/tmp", &s));    /* key not allowed */
+    EXPECT_EQ(-1, hvj_parse("hullvm.job=test hullvm.env.LANG=a;b", &s));     /* value charset */
+    EXPECT_EQ(-1, hvj_parse("hullvm.job=test hullvm.env.LANG=C hullvm.env.LANG=D", &s));
+    EXPECT_EQ(-1, hvj_parse("hullvm.job=test hullvm.env.TZ=0123456789012345678901234567890123", &s));
+    EXPECT_EQ(-1, hvj_parse(NULL, &s));
+}
+
 UTEST_MAIN();

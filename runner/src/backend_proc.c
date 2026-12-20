@@ -9,6 +9,8 @@
  *          connect(80) dials that port (no preamble).
  *   build  hull-vm-build (guest/build/hull-vm-build.c, the steps the build guest runs) with
  *          SRC / OUT / HULL from the drives and the runner config.
+ *   job    hull-vm-job (guest/build/hull-vm-job.c, the steps a job guest runs) the same
+ *          way, with the guest command line in HV_JOB_ARGS.
  *
  * Guest-initiated streams (the broker) are not produced: broker tests dial the
  * host listener directly.
@@ -193,14 +195,14 @@ static int p_start(const HvConfig *c, HvVm *vm, HvErr *e)
     hv_mkdirs(home + 5, 0700);
     const char *argv[16];
     const char *envp[8];
-    char srcv[800], outv[800], hullv[600];
-    int build = !strcmp(vm->spec.kind, "build");
-    if (build) {
+    char srcv[800], outv[800], hullv[600], jobv[300];
+    int build = !strcmp(vm->spec.kind, "build"), job = !strcmp(vm->spec.kind, "job");
+    if (build || job) {
         char exe[512];
         snprintf(exe, sizeof exe, "%s", c->exe);
-        /* The build steps the guest init runs, built beside the runner
-         * (guest/build/hull-vm-build.c, -DHV_BUILD_MAIN). */
-        snprintf(script, sizeof script, "%s/hull-vm-build", dirname(exe));
+        /* The steps the guest init runs, built beside the runner
+         * (guest/build/hull-vm-build.c -DHV_BUILD_MAIN, hull-vm-job.c -DHV_JOB_MAIN). */
+        snprintf(script, sizeof script, "%s/%s", dirname(exe), job ? "hull-vm-job" : "hull-vm-build");
         snprintf(srcv, sizeof srcv, "SRC=%s", drive(vm, "src"));
         snprintf(outv, sizeof outv, "OUT=%s", drive(vm, "out"));
         snprintf(hullv, sizeof hullv, "HULL=%s", c->hull);
@@ -213,6 +215,10 @@ static int p_start(const HvConfig *c, HvVm *vm, HvErr *e)
         envp[4] = hullv;
         envp[5] = "LC_ALL=C";
         envp[6] = NULL;
+        if (job) {
+            snprintf(jobv, sizeof jobv, "HV_JOB_ARGS=%s", vm->spec.guest_args);
+            envp[5] = jobv;            /* the job's own environment comes from its spec */
+        }
         snprintf(cwd, sizeof cwd, "%s", vm->be.root);
     } else {
         snprintf(cwd, sizeof cwd, "%s/app", drive(vm, "data"));
