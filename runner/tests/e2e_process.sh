@@ -584,6 +584,7 @@ for _ in $(seq 600); do
     sleep 0.02
 done
 rm -f "$W/job-script"
+wait_job "$JO4"       # its stream is complete before the job ends (exporting); one active job per user
 seq 1 2000 > "$W/want"
 [ -n "$done" ] && cmp -s "$W/got" "$W/want" && [ "$reads" -gt 2 ] \
     && ok "output: resuming at each next returns all of it, no gap or duplicate ($reads reads)" || bad "output: resume" "reads=$reads off=$off $(wc -c < "$W/got")"
