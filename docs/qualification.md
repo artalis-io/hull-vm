@@ -1507,3 +1507,43 @@ candidate's own suite, before the merge (`a3b2820`, on Mark's sign-off).
 | Installed CLI | `5a6193e4…` | `47d5a9ee…` |
 | KVM suite (every hook, development Hull v0.30.3 built on the host) | **85 passed, 0 failed**, 0 not applicable | **85 passed, 0 failed**, 0 not applicable |
 | Syscall denials since the install | journal 0, kernel 0 | journal 0, kernel 0 |
+
+## `hull-vm-jobs/1` job artifacts (#43, `f140834`)
+
+The fifth guest-jobs change ([docs/jobs.md](jobs.md) "Artifacts"):
+`GET /v1/jobs/{j}/artifacts/{name}`.
+- A job whose program ends on its own (exited or signalled), declared exports, and had no stop
+  recorded enters the new non-terminal state `exporting`. Its outcome is decided before that.
+- Each export is extracted in order, capped by the remaining `export_bytes`. It ends as
+  `exported` (with its size and SHA-256), `missing`, or `refused` (`not_a_file`,
+  `export_bytes` or `unreadable`).
+- Recovery treats `exporting` like running: it reads the result and collects the exports again
+  from scratch.
+- The process backend's extractor walks the path one component at a time with `O_NOFOLLOW`, so
+  links are refused.
+
+What is qualified where:
+- **Artifact behaviour: on the process backend.** Jobs run only there until phase C. The
+  process suite (`e2e_process.sh`, "artifacts" and crash (c), hosted CI including ASan/UBSan on
+  both Linux architectures) covers it.
+- **The installed shared runner paths: on KVM.** These are the jobs module's export worker,
+  recovery and the artifact route, in the installed configuration. The run below covers them.
+  It does not run a job in a real guest.
+- **Not yet qualified: guest exports from an ext4 drive.** Before real guests export, the
+  ext4 extractor must refuse links, directories and devices and quote paths (phase C). Until
+  then jobs stay refused on KVM hosts (`unsupported_profile`).
+[Run 50893225838](https://github.com/artalis-io/hull-vm/actions/runs/50893225838) qualified the
+attested candidate from `refs/heads/jobs-artifacts` (release run 50889217799), with the
+candidate's own suite, before the merge (`f97e8d1`, on Mark's sign-off).
+
+| | x86-64 (core-1) | ARM64 (spark-3eb0) |
+|---|---|---|
+| Version | `0.5.0-dev.f140834` | `0.5.0-dev.f140834` |
+| Attestation | `release.yml`, `refs/heads/jobs-artifacts` | `release.yml`, `refs/heads/jobs-artifacts` |
+| Bundle | `841bd124074d3518e01b0ea81f92f16ebeb33fdafa87e6f4ad42e6c835f4f635` | `24192cf37a235d04d0a94141e18c43f7fd389f840df6da65921675c751865cc3` |
+| `install.sh`, `SHA256SUMS` | `a96f1baa…`, `f74e118c…` | `a96f1baa…`, `f74e118c…` |
+| Installed files = bundle | 11 of 11 | 11 of 11 |
+| Installed runner | `12d86660…` | `e94835e9…` |
+| Installed CLI | `5a6193e4…` | `47d5a9ee…` |
+| KVM suite (every hook, development Hull v0.30.3 built on the host) | **85 passed, 0 failed**, 0 not applicable | **85 passed, 0 failed**, 0 not applicable |
+| Syscall denials since the install | journal 0, kernel 0 | journal 0, kernel 0 |
