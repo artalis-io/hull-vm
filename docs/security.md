@@ -55,9 +55,15 @@ Untrusted input is parsed by unprivileged or sealed processes:
   - Every trust decision on its fields stays in the runner: key and hash formats, the release
     layer, and the binding of a build to its sources.
 - **The package's signature:** checked by Hull's `hull verify`, run as the helper uid.
-- **The build guest's output drive:** moved out of the jail and opened `O_NOFOLLOW` (it must be
-  a regular file with one link). Then `debugfs`, running as the build's own jail uid (a uid that
-  owns nothing else while the build holds its slot), dumps exactly three files:
+- **The build guest's output drive** (and a job's): moved out of the jail and opened
+  `O_NOFOLLOW` (it must be a regular file with one link), then put back for the next
+  extraction. `debugfs` runs as the VM's own jail uid (a uid that owns nothing else while the
+  slot is held). It looks each file up one path component at a time with `stat`, because it
+  would follow a link in any component but the last. Every component on the way must be a
+  directory and the file a regular file, so a link, a directory or a device is refused
+  (`extract_not_file`). A file over its cap is refused before any byte is written. The file
+  is then dumped by inode number. Paths are double-quoted for `debugfs`'s command line, and a
+  control character is refused. For a build that means exactly three files:
   - `result.json` (64 KiB);
   - `app` (512 MiB);
   - `package.sig` (4 MiB).
@@ -74,6 +80,8 @@ The runner itself parses only:
 - the parse worker's summaries. They carry the document re-encoded by our own writer, never
   the original bytes. Signing a build compares the caller's document with the build's
   `package.sig` as re-encoded at extraction; root never reads the guest-written file;
+- the fixed header of `debugfs stat` (inode number, type name, size) from the extracting uid's
+  `debugfs`, bounded to 4 KiB, with only numbers and fixed type names used;
 - the TLS ClientHello prefix (`sni.c`, bounds-checked, with tests for every truncation and every
   inflated length).
 

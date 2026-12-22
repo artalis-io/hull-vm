@@ -411,8 +411,11 @@ Events: `exporting` is a state event. Every output event comes before it (output
 state is always recorded first), and the end follows it.
 
 **Phase C, before real guests export:** the raw ext4 extractor (`debugfs`, Firecracker and VZ)
-must refuse links, directories and devices the way the process backend does, and quote paths.
-Until then jobs are refused on those hosts (`unsupported_profile`).
+refuses links, directories and devices the way the process backend does, and quotes paths
+(`disk_ext4.c`, the unit test `ext4.extract_refuses_links_dirs_and_devices`). It also puts the
+drive back in the jail after each extraction, so a job's result and then each export can be
+read from it. Jobs are still refused on those hosts (`unsupported_profile`) until the guest
+init has a job mode.
 
 The `{name}` encoding, the per-export `state`, and the refusal reasons are additions to the
 contract.
