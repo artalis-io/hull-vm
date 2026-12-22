@@ -12,11 +12,11 @@ reference for what the runner implements. The routes sit beside `/v1/runs`, whic
 - jobs on the process backend: admission, the J2–J5 journal and its recovery, the deadline,
   cancel, and delete with a cleanup receipt (below);
 - stdout and stderr as two capped streams, read by byte offset (below, "Output");
-- events with cursors and long-poll (below, "Events").
+- events with cursors and long-poll (below, "Events");
+- exports: the `exporting` state and `GET /v1/jobs/{j}/artifacts/{name}` (below,
+  "Artifacts").
 
 Not yet:
-- exports and `GET /v1/jobs/{j}/artifacts/{name}`. Until then `artifacts` is empty and no job
-  enters `exporting`;
 - the guest init's job mode (phase C). Until the signed images have it, hosts that boot real
   guests (KVM, VZ) refuse `POST /v1/jobs` with `unsupported_profile`, and capabilities say
   `"jobs": false` on the profile.
@@ -217,7 +217,8 @@ on_output_limit, exports, enforcement}`. A retry with the same op returns the sa
 | J2 | `admitted`, with the limits and receipt; then the operation is `done` | the job exists |
 | J3 | `starting`, with its slot, before the VMM is prepared | a VM may exist |
 | J4 | `running`, with the VMM's record (pid and start time) | the VM exists, identified exactly |
-| J5 | terminal, with its outcome | the result is recorded |
+| | `exporting` (a job that declared exports and ended on its own) | the outcome is decided; its exports are being collected |
+| J5 | terminal, with its outcome and artifacts | the result is recorded |
 
 Between J2 and J3 the runner copies the input into the job's source drive and checks the copy
 against the input's manifest (`input_changed` otherwise). It also makes the job's own writable
@@ -272,6 +273,8 @@ again:
   the job is `unknown` and its slot fenced. Otherwise the runner looks for `result.json` on the
   job's drive, as the job's slot uid. A complete one establishes the outcome, with
   `recovered: true`. With none, the job is `aborted`, `runner_restarted`;
+- `exporting`: as `running`. The guest has already exited, so its result is on the drive,
+  and recovery collects the exports again from the start;
 - terminal: nothing to do. Leftover drives are reclaimed.
 
 A retry with the job's op returns the same job, and no second VMM starts.
@@ -370,11 +373,56 @@ so seqs stay dense.
 The end event's `reason`, `signal` and `recovered` fields and the `bad_cursor` refusal are
 additions to the contract's example.
 
+### Artifacts
+
+A job declares up to 16 `exports`, relative paths under `/work`. When its program ends on its
+own (`exited` or `signalled`, with no stop recorded), the job enters `exporting`, and the
+runner collects them in the order declared:
+- **Extraction:** each is read from the job's drive as the job's slot uid, like `result.json`.
+  It must be a plain file reached through no link. A link, a directory, a device, or a path
+  through a link is `refused` (`not_a_file`). An absent path is `missing`.
+- **Cap:** `export_bytes` bounds all the exports together. One that does not fit what is left
+  is `refused` (`export_bytes`), and a later one that fits is still exported.
+- **Storage:** each exported file is copied into `state/jobs/<id>/artifacts/<index>` (0600,
+  the runner's own file, opened without following links) and hashed (SHA-256). The guest's
+  file is never served.
+- **Outcome:** exporting never changes the outcome. It was decided before `exporting`, and J5
+  records it with the artifacts. A cancel during `exporting` changes nothing, because the guest
+  has already exited.
+
+A job stopped by the host (`cancelled`, `timed_out`, `output_limited`), or one that ended
+without a result (`aborted`), has no artifacts: `artifacts` is `[]`.
+
+`GET /v1/jobs/{j}` lists them as `artifacts: [{name, state, bytes?, sha256?, reason?}]`, one per
+declared export, in order. `state` is `exported` (with `bytes` and `sha256`), `missing`, or
+`refused` (with `reason`). The list is `[]` until they are collected.
+
+`GET /v1/jobs/{j}/artifacts/{name}` returns the bytes of one exported file, with
+`Content-Length`, `X-Hull-VM-SHA256` (equal to the listed `sha256`) and `Content-Type:
+application/octet-stream`. `{name}` is the declared export path as a single percent-encoded
+path segment (`out%2Freport.json`). Refusals:
+- `not_found`: an undeclared or malformed name;
+- `not_ready`: the job has not finished exporting;
+- `not_exported`: the export is `missing` or `refused`, or the job has no artifacts;
+- `artifact_removed`: after cleanup. `DELETE` and expiry remove the artifacts, and the cleanup
+  receipt counts them (`artifacts_removed`).
+
+Events: `exporting` is a state event. Every output event comes before it (output read before a
+state is always recorded first), and the end follows it.
+
+**Phase C, before real guests export:** the raw ext4 extractor (`debugfs`, Firecracker and VZ)
+must refuse links, directories and devices the way the process backend does, and quote paths.
+Until then jobs are refused on those hosts (`unsupported_profile`).
+
+The `{name}` encoding, the per-export `state`, and the refusal reasons are additions to the
+contract.
+
 ### Other routes
 
 - `GET /v1/jobs/{j}`: `{ok, job, op, state, terminal, profile, input, program, argv, env,
   limits, mandatory, exports, enforcement, reason, exit_code, signal, recovered, admitted_at,
   started_at, ended_at, elapsed_ms?, output, events, final_seq, artifacts, cleaned_up, cleanup?}`
+  (`artifacts`: above, "Artifacts")
   (`events`: how many there are; `final_seq`: the end's seq, or `null`), or `404 not_found` for
   an unknown or foreign job.
 - `POST /v1/jobs/{j}/cancel`, body `{protocol, op}`: records intent and answers `202`
@@ -441,9 +489,24 @@ name two jobs.
     the end wakes all 64;
   - 20 more finished jobs leave the runner's descriptor count unchanged (a regression control:
     resources follow active jobs and requests, never finished ones);
-  - crash windows (a) and (b): the events written before the crash stay, and recovery ends
+  - crash windows (a), (b) and (c): the events written before the crash stay, and recovery ends
     them (`aborted` in (a); in (b), the output and `exited`, `recovered`). After two more
     restarts, one of them a crash, the events are the same: nothing is added twice.
+- `runner/tests/e2e_process.sh`, section "artifacts":
+  - plain files exported with their bytes and SHA-256; an absent one `missing`; a link, a
+    directory, a path through a link to a directory inside `/work`, and one to `/etc`:
+    `refused`;
+  - the route's bytes, `Content-Length` and `X-Hull-VM-SHA256`; a binary intact; `not_exported`
+    and `not_found`;
+  - `exporting` in the events, before the end;
+  - delete removes them (`artifacts_removed`), then `artifact_removed`;
+  - `export_bytes` over all the exports, in order (kept, refused, kept), with the outcome
+    unchanged;
+  - none for a cancelled or an `output_limited` job;
+  - crash window (b) collects the exports in recovery. Crash window (c), with
+    `HULL_VM_TEST_EXPORT_HOLD_S` (dev only, refused in system mode) holding a job in
+    `exporting`: `exited`, `recovered`, its export collected by recovery, and `exporting` then
+    the end in its events.
 - `runner/tests/test_units.c` (`jobs.*`, `spool.*`, `evlog.*`): the canonical form, limit
   names, enforcement by host facts, admission's refusals, the guest's reading of its command
   line, the spool's cap (exactly the cap, one byte over, far over, a writer still connected, an

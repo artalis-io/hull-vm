@@ -141,6 +141,16 @@ int main(int argc, char **argv)
         }
         cfg.test_job_hold_s = (int)v;
     }
+    const char *teh = getenv("HULL_VM_TEST_EXPORT_HOLD_S");
+    if (teh && *teh) {
+        char *end = NULL;
+        long v = strtol(teh, &end, 10);
+        if (*end || v < 1 || v > 60 || cfg.system) {
+            hv_err_set(&e, HV_USAGE, "bad_value", "HULL_VM_TEST_EXPORT_HOLD_S must be 1..60, and only in dev mode");
+            return fail(&e);
+        }
+        cfg.test_export_hold_s = (int)v;
+    }
     const HvBackend *be = hv_backend_select(&cfg, &e);
     if (!be) return fail(&e);
     if (strcmp(cmd, "check-config") && hv_confiner_select(&cfg)->setup(&cfg, &e) != 0) return fail(&e);
