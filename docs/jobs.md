@@ -9,17 +9,20 @@ reference for what the runner implements. The routes sit beside `/v1/runs`, whic
 - capability discovery;
 - operation records with replay, conflict and recovery from a crash before admission;
 - inputs, with every check that runs before staging;
-- jobs on the process backend: admission, the J2–J5 journal and its recovery, the deadline,
-  cancel, and delete with a cleanup receipt (below);
+- jobs on the process backend and on Firecracker (KVM), where the guest init's job mode runs
+  the steps in a VM booted from the build image: admission, the J2–J5 journal and its
+  recovery, the deadline, cancel, and delete with a cleanup receipt (below);
 - stdout and stderr as two capped streams, read by byte offset (below, "Output");
 - events with cursors and long-poll (below, "Events");
 - exports: the `exporting` state and `GET /v1/jobs/{j}/artifacts/{name}` (below,
   "Artifacts").
 
 Not yet:
-- the guest init's job mode (phase C). Until the signed images have it, hosts that boot real
-  guests (KVM, VZ) refuse `POST /v1/jobs` with `unsupported_profile`, and capabilities say
-  `"jobs": false` on the profile.
+- jobs on VZ (macOS). Its helper relays only the run egress port, not the job ports, so a VZ
+  host refuses `POST /v1/jobs` with `unsupported_profile`, and capabilities say
+  `"jobs": false` on the profile. A backend runs jobs only once its job path is qualified
+  (`HvBackend.jobs`);
+- keeping a job's out drive through a KVM runner restart (below, "Known gap, KVM").
 
 ## Transport
 
@@ -414,8 +417,7 @@ state is always recorded first), and the end follows it.
 refuses links, directories and devices the way the process backend does, and quotes paths
 (`disk_ext4.c`, the unit test `ext4.extract_refuses_links_dirs_and_devices`). It also puts the
 drive back in the jail after each extraction, so a job's result and then each export can be
-read from it. Jobs are still refused on those hosts (`unsupported_profile`) until the guest
-init has a job mode.
+read from it.
 
 The `{name}` encoding, the per-export `state`, and the refusal reasons are additions to the
 contract.
@@ -515,5 +517,16 @@ name two jobs.
   line, the spool's cap (exactly the cap, one byte over, far over, a writer still connected, an
   existing file refused), and the event log (dense seqs, a torn tail dropped, nothing after the
   end, an existing file refused on create).
+- `runner/tests/e2e_kvm.sh`, section "guest jobs", the same steps in a real job guest on
+  Firecracker (the installed system runner, and the image's job mode):
+  - capabilities: jobs in a guest VM, the build image by digest, guest RAM host-enforced;
+  - `hull test .` exits 0, its stdout (`3/3 tests passed`) over the guest's vsock stream, and
+    its events (dense seqs, its states, output, one end);
+  - `hull build .` exits 0 with `app` exported from the guest's ext4 drive, and the artifact
+    route serves that ELF with the SHA-256 the job lists;
+  - an 8-byte output cap: `output_limited`, exactly the cap kept;
+  - a cancel while the guest runs: `cancelled`;
+  - no VMM and no jail left afterwards.
+  On VZ the same section checks the refusal (`"jobs": false`, `unsupported_profile`).
 - **Not covered by the process backend:** another uid. Dev mode serves a single uid, so that
   waits for the system-mode suites.

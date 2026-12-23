@@ -377,9 +377,10 @@ static void h_capabilities(KlHttpRequest *req, KlHttpResponse *res, void *ud)
         const Profile *p = &PROFILES[i];
         sh_json_write_object_start(w);
         sh_json_write_kv_string(w, "name", p->name);
-        /* Jobs need the guest's job mode, which the signed images gain in
-         * phase C; the process backend runs the same steps on the host. */
-        sh_json_write_kv_bool(w, "jobs", !J.facts.guest_vm);
+        /* A backend runs jobs once its job path is qualified (HvBackend.jobs):
+         * the process double runs the steps on the host, a guest VM runs them
+         * in the image's job mode. */
+        sh_json_write_kv_bool(w, "jobs", J.facts.jobs);
         sh_json_write_key(w, "image");
         sh_json_write_object_start(w);
         sh_json_write_kv_string(w, "role", "build");
@@ -2318,10 +2319,9 @@ static void h_jobs(KlHttpRequest *req, KlHttpResponse *res, void *ud)
     int slot = -1;
     if (job_shape(v, &r, &e) == 0 &&
         hv_admit_limits(&J.facts, &J.table, r.lim.req, r.lim.req_set, r.lim.mandatory, eff, &e) == 0) {
-        if (J.facts.guest_vm)
-            /* The signed guest images have no job mode yet (phase C). */
+        if (!J.facts.jobs)
             hv_err_set(&e, HV_USAGE, "unsupported_profile",
-                       "profile %s needs a guest image with job mode; this host's has none yet", r.lim.profile->name);
+                       "profile %s: this host's backend does not run jobs yet", r.lim.profile->name);
         else if (jobs_active_of(uid) >= JOBS_ACTIVE_PER_USER)
             hv_err_set(&e, HV_BUSY, "over_quota", "you have %d active job (limit %d)", jobs_active_of(uid),
                        JOBS_ACTIVE_PER_USER);

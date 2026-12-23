@@ -403,6 +403,10 @@ int hv_listen_unix(const char *path, int chown_it, uid_t uid, gid_t gid, HvErr *
 typedef struct HvBackend {
     const char *name;
     const char *hypervisor;      /* what the VMM needs ("kvm"), probed by host.c; NULL: no VM */
+    /* Runs job VMs (kind "job", docs/jobs.md): src and out drives, and the
+     * guest-initiated stdout and stderr streams on the job ports. Set only
+     * for a backend whose job path has been qualified. */
+    int jobs;
     int  (*drive_from_tree)(const HvConfig *c, const char *tree, const char *out_base,
                             const char *label, int ro, int size_mib, uid_t owner,
                             char *path_out, size_t n, HvErr *e);
@@ -589,6 +593,7 @@ HvAdmit hv_admit_build(int all, int mine_builds, int max_total, int max_builds_p
 typedef struct {
     int guest_vm;              /* the backend boots a VM (guest RAM, vCPUs, fixed-size drives) */
     int vmm_caps;              /* the confinement caps the VMM process's memory, CPU and pids */
+    int jobs;                  /* the backend runs job VMs (HvBackend.jobs) */
     int guest_mem_mib, guest_vcpus;   /* the build guest's configured size */
 } HvHostFacts;
 

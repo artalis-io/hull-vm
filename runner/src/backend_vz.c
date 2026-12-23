@@ -280,6 +280,8 @@ static int vz_meta_json(HvVm *vm, ShJsonWriter *w)
 
 static const HvBackend VZ = {
     .name = "vz",
+    /* .jobs: not yet. The helper relays only the run egress port, not the
+     * job ports, and the job path has not been qualified on macOS. */
     .hypervisor = "hvf",
     .drive_from_tree = hv_ext4_drive_from_tree,
     .disk_extract = hv_ext4_disk_extract,

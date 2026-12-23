@@ -355,6 +355,7 @@ static int fc_meta_json(HvVm *vm, ShJsonWriter *w)
 static const HvBackend FC = {
     .name = "firecracker",
     .hypervisor = "kvm",
+    .jobs = 1,
     .drive_from_tree = hv_ext4_drive_from_tree,
     .prepare = fc_prepare,
     .disk_extract = hv_ext4_disk_extract,
