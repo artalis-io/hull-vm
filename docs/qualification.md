@@ -1547,3 +1547,41 @@ candidate's own suite, before the merge (`f97e8d1`, on Mark's sign-off).
 | Installed CLI | `5a6193e4…` | `47d5a9ee…` |
 | KVM suite (every hook, development Hull v0.30.3 built on the host) | **85 passed, 0 failed**, 0 not applicable | **85 passed, 0 failed**, 0 not applicable |
 | Syscall denials since the install | journal 0, kernel 0 | journal 0, kernel 0 |
+
+## The ext4 extractor refuses links, directories and devices (#45, `a09110e`)
+
+The first phase C change ([docs/architecture.md](architecture.md) §2.5, `disk_ext4.c`, used by
+Firecracker and VZ):
+- Each file is looked up one path component at a time with `debugfs stat`. Every component on
+  the way must be a directory and the file a regular file; a link, a directory, a device or a
+  FIFO is `extract_not_file`.
+- A file over its cap is `extract_over_cap` before any byte is written. It is then dumped by
+  inode number. Paths are double-quoted for debugfs, and control characters and `.`, `..` or
+  empty components are refused.
+- The drive goes back into the jail after each extraction, so a job can read its result and
+  then each export.
+
+What is qualified where:
+- **The extractor's refusals: in hosted CI.** The unit test
+  `ext4.extract_refuses_links_dirs_and_devices` runs the real extractor on an ext4 image with
+  links, directories, devices and a FIFO, on both Linux architectures, including ASan/UBSan.
+- **The build path through the new extractor: on KVM.** The run below builds the sample in a
+  real build guest, extracts `result.json`, `app` and `package.sig`, signs and launches it, and
+  checks that the build's intermediates and the jails are removed.
+- **Not yet qualified: job exports from a real guest.** Jobs stay refused on KVM hosts
+  (`unsupported_profile`) until the guest init has a job mode.
+[Run 51223453561](https://github.com/artalis-io/hull-vm/actions/runs/51223453561) qualified the
+attested candidate from `refs/heads/ext4-extract-safe` (release run 51092111789), with the
+candidate's own suite, before the merge (`0ae9afa`, on Mark's sign-off).
+
+| | x86-64 (core-1) | ARM64 (spark-3eb0) |
+|---|---|---|
+| Version | `0.5.0-dev.a09110e` | `0.5.0-dev.a09110e` |
+| Attestation | `release.yml`, `refs/heads/ext4-extract-safe` | `release.yml`, `refs/heads/ext4-extract-safe` |
+| Bundle | `d9d838f125cfbf2c17047ec219ab4cfe41d3203229851a05f59ade4e98dbed8e` | `5e1ea1883288a2ff5d0b67b0dd615694a149f9d66358587002fb0fc5aede3580` |
+| `install.sh`, `SHA256SUMS` | `17b4b730…`, `89399823…` | `17b4b730…`, `89399823…` |
+| Installed files = bundle | 11 of 11 | 11 of 11 |
+| Installed runner | `637f5ec3…` | `10424770…` |
+| Installed CLI | `5a6193e4…` | `47d5a9ee…` |
+| KVM suite (every hook, development Hull v0.30.3 built on the host) | **85 passed, 0 failed**, 0 not applicable | **85 passed, 0 failed**, 0 not applicable |
+| Syscall denials since the install | journal 0, kernel 0 | journal 0, kernel 0 |
