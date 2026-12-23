@@ -109,7 +109,9 @@ tree again:
 - `make(tree) -> drive`;
 - `extract(drive, paths) -> tree`, used for the build output, a job's `result.json` and its
   exports. Each path must be a plain file under its cap, reached through no link. Anything else
-  fails with `extract_not_file` or `extract_over_cap`; an absent path is skipped.
+  fails with `extract_not_file` or `extract_over_cap`; an absent path is skipped. Both
+  extractors hold to this: the process double walks the path with `O_NOFOLLOW`, and the raw
+  ext4 one (`disk_ext4.c`) checks each component with `debugfs stat`, then dumps by inode.
 
 It is chosen by the VMM's capability: raw ext4 for Firecracker and VZ, VHDX for Hyper-V, a
 directory for the process double. **Extraction parses guest-controlled data**, so it always runs

@@ -12,6 +12,7 @@
 #include <sys/stat.h>
 #include <sys/socket.h>
 #include <sys/un.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "utest.h"
@@ -972,6 +973,158 @@ UTEST(util, base64)
     b = hv_base64((const unsigned char *)"foo", 3); EXPECT_STREQ("Zm9v", b);    free(b);
     b = hv_base64((const unsigned char *)"foobar", 6); EXPECT_STREQ("Zm9vYmFy", b); free(b);
     b = hv_base64((const unsigned char *)"\xff\x00\xfe", 3); EXPECT_STREQ("/wD+", b); free(b);
+}
+
+/* The raw ext4 extractor (disk_ext4.c) on a real image, when e2fsprogs is
+ * here (HV_TEST_E2FS, or /usr/sbin, or Homebrew's): plain files out by
+ * inode, a quoted name, absent skipped, a link (last or on the way), a
+ * directory, a device and a FIFO refused, a cap met before any byte, and the
+ * drive back in the jail for the next extraction. */
+static int e2fs_dir(char *out, size_t n)
+{
+    const char *env = getenv("HV_TEST_E2FS");
+    const char *dirs[] = {env ? env : "", "/usr/sbin", "/sbin", "/opt/homebrew/opt/e2fsprogs/sbin",
+                          "/usr/local/opt/e2fsprogs/sbin"};
+    for (size_t i = 0; i < sizeof dirs / sizeof dirs[0]; i++) {
+        char p[600];
+        snprintf(p, sizeof p, "%s/debugfs", dirs[i]);
+        if (dirs[i][0] && access(p, X_OK) == 0) {
+            snprintf(p, sizeof p, "%s/mkfs.ext4", dirs[i]);
+            if (access(p, X_OK) == 0) {
+                snprintf(out, n, "%s", dirs[i]);
+                return 0;
+            }
+        }
+    }
+    return -1;
+}
+
+static void put_file(const char *path, const char *text)
+{
+    FILE *f = fopen(path, "w");
+    if (f) {
+        fputs(text, f);
+        fclose(f);
+    }
+}
+
+static int x4(HvConfig *c, HvVm *vm, const char *scratch, const char *gp, uint64_t cap,
+              const char *dest, HvErr *e)
+{
+    const char *gps[1] = {gp}, *names[1] = {"got"};
+    uint64_t caps[1] = {cap};
+    uid_t u;
+    gid_t g;
+    hv_rmtree(dest);
+    hv_err_clear(e);
+    return hv_ext4_disk_extract(c, vm, "out", scratch, gps, names, caps, 1, dest, &u, &g, e);
+}
+
+UTEST(ext4, extract_refuses_links_dirs_and_devices)
+{
+    static HvConfig c;
+    static HvVm vm;
+    char e2[512];
+    if (e2fs_dir(e2, sizeof e2) != 0) {
+        printf("  (skipped: no e2fsprogs)\n");
+        return;
+    }
+    memset(&c, 0, sizeof c);
+    memset(&vm, 0, sizeof vm);
+    snprintf(c.vm.isolation, sizeof c.vm.isolation, "none");
+    snprintf(c.vm.mkfs, sizeof c.vm.mkfs, "%s/mkfs.ext4", e2);
+    snprintf(c.vm.debugfs, sizeof c.vm.debugfs, "%s/debugfs", e2);
+    char base[] = "/tmp/hv-x4-XXXXXX";
+    ASSERT_TRUE(mkdtemp(base) != NULL);
+    char tree[600], p[700], img[700], dest[700], cmds[700];
+    snprintf(tree, sizeof tree, "%s/tree", base);
+    snprintf(vm.be.root, sizeof vm.be.root, "%s/jail", base);
+    snprintf(dest, sizeof dest, "%s/dest", base);
+    snprintf(p, sizeof p, "%s/work/d", tree);
+    ASSERT_EQ(0, hv_mkdirs(p, 0755));
+    ASSERT_EQ(0, hv_mkdirs(vm.be.root, 0755));
+    snprintf(p, sizeof p, "%s/work/f", tree);
+    put_file(p, "hello");
+    snprintf(p, sizeof p, "%s/work/sp \"q\" x", tree);
+    put_file(p, "quoted");
+    snprintf(p, sizeof p, "%s/work/d/g", tree);
+    put_file(p, "inner");
+    snprintf(p, sizeof p, "%s/work/l", tree);
+    ASSERT_EQ(0, symlink("f", p));
+    snprintf(p, sizeof p, "%s/work/ld", tree);
+    ASSERT_EQ(0, symlink("d", p));
+    HvErr e = {0};
+    snprintf(p, sizeof p, "%s/jail/out", base);
+    char ipath[700];
+    ASSERT_EQ(0, hv_ext4_drive_from_tree(&c, tree, p, "out", 0, 8, getuid(), ipath, sizeof ipath, &e));
+    /* Devices and a FIFO, which mkfs -d cannot make unprivileged. */
+    snprintf(cmds, sizeof cmds, "%s/cmds", base);
+    put_file(cmds, "cd /work\nmknod cdev c 1 3\nmknod bdev b 7 0\nmknod fifo p\n");
+    {
+        const char *argv[] = {c.vm.debugfs, "-w", "-f", cmds, ipath, NULL};
+        HvSpawn s = {.argv = argv, .timeout_s = 60, .out_max = 4096, .stdout_fd = -1};
+        int st = 0;
+        char *o = NULL;
+        size_t on = 0;
+        ASSERT_EQ(0, hv_run(&s, &st, &o, &on));
+        free(o);
+        ASSERT_TRUE(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    }
+    char got[800], buf[64];
+    snprintf(got, sizeof got, "%s/got", dest);
+    snprintf(img, sizeof img, "%s/out.ext4", base);
+    struct {
+        const char *gp;
+        uint64_t cap;
+        const char *reason;     /* NULL: extracted (want) or absent (want NULL) */
+        const char *want;
+    } cases[] = {
+        {"/work/f", 1024, NULL, "hello"},
+        {"/work/sp \"q\" x", 1024, NULL, "quoted"},
+        {"/work/d/g", 1024, NULL, "inner"},
+        {"/work/nope", 1024, NULL, NULL},
+        {"/work/nope/deeper", 1024, NULL, NULL},
+        {"/work/f", 5, NULL, "hello"},
+        {"/work/f", 4, "extract_over_cap", NULL},
+        {"/work/f", 0, "extract_over_cap", NULL},
+        {"/work/l", 1024, "extract_not_file", NULL},
+        {"/work/ld/g", 1024, "extract_not_file", NULL},
+        {"/work/d", 1024, "extract_not_file", NULL},
+        {"/work/f/x", 1024, "extract_not_file", NULL},
+        {"/work/cdev", 1024, "extract_not_file", NULL},
+        {"/work/bdev", 1024, "extract_not_file", NULL},
+        {"/work/fifo", 1024, "extract_not_file", NULL},
+        {"/work/../work/f", 1024, "disk_extract", NULL},
+        {"/work/./f", 1024, "disk_extract", NULL},
+        {"work/f", 1024, "disk_extract", NULL},
+        {"/work/f\nstat /", 1024, "disk_extract", NULL},
+    };
+    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; i++) {
+        int rc = x4(&c, &vm, base, cases[i].gp, cases[i].cap, dest, &e);
+        if (cases[i].reason) {
+            EXPECT_EQ(-1, rc);
+            EXPECT_STREQ(cases[i].reason, e.reason);
+            if (rc != -1 || strcmp(cases[i].reason, e.reason)) printf("  case %zu: %s\n", i, cases[i].gp);
+        } else {
+            EXPECT_EQ(0, rc);
+            if (rc != 0) printf("  case %zu: %s: %s\n", i, cases[i].gp, e.detail);
+            FILE *f = fopen(got, "r");
+            if (!cases[i].want) {
+                EXPECT_TRUE(f == NULL);
+            } else {
+                EXPECT_TRUE(f != NULL);
+                size_t n = f ? fread(buf, 1, sizeof buf - 1, f) : 0;
+                buf[n] = 0;
+                EXPECT_STREQ(cases[i].want, buf);
+            }
+            if (f) fclose(f);
+        }
+        /* Back in the jail every time, never left in the scratch directory. */
+        EXPECT_EQ(0, access(ipath, F_OK));
+        EXPECT_NE(0, access(img, F_OK));
+    }
+    hv_err_clear(&e);
+    hv_rmtree(base);
 }
 
 UTEST_MAIN();
