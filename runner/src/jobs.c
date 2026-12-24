@@ -1872,12 +1872,16 @@ static int job_read_result(Job *j, HvVmRef vm, const char *scratch_dir)
     static const uint64_t gcaps[] = {JOB_RESULT_MAX};
     HvErr e = {0};
     if (hv_priv_extract(vm, "out", j->dir, gpaths, gnames, gcaps, 1, out, &e) != 0) {
+        /* The stable reason only: the detail can hold paths. */
+        hv_log("a job's result could not be extracted", "\"job\":\"%s\",\"reason\":\"%s\"", j->id,
+               e.reason[0] ? e.reason : "disk_extract");
         hv_err_clear(&e);
         return -1;
     }
     snprintf(rp, sizeof rp, "%s/result.json", out);
     struct stat sb;
     if (lstat(rp, &sb) != 0) {
+        hv_log("a job's guest wrote no result", "\"job\":\"%s\"", j->id);
         hv_rmtree(out);
         return -1;
     }
@@ -3227,6 +3231,7 @@ int hv_jobs_recover(int *jobs_ended)
     /* No input survives a restart; whatever is left of one goes. */
     hv_rmtree(inputs);
     hv_mkdirs(inputs, 0711);
+    chmod(inputs, 0711);                   /* traverse only, whatever the umask */
     return failed;
 }
 
@@ -3283,8 +3288,14 @@ void hv_jobs_init(HvManager *m)
     t->def[HV_LIM_EXPORT_BYTES] = t->max[HV_LIM_EXPORT_BYTES] = 64 << 20;
     char dir[700];
     hv_mkdirs(hv_state(J.c, dir, sizeof dir, "ops", NULL), 0700);
-    hv_mkdirs(hv_state(J.c, dir, sizeof dir, "inputs", NULL), 0711);
-    hv_mkdirs(hv_state(J.c, dir, sizeof dir, "jobs", NULL), 0711);
+    /* Traverse only, whatever the umask (the runner's is 077): a job's
+     * extractor runs as the VM's slot uid and must reach the drive and the
+     * output directory in jobs/<id>/. */
+    const char *trav[] = {"inputs", "jobs"};
+    for (int i = 0; i < 2; i++) {
+        hv_mkdirs(hv_state(J.c, dir, sizeof dir, trav[i], NULL), 0711);
+        chmod(dir, 0711);
+    }
     hash_image();
 }
 

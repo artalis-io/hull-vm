@@ -455,6 +455,11 @@ b64d() { if base64 --help 2>&1 | grep -q -- '-d'; then base64 -d; else base64 -D
 [ ! -e "$W/state/jobs/$JA/drives" ] && ok "jobs: its drives are gone once it ended" || bad "jobs: drives left" "$(ls "$W/state/jobs/$JA")"
 [ "$(stat -c %a "$W/state/jobs/$JA/job.json" 2>/dev/null || stat -f %Lp "$W/state/jobs/$JA/job.json")" = 600 ] \
     && ok "jobs: the journal is private" || bad "jobs: journal mode"
+# Traverse only whatever the runner's umask: in system mode a job's drive is
+# extracted as the VM's slot uid, which must reach jobs/<id>/ (and an input's
+# stage worker inputs/<id>/).
+m=""; for d in jobs inputs; do m="$m $(stat -c %a "$W/state/$d" 2>/dev/null || stat -f %Lp "$W/state/$d")"; done
+[ "$m" = " 711 711" ] && ok "jobs: jobs/ and inputs/ are traverse-only (0711)" || bad "jobs: state dir modes" "$m"
 r=$(japi "http://x/v1/operations/$JA_OP")
 [ "$(echo "$r" | jq -r .state)" = done ] && [ "$(echo "$r" | jq -r .job)" = "$JA" ] && ok "jobs: the operation resolves to the job" || bad "jobs: job op" "$r"
 
