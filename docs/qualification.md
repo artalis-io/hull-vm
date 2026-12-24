@@ -1585,3 +1585,77 @@ candidate's own suite, before the merge (`0ae9afa`, on Mark's sign-off).
 | Installed CLI | `5a6193e4…` | `47d5a9ee…` |
 | KVM suite (every hook, development Hull v0.30.3 built on the host) | **85 passed, 0 failed**, 0 not applicable | **85 passed, 0 failed**, 0 not applicable |
 | Syscall denials since the install | journal 0, kernel 0 | journal 0, kernel 0 |
+
+## Guest init job mode; jobs on Firecracker (#47, `f899ed1`)
+
+The second phase C change: real job guests on KVM ([docs/jobs.md](jobs.md)).
+- **Guest init:** with `hullvm.mode=job`, the init boots from the build image. It mounts `src`
+  read-only at `/src` and `out` at `/out`, and runs the job steps as uid 1000. The steps connect
+  stdout and stderr to host ports 1101 and 1102 before anything runs, copy `/src` to
+  `/out/work`, and run `hull test|build .` there. They write `result.json` last, then the guest
+  powers off.
+- **Runner:** each backend declares whether it runs jobs (`HvBackend.jobs`). The process double
+  and Firecracker do; VZ still refuses with `unsupported_profile`.
+- **Images:** both root filesystems change with the init. They were built from `dd2b25a` and
+  pinned in `2251f3f` (x86-64 `rootfs.ext4` `a51beb94…`, `build-rootfs.ext4` `d8d4aad5…`;
+  aarch64 and the macOS set `0b8565c0…`, `8b1f1c38…`). The candidate's release run passed its
+  pin check.
+- **Fix found by the first KVM run:** the runner's umask (077) left `jobs/` and `inputs/` at
+  0700. The extractor runs as the VM's slot uid, so it could not reach the drive in
+  `jobs/<id>/`, and every job ended `aborted` with `no_result`.
+  [Run 51482213107](https://github.com/artalis-io/hull-vm/actions/runs/51482213107) on
+  `2251f3f` failed 93/3 on both hosts: the test job, the build job and the artifact route.
+  `f899ed1` sets both directories to 0711 at every start and after recovery, logs why a result
+  could not be read, and `e2e_process.sh` checks the modes. That result is void; the run below
+  is on the fixed tree.
+
+What is qualified where:
+- **Jobs in a real guest: on KVM, both hosts.** The new "guest jobs" section of `e2e_kvm.sh`
+  checks:
+  - `hull test .` exits 0, with its stdout over vsock and its events;
+  - `hull build .` exits 0, and `app` is exported from the guest's ext4 drive (the #45
+    extractor) and served by the artifact route with its SHA-256;
+  - an 8-byte output cap gives `output_limited`;
+  - a cancel while the guest runs gives `cancelled`;
+  - no VMM or jail is left afterwards.
+- **Boot-argument parsing and drive-label lookup: formal (manual, not CI).** See the checks
+  below.
+- **Not yet qualified:**
+  - the out drive through a KVM runner restart ("Known gap, KVM" in docs/jobs.md);
+  - jobs on VZ;
+  - macOS with the new arm64 images (needs a `macos-system` run).
+
+[Run 51656867228](https://github.com/artalis-io/hull-vm/actions/runs/51656867228) qualified the
+attested candidate from `refs/heads/guest-job-mode` (release run 51645858353), with the
+candidate's own suite, before the merge (`a7aa313`, on Mark's sign-off).
+
+| | x86-64 (core-1) | ARM64 (spark-3eb0) |
+|---|---|---|
+| Version | `0.5.0-dev.f899ed1` | `0.5.0-dev.f899ed1` |
+| Attestation | `release.yml`, `refs/heads/guest-job-mode` | `release.yml`, `refs/heads/guest-job-mode` |
+| Bundle | `d85e2ae087e9161b8e882bf6ac1c7894e2acef286ea4fe2d2de4c45d826786a7` | `b85278791eec823a5f8e36dbb2f02fa9e72c5e9921fa12132edc191f9313b245` |
+| `install.sh`, `SHA256SUMS` | `55814e65…`, `0368a885…` | `55814e65…`, `0368a885…` |
+| Installed files = bundle | 11 of 11 | 11 of 11 |
+| Installed runner | `8c302b4d…` | `2d889c2d…` |
+| Installed CLI | `5a6193e4…` | `47d5a9ee…` |
+| KVM suite (every hook, development Hull v0.30.3 built on the host) | **96 passed, 0 failed**, 0 not applicable | **96 passed, 0 failed**, 0 not applicable |
+| Syscall denials since the install | journal 0, kernel 0 | journal 0, kernel 0 |
+
+### Formal checks (manual, not CI)
+
+The `guest-args` and `drive-label` areas were re-pinned after a harness review (`dd2b25a`):
+`num`, `parse_cmdline` and `find_label` are unchanged, and the new job code is unreachable from
+their entries. This run was separate:
+- tree: a copy of the working tree. All 114 of its files equal `dd2b25a`, with the Keel
+  submodule at its pin. Against `f899ed1` only `runner/src/jobs.c` differs, and no area covers
+  it. `guest/init/hull-vm-init.c` (`b30f3de6…`) is the same in both;
+- tool: CBMC 6.11.0, pinned in `formal/tools.json`;
+- host: core-1, 2026-12-23 (report written 09:28 UTC).
+
+| Area | Checks (properties) | Mutants |
+|---|---|---|
+| `guest-args` | 11 (149, 405, 8 × 435, 388) | 5 of 5 rejected |
+| `drive-label` | 2 (391, 393) | 4 of 4 rejected |
+
+`formal/admission` and `formal/slots` have been stale since `7348a6e` (their sources changed
+without a harness review). They were not run here.
