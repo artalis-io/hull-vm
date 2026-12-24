@@ -54,6 +54,7 @@ void hv_priv_facts(HvHostFacts *f)
 {
     memset(f, 0, sizeof *f);
     f->guest_vm = P.be->hypervisor != NULL;
+    f->jobs = P.be->jobs;
     f->vmm_caps = hv_confiner_select(P.c)->limits_enforced(P.c);
     f->guest_mem_mib = P.c->vm.build_mem_mib;
     f->guest_vcpus = P.c->vm.build_vcpus;

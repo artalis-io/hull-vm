@@ -3,10 +3,11 @@
 # the macOS set in packaging/macos/pinned.sha256). release.yml rebuilds it and
 # refuses to publish anything that differs. Update only with a qualification
 # record naming the new digests.
-# The two root filesystems: the hardened init, qualified at 1199d5b.
+# The two root filesystems: the init with job mode (guest-job-mode, dd2b25a),
+# pending a qualification record.
 6f9e08df0a0072e3e7086c51ff434c034d705845e349175a01beb3f9cc025ce3  firecracker
 7ea8f46abdc6f1d1a0b58ce89ce6ca38be8a292a43d7e61cf88275318263c540  jailer
 b634dacec09d4eece8a1ed71269faa94ef6001a1f24eb84da16cf23bae180aad  vmlinux
-fa4634ba741b661feac20f09ba6b56250cc769f30f2d6d5b4d5ec057c3b81480  rootfs.ext4
-c86079b02bf86e8cae6022c7bbb170b50dd6447c148eb07390f7c002ea93cd35  build-rootfs.ext4
+0b8565c0f246cc090eacde3191437436018663913ed0f293c7155eea707da949  rootfs.ext4
+8b1f1c3866e0f8e5918dbcaddc8f328914a71a1b2c189623d8b8279949896af7  build-rootfs.ext4
 5759cf618d2108182d5862772053743a22d67aa07ee23cd51ad9b62fba5ef369  hull

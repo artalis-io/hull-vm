@@ -377,9 +377,10 @@ static void h_capabilities(KlHttpRequest *req, KlHttpResponse *res, void *ud)
         const Profile *p = &PROFILES[i];
         sh_json_write_object_start(w);
         sh_json_write_kv_string(w, "name", p->name);
-        /* Jobs need the guest's job mode, which the signed images gain in
-         * phase C; the process backend runs the same steps on the host. */
-        sh_json_write_kv_bool(w, "jobs", !J.facts.guest_vm);
+        /* A backend runs jobs once its job path is qualified (HvBackend.jobs):
+         * the process double runs the steps on the host, a guest VM runs them
+         * in the image's job mode. */
+        sh_json_write_kv_bool(w, "jobs", J.facts.jobs);
         sh_json_write_key(w, "image");
         sh_json_write_object_start(w);
         sh_json_write_kv_string(w, "role", "build");
@@ -1871,12 +1872,16 @@ static int job_read_result(Job *j, HvVmRef vm, const char *scratch_dir)
     static const uint64_t gcaps[] = {JOB_RESULT_MAX};
     HvErr e = {0};
     if (hv_priv_extract(vm, "out", j->dir, gpaths, gnames, gcaps, 1, out, &e) != 0) {
+        /* The stable reason only: the detail can hold paths. */
+        hv_log("a job's result could not be extracted", "\"job\":\"%s\",\"reason\":\"%s\"", j->id,
+               e.reason[0] ? e.reason : "disk_extract");
         hv_err_clear(&e);
         return -1;
     }
     snprintf(rp, sizeof rp, "%s/result.json", out);
     struct stat sb;
     if (lstat(rp, &sb) != 0) {
+        hv_log("a job's guest wrote no result", "\"job\":\"%s\"", j->id);
         hv_rmtree(out);
         return -1;
     }
@@ -2318,10 +2323,9 @@ static void h_jobs(KlHttpRequest *req, KlHttpResponse *res, void *ud)
     int slot = -1;
     if (job_shape(v, &r, &e) == 0 &&
         hv_admit_limits(&J.facts, &J.table, r.lim.req, r.lim.req_set, r.lim.mandatory, eff, &e) == 0) {
-        if (J.facts.guest_vm)
-            /* The signed guest images have no job mode yet (phase C). */
+        if (!J.facts.jobs)
             hv_err_set(&e, HV_USAGE, "unsupported_profile",
-                       "profile %s needs a guest image with job mode; this host's has none yet", r.lim.profile->name);
+                       "profile %s: this host's backend does not run jobs yet", r.lim.profile->name);
         else if (jobs_active_of(uid) >= JOBS_ACTIVE_PER_USER)
             hv_err_set(&e, HV_BUSY, "over_quota", "you have %d active job (limit %d)", jobs_active_of(uid),
                        JOBS_ACTIVE_PER_USER);
@@ -3227,6 +3231,7 @@ int hv_jobs_recover(int *jobs_ended)
     /* No input survives a restart; whatever is left of one goes. */
     hv_rmtree(inputs);
     hv_mkdirs(inputs, 0711);
+    chmod(inputs, 0711);                   /* traverse only, whatever the umask */
     return failed;
 }
 
@@ -3283,8 +3288,14 @@ void hv_jobs_init(HvManager *m)
     t->def[HV_LIM_EXPORT_BYTES] = t->max[HV_LIM_EXPORT_BYTES] = 64 << 20;
     char dir[700];
     hv_mkdirs(hv_state(J.c, dir, sizeof dir, "ops", NULL), 0700);
-    hv_mkdirs(hv_state(J.c, dir, sizeof dir, "inputs", NULL), 0711);
-    hv_mkdirs(hv_state(J.c, dir, sizeof dir, "jobs", NULL), 0711);
+    /* Traverse only, whatever the umask (the runner's is 077): a job's
+     * extractor runs as the VM's slot uid and must reach the drive and the
+     * output directory in jobs/<id>/. */
+    const char *trav[] = {"inputs", "jobs"};
+    for (int i = 0; i < 2; i++) {
+        hv_mkdirs(hv_state(J.c, dir, sizeof dir, trav[i], NULL), 0711);
+        chmod(dir, 0711);
+    }
     hash_image();
 }
 

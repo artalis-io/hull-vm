@@ -557,6 +557,98 @@ elif [ -n "${QUAL_ROOT:-}" ] || command -v docker >/dev/null; then
     hv stop "$R5" >/dev/null
 fi
 
+sec "guest jobs (hull-vm-jobs/1): hull test, hull build with an export, an output cap, a cancel"
+# Every run is stopped by now: a job VM needs no headroom from them.
+JH="Hull-VM-Protocol: hull-vm-jobs/1"
+japix() { apix -H "$JH" "$@"; }
+b64d() { if base64 --help 2>&1 | grep -q -- '-d'; then base64 -d; else base64 -D; fi; }
+QOP=$(date +%s)-$$                             # ops are per caller and persist across suite runs
+jwait() {  # jwait ID -> final job json in $W/job.json (up to 10 min)
+    for _ in $(seq 600); do
+        japix "http://x/v1/jobs/$1" > "$W/job.json"
+        [ "$(jq -r .terminal "$W/job.json")" = true ] && return 0
+        sleep 1
+    done
+    return 1
+}
+jreq() {  # jreq OP INPUT SUB LIMITS [EXTRA] -> a POST /v1/jobs body
+    local extra='{}'
+    [ -n "${5:-}" ] && extra=$5
+    jq -nc --arg op "$1" --arg in "$2" --arg sub "$3" --argjson l "$4" \
+        "{protocol:\"hull-vm-jobs/1\",op:\$op,profile:\"hull-build-test-v1\",input:\$in,program:\"hull\",argv:[\$sub,\".\"],
+          env:{LANG:\"C.UTF-8\"},limits:\$l,mandatory:[\"wall_ms\"],on_output_limit:\"stop\"} + $extra"
+}
+jin() {  # jin OP LIMITS -> input id for $W/jfx
+    japix -d "$(jq -nc --arg p "$W/jfx" --arg op "$1" --argjson l "$2" \
+        '{protocol:"hull-vm-jobs/1",op:$op,path:$p,profile:"hull-build-test-v1",limits:$l,mandatory:["wall_ms"]}')" \
+        http://x/v1/inputs | jq -r '.input // empty'
+}
+jout() { japix "http://x/v1/jobs/$1/output/$2?offset=0&max=262144" | jq -r .data | b64d; }
+mkdir -p "$W/jfx" && cp -R "$SAMPLE/app.ts" "$SAMPLE/tests" "$W/jfx/"
+caps=$(japix http://x/v1/jobs/capabilities)
+if [ "$VMM" != firecracker ]; then
+    # VZ does not relay the job ports yet (HvBackend.jobs).
+    [ "$(echo "$caps" | jq -r '.profiles[0].jobs')" = false ] && ok "jobs: capabilities say this backend runs no jobs" || bad "jobs: capabilities" "$caps"
+    JIN=$(jin "kvm-job-input-$QOP" '{"wall_ms":300000}')
+    r=$(japix -d "$(jreq "kvm-job-refused-$QOP" "$JIN" test '{"wall_ms":300000}')" http://x/v1/jobs)
+    [ "$(echo "$r" | jq -r .reason)" = unsupported_profile ] && ok "jobs: refused here (unsupported_profile), nothing allocated" || bad "jobs: refusal" "$r"
+else
+    [ "$(echo "$caps" | jq -r '.profiles[0].jobs')" = true ] && [ "$(echo "$caps" | jq -r .host.guest_vm)" = true ] \
+        && [ "$(echo "$caps" | jq -r '.profiles[0].image.sha256 | length')" = 64 ] \
+        && [ "$(echo "$caps" | jq -r .limits.mem_mib.enforcement)" = host ] \
+        && ok "jobs: capabilities: jobs in a guest VM, the build image named by digest, guest RAM host-enforced" || bad "jobs: capabilities" "$caps"
+    L='{"wall_ms":300000}'
+    JIN=$(jin "kvm-job-input-$QOP" "$L")
+    [ -n "$JIN" ] && ok "jobs: input staged as the caller ($JIN)" || bad "jobs: input"
+
+    # hull test . in a job guest.
+    JA=$(japix -d "$(jreq "kvm-job-test-$QOP" "$JIN" test "$L")" http://x/v1/jobs | jq -r '.job // empty')
+    jwait "$JA"
+    [ "$(jq -r .state "$W/job.json")" = exited ] && [ "$(jq -r .exit_code "$W/job.json")" = 0 ] \
+        && ok "jobs: hull test . in a guest exited 0 ($JA)" || bad "jobs: test job" "$(cat "$W/job.json")"
+    jout "$JA" stdout | grep -q '3/3 tests passed' && ok "jobs: its stdout came back over the guest's vsock stream" \
+        || bad "jobs: test output" "$(jout "$JA" stdout | head -c 300)"
+    r=$(japix "http://x/v1/jobs/$JA/events?after=0")
+    [ "$(echo "$r" | jq -r '[.events[] | select(.type=="state" or .type=="end") | .state // .type] | join(" ")')" = "admitted starting running end" ] \
+        && [ "$(echo "$r" | jq -r '.events | map(.seq) == [range(1; length + 1)]')" = true ] \
+        && [ "$(echo "$r" | jq -r '[.events[] | select(.type=="output")] | length > 0')" = true ] \
+        && ok "jobs: events: dense seqs, its states, output, one end" || bad "jobs: events" "$r"
+
+    # hull build . with the built app as an export.
+    JB=$(japix -d "$(jreq "kvm-job-build-$QOP" "$JIN" build "$L" '{exports:["app"]}')" http://x/v1/jobs | jq -r '.job // empty')
+    jwait "$JB"
+    a=$(jq -c '[.artifacts[] | [.name, .state]]' "$W/job.json")
+    [ "$(jq -r .state "$W/job.json")" = exited ] && [ "$(jq -r .exit_code "$W/job.json")" = 0 ] && [ "$a" = '[["app","exported"]]' ] \
+        && ok "jobs: hull build . in a guest exited 0; app exported from the guest's ext4 drive ($JB)" || bad "jobs: build job" "$(cat "$W/job.json")"
+    japix -D "$W/ah.txt" -o "$W/job-app" "http://x/v1/jobs/$JB/artifacts/app"
+    want=$(jq -r '.artifacts[0].sha256' "$W/job.json"); got=$(sha256sum < "$W/job-app" 2>/dev/null | cut -d' ' -f1)
+    [ -n "$want" ] && [ "$got" = "$want" ] && grep -qi "^x-hull-vm-sha256: $want" "$W/ah.txt" \
+        && [ "$(head -c 4 "$W/job-app" | od -An -c | tr -d ' ')" = '177ELF' ] \
+        && [ "$(stat -c %s "$W/job-app")" = "$(jq -r '.artifacts[0].bytes' "$W/job.json")" ] \
+        && ok "jobs: the artifact route serves the built ELF, its SHA-256 equal to the listed one" || bad "jobs: artifact" "$(head -5 "$W/ah.txt")"
+
+    # An output cap: the first byte over it stops the guest.
+    LO='{"wall_ms":300000,"stdout_bytes":8,"stderr_bytes":8}'
+    JIN2=$(jin "kvm-job-input-cap-$QOP" "$LO")
+    JC=$(japix -d "$(jreq "kvm-job-cap-$QOP" "$JIN2" test "$LO")" http://x/v1/jobs | jq -r '.job // empty')
+    jwait "$JC"
+    [ "$(jq -r .state "$W/job.json")" = output_limited ] && [ "$(jout "$JC" stdout | wc -c | tr -d ' ')" -le 8 ] \
+        && ok "jobs: over an 8-byte cap: output_limited ($(jq -r .reason "$W/job.json")), exactly the cap kept" || bad "jobs: output cap" "$(cat "$W/job.json")"
+
+    # A cancel while the guest runs.
+    JD=$(japix -d "$(jreq "kvm-job-cancel-$QOP" "$JIN" build "$L")" http://x/v1/jobs | jq -r '.job // empty')
+    for _ in $(seq 120); do [ "$(japix "http://x/v1/jobs/$JD" | jq -r .state)" = running ] && break; sleep 0.5; done
+    r=$(japix -X POST -d "$(jq -nc --arg op "kvm-job-cancel-op-$QOP" '{protocol:"hull-vm-jobs/1",op:$op}')" "http://x/v1/jobs/$JD/cancel")
+    jwait "$JD"
+    [ "$(jq -r .state "$W/job.json")" = cancelled ] && ok "jobs: cancelled while running: cancelled" || bad "jobs: cancel" "$r $(cat "$W/job.json")"
+
+    [ "$(vmm_count)" = 0 ] && ok "jobs: no VMM left after the jobs" || bad "jobs: VMMs left" "$(vmm_count)"
+    if [ "$TARGET" = linux-system ]; then
+        left=0; for j in $JA $JB $JC $JD; do [ -e "/srv/hull-vm/jail/firecracker/$j" ] && left=1; done
+        [ $left = 0 ] && ok "jobs: their jails removed" || bad "jobs: jails left"
+    fi
+fi
+
 if [ -n "${RESTART:-}" ]; then
     sec "runner restart: runs end, no grant survives"
     hvy run "$W/pkg" > "$W/run6.out" 2>/dev/null; R6=$(field run "$W/run6.out"); U6=$(field url "$W/run6.out")

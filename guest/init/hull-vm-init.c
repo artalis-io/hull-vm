@@ -2,7 +2,7 @@
  * hull-vm-init - PID 1 of a Hull-VM guest (run and build guests).
  *
  * The guest contract (docs/architecture.md §2.8), the same for every VMM.
- * The kernel command line carries hullvm.mode=run|build and, for run,
+ * The kernel command line carries hullvm.mode=run|build|job and, for run,
  * hullvm.port / ingress / egress / input / control; hullvm.exit says how this
  * guest ends its VM (reboot, the default, or poweroff), which the VMM driver
  * chooses. Drives are found by their ext4 label (the host writes it), never
@@ -38,17 +38,26 @@
  *   1000, then powers off.
  *   No vsock, no network: the build guest cannot reach anything.
  *
+ * job (hull-vm-jobs/1, docs/jobs.md), booted from the build image:
+ *   src  the job's input (read-only) -> /src,  out  its own drive (rw) -> /out
+ *   Runs the job steps (guest/build/hull-vm-job.c, compiled in) as uid 1000
+ *   with hullvm.job and hullvm.env.* from the command line: copy /src to
+ *   /out/work, run `hull <test|build> .` there, write /out/result.json last,
+ *   then power off. The program's stdout and stderr are two guest-initiated
+ *   vsock streams to the host, ports 1101 and 1102, connected as uid 1000
+ *   before the program starts. Nothing else: no ingress, no egress, no DNS.
+ *
  * Every line this init writes starts with "hull-vm-init: " on the console,
  * which the runner collects as the run log.
  *
  * Build: cc -static -O2 -o hull-vm-init hull-vm-init.c   (Linux, glibc or musl;
- *        it includes ../build/hull-vm-build.c)
+ *        it includes ../build/hull-vm-job.c and ../build/hull-vm-build.c)
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 
 #define _GNU_SOURCE
-#include "../build/hull-vm-build.c"
+#include "../build/hull-vm-job.c"   /* includes ../build/hull-vm-build.c */
 
 #include <arpa/inet.h>
 #include <dirent.h>
@@ -150,6 +159,10 @@ static void parse_cmdline(char *line)
     }
 }
 
+/* The command line as read, before parse_cmdline cuts it up: the job steps
+ * read hullvm.job and hullvm.env.* from it themselves (hvj_parse). */
+static char g_cmdline[4096];
+
 static void read_cmdline(void)
 {
     char buf[4096];
@@ -159,6 +172,7 @@ static void read_cmdline(void)
     close(fd);
     if (n <= 0) return;
     buf[n] = 0;
+    memcpy(g_cmdline, buf, (size_t)n + 1);
     parse_cmdline(buf);
 }
 
@@ -478,6 +492,27 @@ static pid_t spawn_build(void)
     _exit(hv_build_steps());
 }
 
+static pid_t spawn_job(void)
+{
+    pid_t pid = fork();
+    if (pid < 0) die_poweroff("fork job");
+    if (pid != 0) return pid;
+    setsid();
+    signal(SIGINT, SIG_DFL);
+    signal(SIGTERM, SIG_DFL);
+    signal(SIGALRM, SIG_DFL);
+    drop_to(APP_UID, APP_GID);
+    if (chdir("/tmp") != 0) _exit(71);
+    if (clearenv() != 0 || setenv("PATH", "/usr/local/bin:/usr/bin:/bin", 1) != 0 ||
+        setenv("HOME", "/tmp/home", 1) != 0 || setenv("SRC", "/src", 1) != 0 ||
+        setenv("OUT", "/out", 1) != 0 || setenv("HULL", "/usr/local/bin/hull", 1) != 0)
+        _exit(71);
+    /* The streams first, as the job's own uid: if either cannot be
+     * connected, the steps record that (step "streams") and run nothing. */
+    int o = vsock_connect_host(HVJ_STDOUT_PORT), e = vsock_connect_host(HVJ_STDERR_PORT);
+    _exit(hv_job_steps(g_cmdline, o, e));
+}
+
 static void on_stop(int sig)
 {
     (void)sig;
@@ -546,6 +581,14 @@ int main(void)
         show_mounts();
         main_pid = spawn_build();
         logf_("build started pid=%d", (int)main_pid);
+    } else if (!strcmp(g_mode, "job")) {
+        if (mnt_label("src", "/src", MS_RDONLY | MS_NOSUID | MS_NODEV, NULL) != 0 ||
+            mnt_label("out", "/out", MS_NOSUID | MS_NODEV, NULL) != 0)
+            die_poweroff("job volumes");
+        ensure_dir("/tmp/home", 0700, APP_UID, APP_GID);
+        show_mounts();
+        main_pid = spawn_job();
+        logf_("job started pid=%d", (int)main_pid);
     } else {
         if (mnt_label("pkg", "/pkg", MS_RDONLY | MS_NOSUID | MS_NODEV, NULL) != 0 ||
             mnt_label("data", "/data", MS_NOSUID | MS_NODEV, NULL) != 0)
@@ -584,7 +627,7 @@ int main(void)
     /* Qualification only (the runner sets it from a root-only setting): end the
      * app as if it had exited on its own, to test that path (Hull gives an app
      * no way to exit). */
-    time_t test_exit_at = (strcmp(g_mode, "build") && g_test_exit_s > 0 && g_test_exit_s <= 3600)
+    time_t test_exit_at = (!strcmp(g_mode, "run") && g_test_exit_s > 0 && g_test_exit_s <= 3600)
                               ? time(NULL) + g_test_exit_s : 0;
     int status = 0;
     for (;;) {
@@ -612,12 +655,11 @@ int main(void)
             continue;
         }
         if (pid == main_pid) {
+            const char *what = !strcmp(g_mode, "build") ? "build" : !strcmp(g_mode, "job") ? "job" : "app";
             if (WIFEXITED(status))
-                logf_("%s exited status=%d", strcmp(g_mode, "build") ? "app" : "build",
-                      WEXITSTATUS(status));
+                logf_("%s exited status=%d", what, WEXITSTATUS(status));
             else
-                logf_("%s killed signal=%d", strcmp(g_mode, "build") ? "app" : "build",
-                      WTERMSIG(status));
+                logf_("%s killed signal=%d", what, WTERMSIG(status));
             break;
         }
         for (int i = 0; i < 4; i++) {

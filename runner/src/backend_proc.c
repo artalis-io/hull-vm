@@ -417,6 +417,7 @@ static int p_meta_json(HvVm *vm, ShJsonWriter *w)
 
 static const HvBackend PROC = {
     .name = "process",
+    .jobs = 1,
     .drive_from_tree = p_drive_from_tree,
     .prepare = p_prepare,
     .disk_extract = p_disk_extract,

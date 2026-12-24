@@ -1,13 +1,14 @@
 # The qualified macOS arm64 set (docs/qualification.md, Milestone 3). Checked
 # by install-system.sh before anything is installed; a file that does not match
 # is refused. Update only with a qualification record naming the new digests.
-# The two root filesystems: the hardened init, qualified at 1199d5b.
+# The two root filesystems: the init with job mode (guest-job-mode, dd2b25a),
+# pending a qualification record.
 #
 # Guest images: the Linux-built arm64 set (guest/images/build-images.sh on an
 # aarch64 host, reproducible since 044ccab; the same bytes as Milestone 2).
 b634dacec09d4eece8a1ed71269faa94ef6001a1f24eb84da16cf23bae180aad  vmlinux
-fa4634ba741b661feac20f09ba6b56250cc769f30f2d6d5b4d5ec057c3b81480  rootfs.ext4
-c86079b02bf86e8cae6022c7bbb170b50dd6447c148eb07390f7c002ea93cd35  build-rootfs.ext4
+0b8565c0f246cc090eacde3191437436018663913ed0f293c7155eea707da949  rootfs.ext4
+8b1f1c3866e0f8e5918dbcaddc8f328914a71a1b2c189623d8b8279949896af7  build-rootfs.ext4
 # The host's Hull (the verifier), HULL_VERSION v0.30.3: hull-darwin-arm64 from
 # the artalis-io/hull release, as listed in its hull.sha256.
 e955b5a96b79a70a00baba92ec94137f4deab216120a5afd2d55ecc0e85a8d46  hull-darwin-arm64
