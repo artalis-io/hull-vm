@@ -52,8 +52,9 @@ The `sandbox` provider (macOS):
 - **The wrapper:** `hull-vm-sandbox` drops to the account and applies a deny-by-default sandbox
   profile (compiled in), then execs the helper. It fails closed.
 - **The profile allows** the VM service, the disk-image service, the system libraries, the VM's
-  root at `<vm.sandbox.base>/<run>` (owned by the account, mode 0700), and its two vsock relay
-  sockets. Nothing else: no network, no other files.
+  root at `<vm.sandbox.base>/<run>` (owned by the account, mode 0700), and its vsock relay
+  sockets: the helper's own, and the runner's listeners for ports 1080 (a run's egress), 1101
+  and 1102 (a job's stdout and stderr). Nothing else: no network, no other files.
 - **Reuse:** a pool account's launchd user domain outlives the helper. It is ended (`launchctl
   bootout`) before the account is given to another VM, and at startup. The VM fails closed if
   anything still runs as the account. An account with nothing running is not booted out:

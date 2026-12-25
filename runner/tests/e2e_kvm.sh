@@ -59,8 +59,11 @@
 #     CRASH=1: SIGKILL the runner with a run live (`sudo -n systemctl kill
 #     --kill-whom=main --signal=SIGKILL hull-vm-runner` if allowed, otherwise the
 #     script asks the operator to run it and waits CRASH_WAIT seconds, default 600);
-#     on linux-system, CRASH=1 also crashes it twice with a job held after its
-#     guest exited (job-hold, export-hold drop-ins): recovered from the kept drive;
+#     CRASH=1 also crashes it twice with a job held after its guest exited
+#     (job-hold, export-hold: drop-ins on linux-system, the plist or the dev
+#     runner's environment elsewhere): recovered from the kept drive;
+#     UP_WAIT (macos-system): seconds to wait for the runner to answer after a
+#     (re)start, default 30;
 #     REAPER=1 (with CRASH=1): crash once more with KillMode=process, so the
 #     restarted runner itself must kill the stale VMM;
 #     GUEST_EXIT=1: the app exits on its own after the run is ready (the guest
@@ -168,8 +171,8 @@ case "$TARGET" in
         clix() { sudo -u "$SUDO_USER" env HULL_STATE_DIR="$HULL_STATE_DIR" "$CLI" "$@"; }
         apix() { sudo -u "$SUDO_USER" curl -s --unix-socket "$SOCK" "$@"; }
         nonloop() { lsof -nP -iTCP:"$1" -sTCP:LISTEN 2>/dev/null | awk 'NR>1{print $9}' | grep -v '^127.0.0.1:'; }
-        up() { # until the runner answers on its socket
-            for _ in $(seq 1 150); do apix http://x/v1/health >/dev/null 2>&1 && return 0; sleep 0.2; done
+        up() { # until the runner answers on its socket (UP_WAIT seconds, default 30)
+            for _ in $(seq 1 $(( ${UP_WAIT:-30} * 5 ))); do apix http://x/v1/health >/dev/null 2>&1 && return 0; sleep 0.2; done
             echo "the system runner did not answer:"; tail -5 "$RLOG"; return 1
         }
         cp "$PLIST" "$W/plist.orig"; PLIST_CHANGED=""
@@ -918,7 +921,12 @@ if [ -n "${CRASH:-}" ]; then
     job_crash() { # hook(job-hold|export-hold) sub extra name
         sec "runner crash ($4): SIGKILL with a job's result on its drive; recovered from the kept drive"
         if ! jhook_on "$1"; then
-            bad "$1 drop-in: $QD (or QUAL_ROOT) not allowed, or too old (reinstall it: docs/runbook.md \"Qualify\")"; return
+            if [ "$TARGET" = linux-system ]; then
+                bad "$1 drop-in: $QD (or QUAL_ROOT) not allowed, or too old (reinstall it: docs/runbook.md \"Qualify\")"
+            else
+                bad "$1 hook: the runner did not come back with it set"
+            fi
+            return
         fi
         local L='{"wall_ms":300000}' in id t0 jr s how want=running
         [ "$1" = export-hold ] && want=exporting
