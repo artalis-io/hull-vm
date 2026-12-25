@@ -390,9 +390,12 @@ static int p_cleanup(const HvConfig *c, HvVm *vm)
     return hv_rmtree(vm->be.root);
 }
 
-static int p_reap_stale(const HvConfig *c, const ShJsonValue *meta)
+static int p_reap_stale(const HvConfig *c, const ShJsonValue *meta, HvKeep *keep)
 {
     (void)c;
+    /* The drives never move into the root here: a kept drive is where it was. */
+    struct stat sb;
+    if (keep && keep->dest && lstat(keep->dest, &sb) == 0 && S_ISREG(sb.st_mode)) keep->kept = 1;
     /* Only the same process (pid plus start time) that this backend started:
      * after a reboot the pid may be anyone's. */
     int pid = sh_json_as_int(sh_json_get(meta, "pid"), 0);

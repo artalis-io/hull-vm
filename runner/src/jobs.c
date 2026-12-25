@@ -146,6 +146,7 @@ static struct {
     Op *ops;
     Input *inputs;
     struct Job *jobs;
+    int loaded;                    /* hv_jobs_reap has loaded them */
     HvInFlight staging[HV_INFLIGHT_SLOTS];
     int waiters;                   /* event long-polls held */
     int64_t ev_tick;               /* their deadline sweep, or -1 */
@@ -1003,6 +1004,7 @@ typedef struct Job {
     pid_t vm_pid;
     int vm_started, vm_exited;
     char *vm_record;                       /* the backend's record, from J4 */
+    int stale_gone;                        /* recovery: its VMM confirmed gone (hv_jobs_reap) */
     int64_t timer;
     int forced;                            /* the stop recorded first (journaled), or -1 */
     int result;                            /* what result.json reported (a pool job sets it) */
@@ -1202,7 +1204,11 @@ static int job_write(Job *j)
     for (int i = 0; i < j->spec.ndrives; i++)
         sh_json_write_kv_string(w, j->spec.drives[i].name, j->spec.drives[i].host_path);
     sh_json_write_object_end(w);
-    member_raw(w, "backend", j->state == JS_RUNNING || j->state == JS_STARTING ? j->vm_record : NULL);
+    /* While its jail may hold the drives: recovery reaps it and keeps the
+     * out drive (hv_jobs_reap). */
+    member_raw(w, "backend",
+               j->state == JS_RUNNING || j->state == JS_STARTING || j->state == JS_EXPORTING ? j->vm_record
+                                                                                             : NULL);
     hv_json_kv_fixed(w, "admitted_at", j->admitted_at, 3);
     hv_json_kv_fixed(w, "started_at", j->started_at, 3);
     hv_json_kv_fixed(w, "ended_at", j->ended_at, 3);
@@ -3039,9 +3045,9 @@ static Job *job_load(const char *dir, const char *name)
     return j;
 }
 
-/* A job a previous runner left starting or running (J3 or J4). Its VMM is
- * reaped by its record (the sweep has already ended every VMM it could
- * find); then a complete result.json on its out drive means it finished. */
+/* A job a previous runner left starting, running or exporting. Its VMM was
+ * reaped by its record and its out drive kept (hv_jobs_reap); then a
+ * complete result.json on that drive means it finished. */
 static void job_recover_live(Job *j)
 {
     /* What reached the spools before the runner stopped is the output. */
@@ -3055,14 +3061,7 @@ static void job_recover_live(Job *j)
             j->out_bytes[k] = n < cap ? n : cap;
         }
     }
-    int gone = 1;
-    if (j->vm_record) {
-        SHArena *a = NULL;
-        ShJsonValue *meta = hv_json_parse(j->vm_record, strlen(j->vm_record), &a);
-        gone = meta && hv_priv_reap(meta) >= 0;
-        if (a) sh_arena_free(a);
-    }
-    if (!gone) {
+    if (!j->stale_gone) {
         /* Not confirmed gone: never reuse its slot until it is. */
         j->fenced = j->slot >= 0 && hv_manager_slot_take(J.m, j->slot) >= 0;
         j->state = JS_UNKNOWN;
@@ -3140,15 +3139,18 @@ static int op_recover_job(Op *o)
     return -1;
 }
 
-int hv_jobs_recover(int *jobs_ended)
+/* Startup, first: before the purge and the backend's sweep remove what VMs
+ * left, every job is loaded, and each one a previous runner left starting,
+ * running or exporting has its VMM reaped by its record, with its out drive
+ * kept: moved back to jobs/<id>/drives/ from the VM's files (HvKeep), so
+ * recovery can read the result the guest wrote. Without a record no VMM was
+ * started. */
+void hv_jobs_reap(void)
 {
-    int failed = 0;
-    *jobs_ended = 0;
-    char base[700], inputs[700], jobs[700];
-    hv_state(J.c, base, sizeof base, "ops", NULL);
-    hv_state(J.c, inputs, sizeof inputs, "inputs", NULL);
+    if (J.loaded) return;
+    J.loaded = 1;
+    char jobs[700];
     hv_state(J.c, jobs, sizeof jobs, "jobs", NULL);
-    /* Jobs first: a pending operation may name one. */
     DIR *jd = opendir(jobs);
     struct dirent *je;
     while (jd && (je = readdir(jd))) {
@@ -3161,6 +3163,37 @@ int hv_jobs_recover(int *jobs_ended)
             hv_rmtree(p);
             continue;
         }
+        j->stale_gone = 1;
+        if (!JS_TERMINAL(j->state) && j->state != JS_ADMITTED && j->vm_record) {
+            SHArena *a = NULL;
+            ShJsonValue *meta = hv_json_parse(j->vm_record, strlen(j->vm_record), &a);
+            char want[700];
+            snprintf(want, sizeof want, "%s/drives/", j->dir);
+            /* Only the drive this job's journal names, in its own directory. */
+            const char *dest = j->spec.ndrives == 2 ? j->spec.drives[1].host_path : NULL;
+            HvKeep keep = {"out", dest, 0};
+            int own = dest && !strncmp(dest, want, strlen(want)) && !strchr(dest + strlen(want), '/');
+            j->stale_gone = meta && hv_priv_reap(meta, own ? &keep : NULL) >= 0;
+            if (a) sh_arena_free(a);
+            if (own && !keep.kept)
+                hv_log("a job's out drive was not kept through the restart", "\"job\":\"%s\"", j->id);
+        }
+        j->next = J.jobs;
+        J.jobs = j;
+    }
+    if (jd) closedir(jd);
+}
+
+int hv_jobs_recover(int *jobs_ended)
+{
+    int failed = 0;
+    *jobs_ended = 0;
+    char base[700], inputs[700];
+    hv_state(J.c, base, sizeof base, "ops", NULL);
+    hv_state(J.c, inputs, sizeof inputs, "inputs", NULL);
+    hv_jobs_reap();                        /* normally already done, before the sweep */
+    /* Jobs first: a pending operation may name one. */
+    for (Job *j = J.jobs; j; j = j->next) {
         if (!JS_TERMINAL(j->state)) {
             if (j->state == JS_ADMITTED) {
                 /* J2, never started: no VM was ever started. A cancel
@@ -3183,10 +3216,7 @@ int hv_jobs_recover(int *jobs_ended)
         if (JS_TERMINAL(j->state) && !j->cleanup) job_end_events(j);
         /* A fenced job's VMM may still hold its drives: they stay with it. */
         if (!j->fenced) job_reclaim(j);
-        j->next = J.jobs;
-        J.jobs = j;
     }
-    if (jd) closedir(jd);
     DIR *d = opendir(base);
     struct dirent *de;
     while (d && (de = readdir(d))) {

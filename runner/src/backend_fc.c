@@ -311,7 +311,7 @@ static int fc_cleanup(const HvConfig *c, HvVm *vm)
     return 0;
 }
 
-static int fc_reap_stale(const HvConfig *c, const ShJsonValue *meta)
+static int fc_reap_stale(const HvConfig *c, const ShJsonValue *meta, HvKeep *keep)
 {
     int pid = sh_json_as_int(sh_json_get(meta, "pid"), 0);
     double st = sh_json_as_double(sh_json_get(meta, "starttime"), 0);
@@ -321,6 +321,9 @@ static int fc_reap_stale(const HvConfig *c, const ShJsonValue *meta)
         for (int i = 0; i < 50 && (double)hv_proc_starttime(pid) == st; i++) usleep(100000);
     }
     const char *root = hv_json_str(meta, "root"), *id = hv_json_str(meta, "run_id");
+    /* Only once that process is gone: nothing else runs as the jail's uid. */
+    int gone = !(pid > 0 && st > 0 && (double)hv_proc_starttime(pid) == st);
+    if (keep && gone) hv_ext4_keep_drive(root, keep);
     /* Removed by the confinement that made it, as recorded. */
     const char *conf = hv_json_str(meta, "confinement");
     if (!conf) conf = sh_json_as_bool(sh_json_get(meta, "jailed"), false) ? "jailer" : "none";

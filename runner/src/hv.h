@@ -400,6 +400,16 @@ int hv_dial_fd(KlEventCtx *ev, int fd, const char *pre, const char *expect, int 
  * nonblocking and close-on-exec; -1 with e set. */
 int hv_listen_unix(const char *path, int chown_it, uid_t uid, gid_t gid, HvErr *e);
 
+/* A drive that a stale VM's removal must leave (a job's out drive, for
+ * recovery): reap_stale moves the VM's drive `drive` to dest (which must not
+ * exist) once its VMM is confirmed gone, if it is a plain file with one link,
+ * and sets kept. Where the drive is already, kept says whether dest is there. */
+typedef struct {
+    const char *drive;
+    const char *dest;
+    int kept;
+} HvKeep;
+
 typedef struct HvBackend {
     const char *name;
     const char *hypervisor;      /* what the VMM needs ("kvm"), probed by host.c; NULL: no VM */
@@ -437,9 +447,10 @@ typedef struct HvBackend {
     int  (*kill)(HvVm *vm);
     int  (*cleanup)(const HvConfig *c, HvVm *vm);
     /* End what a previous runner left of a run: kill its VMM if that exact
-     * process (pid plus start time) still lives, remove its files. Returns 1
-     * if it killed a live VMM, 0 if there was none. */
-    int  (*reap_stale)(const HvConfig *c, const ShJsonValue *meta);
+     * process (pid plus start time) still lives, remove its files. With keep,
+     * that drive is kept first (HvKeep). Returns 1 if it killed a live VMM, 0
+     * if there was none. */
+    int  (*reap_stale)(const HvConfig *c, const ShJsonValue *meta, HvKeep *keep);
     /* At startup, after reap_stale, with nothing live: remove everything this
      * backend could have left (records or not). Returns the VMMs it killed. */
     int  (*sweep)(const HvConfig *c);
@@ -461,6 +472,9 @@ int hv_ext4_disk_extract(const HvConfig *c, HvVm *vm, const char *drive, const c
                          const char *const *gpaths, const char *const *names,
                          const uint64_t *caps, int n, const char *dest, uid_t *uid_out,
                          gid_t *gid_out, HvErr *e);
+/* A stale VM's drive <root>/<drive>.ext4 kept at keep->dest (HvKeep), for a
+ * reaper whose VMM is confirmed gone. 0 kept, -1 not (nothing moved). */
+int hv_ext4_keep_drive(const char *root, HvKeep *keep);
 
 const HvBackend *hv_backend_firecracker(void);
 const HvBackend *hv_backend_vz(void);              /* macOS only: NULL elsewhere */
@@ -653,7 +667,7 @@ int  hv_priv_parse(const char *kind, const char *path, const HvVmRef *as_vm, SHA
 int  hv_priv_stage_extracted(HvVmRef ref, const char *src, const char *dest_dir, HvFileSet *out,
                              HvErr *e);
 int  hv_priv_record(HvVmRef ref, ShJsonWriter *w);
-int  hv_priv_reap(const ShJsonValue *meta);   /* 1 killed a live VMM, 0 none, -1 unknown backend */
+int  hv_priv_reap(const ShJsonValue *meta, HvKeep *keep);   /* 1 killed a live VMM, 0 none, -1 unknown backend */
 int  hv_priv_sweep(void);                     /* VMMs killed */
 /* hv_priv_stage with caps the reading (privileged) side enforces. */
 int  hv_priv_stage_capped(const char *src, int is_file, const char *dest_dir, uid_t uid, gid_t gid,
@@ -689,6 +703,7 @@ int  hv_manager_vms_total(HvManager *m);     /* live VMs: runs, builds and jobs 
 /* hull-vm-jobs/1 (jobs.c): capability discovery, operation records, inputs,
  * jobs. */
 void hv_jobs_init(HvManager *m);
+void hv_jobs_reap(void);                      /* startup, before the purge and the sweep */
 int  hv_jobs_recover(int *jobs_ended);        /* before the API serves; operations failed */
 void hv_jobs_gc(void);
 int  hv_jobs_register(KlHttpServer *srv);

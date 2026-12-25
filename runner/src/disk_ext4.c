@@ -244,3 +244,19 @@ out:
     if (hv_move_file(img, jimg) != 0) unlink(img);
     return rc;
 }
+
+/* Recovery, the VMM confirmed gone: the drive leaves the VM's root before the
+ * root is removed. Only a plain file with one link moves, and never over an
+ * existing dest; the extractor checks it again before reading it. */
+int hv_ext4_keep_drive(const char *root, HvKeep *keep)
+{
+    if (!keep || !root || !root[0] || !keep->drive || !keep->dest) return -1;
+    char p[800];
+    struct stat sb;
+    if (snprintf(p, sizeof p, "%s/%s.ext4", root, keep->drive) >= (int)sizeof p) return -1;
+    if (lstat(p, &sb) != 0 || !S_ISREG(sb.st_mode) || sb.st_nlink != 1) return -1;
+    if (lstat(keep->dest, &sb) == 0 || errno != ENOENT) return -1;
+    if (hv_move_file(p, keep->dest) != 0) return -1;
+    keep->kept = 1;
+    return 0;
+}
