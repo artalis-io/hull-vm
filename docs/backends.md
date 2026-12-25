@@ -134,7 +134,8 @@ The `sandbox` provider (macOS):
    - a launchd system install (`packaging/macos/`, docs/runbook.md).
 
    Qualified at `77349d1` for a single-operator install on an M1 Max with macOS 26.6.2
-   (docs/qualification.md, "Milestone 3"). The install moved to `/Library/Hull-VM` after the
+   (docs/qualification.md, "Milestone 3"). Jobs (`HvBackend.jobs`): the helper relays the
+   guest contract's job ports (1101, 1102) for a job VM, as it relays 1080 for a run. The install moved to `/Library/Hull-VM` after the
    2026-12-17 audit; installs from `057416f` are superseded.
 4. **Windows 11 x86-64:** Hyper-V / Windows Hypervisor Platform. Keel's IOCP backend for the
    runner, and hvsock for the transport.
