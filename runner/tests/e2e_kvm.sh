@@ -59,13 +59,15 @@
 #     CRASH=1: SIGKILL the runner with a run live (`sudo -n systemctl kill
 #     --kill-whom=main --signal=SIGKILL hull-vm-runner` if allowed, otherwise the
 #     script asks the operator to run it and waits CRASH_WAIT seconds, default 600);
+#     on linux-system, CRASH=1 also crashes it twice with a job held after its
+#     guest exited (job-hold, export-hold drop-ins): recovered from the kept drive;
 #     REAPER=1 (with CRASH=1): crash once more with KillMode=process, so the
 #     restarted runner itself must kill the stale VMM;
 #     GUEST_EXIT=1: the app exits on its own after the run is ready (the guest
 #     init kills it after GUEST_EXIT_S seconds, default 20: Hull gives an app no
 #     way to exit). DUP_LABEL=1: a run gets two drives labelled "data"; the
-#     guest init must refuse to boot (EEXIST). REAPER, GUEST_EXIT and DUP_LABEL
-#     need runner/tests/qual-dropin.sh
+#     guest init must refuse to boot (EEXIST). REAPER, GUEST_EXIT, DUP_LABEL and the
+#     jobs part of CRASH need runner/tests/qual-dropin.sh
 #     installed root-owned (QUAL_DROPIN, default /usr/local/lib/hull-vm-qual/)
 #     and allowed by `sudo -n`; its drop-ins are removed when the script ends;
 #     HULL_DEV=<hull source tree after `make && make platform`>: also check a
@@ -876,6 +878,60 @@ if [ -n "${CRASH:-}" ]; then
         else
             bad "reaper drop-in: $QD (or QUAL_ROOT) not allowed by sudo -n (docs/runbook.md \"Qualify\")"
         fi
+    fi
+    # Jobs: the runner SIGKILLed with a job's result on its out drive, which is
+    # in the job's jail. The restarted runner keeps the drive from the sweep
+    # (HvKeep) and recovers the result from it. A hold drop-in opens the window.
+    job_crash() { # hook(job-hold|export-hold) sub extra name
+        sec "runner crash ($4): SIGKILL with a job's result on its drive; recovered from the kept drive"
+        if ! qroot dropin "$1" 40 >> "$LOG" 2>&1; then
+            bad "$1 drop-in: $QD (or QUAL_ROOT) not allowed, or too old (reinstall it: docs/runbook.md \"Qualify\")"; return
+        fi
+        DROPINS=1; qroot restart; sleep 2
+        local L='{"wall_ms":300000}' in id old new t0 jr s
+        in=$(jin "kvm-jc-in-$1-$QOP" "$L")
+        id=$(japix -d "$(jreq "kvm-jc-$1-$QOP" "$in" "$2" "$L" "$3")" http://x/v1/jobs | jq -r '.job // empty')
+        for _ in $(seq 240); do
+            s=$(japix "http://x/v1/jobs/$id" | jq -r .state)
+            if [ "$1" = job-hold ]; then [ "$s" = running ] && [ "$(vmm_count)" = 0 ] && break
+            else [ "$s" = exporting ] && break; fi
+            sleep 0.5
+        done
+        local want=running KILL="systemctl kill --kill-whom=main --signal=SIGKILL hull-vm-runner"
+        [ "$1" = export-hold ] && want=exporting
+        [ "$s" = "$want" ] && [ "$(vmm_count)" = 0 ] && ok "job $id held ($s, its guest exited, its VMM gone)" || bad "job not held" "$s"
+        old=$(svc_pid); t0=$(date '+%Y-%m-%d %H:%M:%S')
+        qroot crash 2>/dev/null || echo "  >> operator: run now on this host:  sudo $KILL" | tee -a "$LOG"
+        new=""; for _ in $(seq 1 "${CRASH_WAIT:-600}"); do
+            new=$(svc_pid); [ -n "$new" ] && [ "$new" != "$old" ] && hv status >/dev/null 2>&1 && break
+            new=""; sleep 1
+        done
+        [ -n "$new" ] && ok "runner SIGKILLed (pid $old) and restarted by systemd (pid $new)" || bad "runner did not restart"
+        jwait "$id"
+        if [ "$1" = job-hold ]; then
+            [ "$(jq -r .state "$W/job.json")" = exited ] && [ "$(jq -r .exit_code "$W/job.json")" = 0 ] && [ "$(jq -r .recovered "$W/job.json")" = true ] \
+                && ok "jobs: exited 0, recovered from the kept drive" || bad "jobs: recovered state" "$(cat "$W/job.json")"
+        else
+            [ "$(jq -r .state "$W/job.json")" = exited ] && [ "$(jq -r .recovered "$W/job.json")" = true ] \
+                && [ "$(jq -c '[.artifacts[] | [.name, .state]]' "$W/job.json")" = '[["app","exported"]]' ] \
+                && ok "jobs: exited, recovered, app exported by recovery" || bad "jobs: recovered exports" "$(cat "$W/job.json")"
+            japix -o "$W/jc-app" "http://x/v1/jobs/$id/artifacts/app"
+            [ "$(sha256sum < "$W/jc-app" | cut -d' ' -f1)" = "$(jq -r '.artifacts[0].sha256' "$W/job.json")" ] \
+                && [ "$(head -c 4 "$W/jc-app" | od -An -c | tr -d ' ')" = '177ELF' ] \
+                && ok "jobs: the recovered artifact is the ELF, its SHA-256 the listed one" || bad "jobs: recovered artifact"
+        fi
+        jr=$(qroot journal "$t0" 2>/dev/null)
+        echo "$jr" | grep -q 'out drive was not kept' && bad "jobs: the runner logged a drive not kept" || ok "jobs: no drive left unkept"
+        [ "$(vmm_count)" = 0 ] && [ ! -e "/srv/hull-vm/jail/firecracker/$id" ] && ok "jobs: no VMM, its jail removed" || bad "jobs: VMM or jail left"
+        echo "$jr" | grep -E 'previous runner|out drive|result' >> "$LOG"
+        undrop
+        systemctl show hull-vm-runner -p Environment | grep -q HULL_VM_TEST && bad "test hook still set" || ok "test hook removed again"
+    }
+    if [ "$TARGET" = linux-system ]; then
+        job_crash job-hold test "" "job, before its result was recorded"
+        job_crash export-hold build '{exports:["app"]}' "job, while exporting"
+    else
+        na "runner crash with a job's result on its drive" "jobs run on Firecracker (linux-system) only"
     fi
 fi
 

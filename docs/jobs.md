@@ -21,8 +21,7 @@ Not yet:
 - jobs on VZ (macOS). Its helper relays only the run egress port, not the job ports, so a VZ
   host refuses `POST /v1/jobs` with `unsupported_profile`, and capabilities say
   `"jobs": false` on the profile. A backend runs jobs only once its job path is qualified
-  (`HvBackend.jobs`);
-- keeping a job's out drive through a KVM runner restart (below, "Known gap, KVM").
+  (`HvBackend.jobs`).
 
 ## Transport
 
@@ -268,13 +267,15 @@ the job is deleted, or for one hour (`retention.job_s`), when it is cleaned auto
 ### Recovery (§2.1 of the contract)
 
 At startup, before the API serves, every job a previous runner left is ended. None is launched
-again:
+again. First, before the startup purge and the backend's sweep remove what VMs left, each job
+left starting, running or exporting has its VMM reaped by its recorded pid and start time,
+and its out drive is kept: the backend moves it back to `jobs/<id>/drives/` once the VMM is
+confirmed gone, and only if it is a plain file with one link (`HvKeep`). Then:
 - `admitted` (J2, never started): `aborted`, `runner_restarted` (or `cancelled`, if a cancel
   was journaled first);
-- `starting` or `running` (J3 or J4): the VMM is reaped by its recorded pid and start time
-  (the startup sweep has already ended every VMM it could find). If that cannot be confirmed,
-  the job is `unknown` and its slot fenced. Otherwise the runner looks for `result.json` on the
-  job's drive, as the job's slot uid. A complete one establishes the outcome, with
+- `starting` or `running` (J3 or J4): if its VMM could not be confirmed gone, the job is
+  `unknown` and its slot fenced. Otherwise the runner looks for `result.json` on the kept
+  drive, as the job's slot uid. A complete one establishes the outcome, with
   `recovered: true`. With none, the job is `aborted`, `runner_restarted`;
 - `exporting`: as `running`. The guest has already exited, so its result is on the drive,
   and recovery collects the exports again from the start;
@@ -282,10 +283,9 @@ again:
 
 A retry with the job's op returns the same job, and no second VMM starts.
 
-**Known gap, KVM (phase C):** the Firecracker backend moves a VM's drives into its jail, and
-the startup sweep removes jails. So on KVM a job that wrote its result before the crash is
-reported `aborted`, not `recovered`. Keeping the out drive through recovery is part of phase C.
-The process backend keeps its drives, and both variants are tested there.
+The process backend never moves its drives. Firecracker and VZ move them into the VM's root
+(the jail), which the sweep removes, so on those backends the kept drive is what makes a
+recovered result possible.
 
 ### Output
 
@@ -462,7 +462,7 @@ name two jobs.
   - replay, `op_conflict`, and the operation lookup;
   - delete with a receipt, its replay, and the admission record's `cleaned_up`;
   - one active job per user, cancel with no orphan, the deadline, and delete of a running job;
-  - crash window (a) and (b), with `HULL_VM_TEST_JOB_HOLD_S` (dev only, refused in system mode)
+  - crash window (a) and (b), with `HULL_VM_TEST_JOB_HOLD_S` (a test hook; in system mode only the qualification drop-in sets it)
     holding J5. In each, a retry with the same op returns the same job and no second VMM
     starts. In (b), a cancel after the guest exited leaves the outcome `exited`.
 - `runner/tests/e2e_process.sh`, section "job output":
@@ -509,7 +509,7 @@ name two jobs.
     unchanged;
   - none for a cancelled or an `output_limited` job;
   - crash window (b) collects the exports in recovery. Crash window (c), with
-    `HULL_VM_TEST_EXPORT_HOLD_S` (dev only, refused in system mode) holding a job in
+    `HULL_VM_TEST_EXPORT_HOLD_S` (as `HULL_VM_TEST_JOB_HOLD_S`) holding a job in
     `exporting`: `exited`, `recovered`, its export collected by recovery, and `exporting` then
     the end in its events.
 - `runner/tests/test_units.c` (`jobs.*`, `spool.*`, `evlog.*`): the canonical form, limit

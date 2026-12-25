@@ -172,7 +172,10 @@ These hold for every backend combination.
    kept in the message.
 4. **Persistence.** What a backend persists for recovery is opaque to the core: it's a JSON
    object it hands back to the same backend. Reaping is idempotent. A process is identified by
-   pid plus start time, never pid alone.
+   pid plus start time, never pid alone. A reap can be asked to keep one drive (`HvKeep`, a
+   job's out drive): once the VMM is confirmed gone, the backend moves that drive back to a
+   path the core names, before it removes the VM's files. The core never learns where the
+   backend kept it.
 5. **Limits.** The core states its limits once, in its own terms: memory, vCPUs, pids, disk,
    log size. Confinement and VMM map them, and a limit that can't be honored is refused at
    config time.

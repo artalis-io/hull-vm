@@ -301,14 +301,14 @@ int hv_priv_record(HvVmRef ref, ShJsonWriter *w)
 
 /* ── recovery ───────────────────────────────────────────────────────────── */
 
-int hv_priv_reap(const ShJsonValue *meta)
+int hv_priv_reap(const ShJsonValue *meta, HvKeep *keep)
 {
     /* With the backend that started it, not the one configured now; never
      * with the process backend's reaper in system mode. */
     const char *bn = meta && sh_json_type(meta) == SH_JSON_OBJECT ? hv_json_str(meta, "backend") : NULL;
     const HvBackend *rb = hv_backend_named(bn, P.c->system);
     if (!rb) return -1;
-    return rb->reap_stale(P.c, meta) > 0;
+    return rb->reap_stale(P.c, meta, keep) > 0;
 }
 
 int hv_priv_sweep(void)

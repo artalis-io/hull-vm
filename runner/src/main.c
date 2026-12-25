@@ -135,8 +135,8 @@ int main(int argc, char **argv)
     if (tjh && *tjh) {
         char *end = NULL;
         long v = strtol(tjh, &end, 10);
-        if (*end || v < 1 || v > 60 || cfg.system) {
-            hv_err_set(&e, HV_USAGE, "bad_value", "HULL_VM_TEST_JOB_HOLD_S must be 1..60, and only in dev mode");
+        if (*end || v < 1 || v > 60) {
+            hv_err_set(&e, HV_USAGE, "bad_value", "HULL_VM_TEST_JOB_HOLD_S must be 1..60");
             return fail(&e);
         }
         cfg.test_job_hold_s = (int)v;
@@ -145,8 +145,8 @@ int main(int argc, char **argv)
     if (teh && *teh) {
         char *end = NULL;
         long v = strtol(teh, &end, 10);
-        if (*end || v < 1 || v > 60 || cfg.system) {
-            hv_err_set(&e, HV_USAGE, "bad_value", "HULL_VM_TEST_EXPORT_HOLD_S must be 1..60, and only in dev mode");
+        if (*end || v < 1 || v > 60) {
+            hv_err_set(&e, HV_USAGE, "bad_value", "HULL_VM_TEST_EXPORT_HOLD_S must be 1..60");
             return fail(&e);
         }
         cfg.test_export_hold_s = (int)v;

@@ -2959,7 +2959,7 @@ HvManager *hv_manager_new(HvConfig *c, const HvBackend *be, KlHttpServer *srv, K
 static int reap_record(HvManager *m, const ShJsonValue *meta, const char *what)
 {
     (void)m;
-    int r = hv_priv_reap(meta);
+    int r = hv_priv_reap(meta, NULL);
     if (r >= 0) return r;
     if (meta)
         hv_log("cannot reap a VM left by another backend; ending it only", "\"id\":\"%s\"", what);
@@ -2989,6 +2989,9 @@ int hv_manager_recover(HvManager *m, int *reaped)
         }
         if (bd) closedir(bd);
     }
+    /* Jobs next: their VMMs are reaped and their out drives kept before the
+     * purge (a dev VM's files are under vms/) and the sweep remove them. */
+    hv_jobs_reap();
     const char *purge[] = {"stages", "builds", "work", "vms", "trash", NULL};
     for (int i = 0; purge[i]; i++) {
         DIR *d = opendir(hv_state(m->c, dir, sizeof dir, purge[i], NULL));
