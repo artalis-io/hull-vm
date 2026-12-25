@@ -1659,3 +1659,63 @@ their entries. This run was separate:
 
 `formal/admission` and `formal/slots` have been stale since `7348a6e` (their sources changed
 without a harness review). They were not run here.
+
+## A job's out drive is kept through a restart (#50, `81ba02c`)
+
+The third phase C change. It closes the documented gap ("Known gap, KVM" in docs/jobs.md).
+On Firecracker a VM's drives move into its jail, which the startup purge and sweep removed. So a
+job that had written its result before a runner crash was reported `aborted`, not
+`recovered`.
+- **Keeping the drive:** `HvBackend.reap_stale` takes an optional `HvKeep`. Once the VMM is
+  confirmed gone (pid plus start time), the backend moves the named drive back to the core's
+  path before it removes the VM's files. It does so only for a plain file with one link, and
+  never over an existing file (`hv_ext4_keep_drive`, Firecracker and VZ). The process double
+  never moves its drives.
+- **Recovery order:** `hv_jobs_reap` runs before the purge and the sweep. It reaps each job left
+  starting, running or exporting by its record, keeping its out drive in `jobs/<id>/drives/`.
+  The record is now journaled in `exporting` too. Recovery prepares the VM with the kept out
+  drive alone.
+- **Test hooks:** `HULL_VM_TEST_JOB_HOLD_S` and `HULL_VM_TEST_EXPORT_HOLD_S` are accepted in
+  system mode, where only root can set them (the qualification drop-in, as for
+  `HULL_VM_TEST_GUEST_EXIT_S`). They only delay a job. `qual-dropin.sh` gains `job-hold` and
+  `export-hold`. Mark reinstalled it on both hosts (`cd0e146b…`, from `81ba02c`) before the
+  run below.
+
+What is qualified where:
+- **Recovery from the kept drive under the jailer: on KVM, both hosts.** `e2e_kvm.sh`
+  `CRASH=1` SIGKILLs the runner twice with a job held after its guest exited.
+  - Before its result is recorded (`hull test`): `exited` 0, `recovered`.
+  - While exporting (`hull build`, export `app`): `exited`, `recovered`, `app` exported by
+    recovery, the served ELF's SHA-256 the listed one.
+  - In both: no VMM and no jail left, no "out drive was not kept" in the journal, and the hook
+    removed again. These are the 13 checks beyond #47's 96.
+- **Firecracker without the jailer: on spark-3eb0, by hand (dev runner, isolation none).** The
+  tree was equal to `2299400` for `runner/` and `guest/`; the later commit changes only test
+  hooks, docs and the suite. 8 of 8 checks passed, in three windows:
+  - (a) the guest still running: the stale VMM killed. The guest finished during the
+    restart and was recovered (`exited` 0), which is also correct.
+  - (b) the result written, before J5: `exited` 0, `recovered`.
+  - (c) exporting: `exited` 0, `recovered`, `app` exported by recovery.
+  - No VM directories or drives left.
+
+  The first spark run found a bug the process suite cannot see, because its drives never
+  move. Recovery prepared the VM with both drives, but only `out` is kept. It was fixed in
+  `2299400`, before the run above.
+- **On the process backend: hosted CI** (`e2e_process.sh` crash windows, unchanged, 174/174).
+- **Not yet qualified:** VZ (it runs no jobs; its reaper keeps the drive the same way).
+
+[Run 51756926873](https://github.com/artalis-io/hull-vm/actions/runs/51756926873) qualified the
+attested candidate from `refs/heads/job-out-recovery` (release run 51752640232), with the
+candidate's own suite, before the merge (`6b2ee77`, on Mark's sign-off).
+
+| | x86-64 (core-1) | ARM64 (spark-3eb0) |
+|---|---|---|
+| Version | `0.5.0-dev.81ba02c` | `0.5.0-dev.81ba02c` |
+| Attestation | `release.yml`, `refs/heads/job-out-recovery` | `release.yml`, `refs/heads/job-out-recovery` |
+| Bundle | `d2761deb15a46a65f8bb38f6455796b872ddb734ffd985c530411fb0119d6c68` | `50abc1cb2cfc2f224e445f4f9045c1195663cf456ac663232fbc99fef643f053` |
+| `install.sh`, `SHA256SUMS` | `dfdd6468…`, `14f560c1…` | `dfdd6468…`, `14f560c1…` |
+| Installed files = bundle | 11 of 11 | 11 of 11 |
+| Installed runner | `1e03bbd7…` | `bcb9f697…` |
+| Installed CLI | `5a6193e4…` | `47d5a9ee…` |
+| KVM suite (every hook, development Hull v0.30.3 built on the host) | **109 passed, 0 failed**, 0 not applicable | **109 passed, 0 failed**, 0 not applicable |
+| Syscall denials since the install | journal 0, kernel 0 | journal 0, kernel 0 |
