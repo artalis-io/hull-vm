@@ -3071,8 +3071,12 @@ static void job_recover_live(Job *j)
     }
     int st = -1;
     if (j->spec.ndrives == 2 && j->slot >= 0 && hv_manager_slot_take(J.m, j->slot) >= 0) {
-        /* The same slot, so extraction runs as the uid the job ran as. */
-        HvVmSpec *sp = &j->spec;
+        /* The same slot, so extraction runs as the uid the job ran as. Only
+         * the out drive was kept, and only it is read: the VM is prepared
+         * with it alone (a copy: the journal keeps naming both). */
+        HvVmSpec spc = j->spec, *sp = &spc;
+        sp->drives[0] = sp->drives[1];
+        sp->ndrives = 1;
         snprintf(sp->run_id, sizeof sp->run_id, "%s", j->id);
         snprintf(sp->kind, sizeof sp->kind, "job");
         snprintf(sp->kernel, sizeof sp->kernel, "%s", J.c->vm.kernel);
@@ -3083,7 +3087,7 @@ static void job_recover_live(Job *j)
         HvVmRef vm;
         HvErr e = {0};
         struct stat sb;
-        if (lstat(sp->drives[1].host_path, &sb) == 0 && hv_priv_prepare(sp, &vm, &e) == 0) {
+        if (lstat(sp->drives[0].host_path, &sb) == 0 && hv_priv_prepare(sp, &vm, &e) == 0) {
             st = job_read_result(j, vm, j->dir);
             /* As a live job would have: its exports, if it ended on its own. */
             if ((st == JS_EXITED || st == JS_SIGNALLED) && j->forced < 0 && j->nexports > 0) {

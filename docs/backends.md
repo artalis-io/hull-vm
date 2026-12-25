@@ -18,7 +18,7 @@ The VM interface (`runner/src/hv.h`, `HvBackend`):
 | `request_stop` | The VMM's own stop. The guest contract's control port is tried first. |
 | `kill` | End the VMM. |
 | `cleanup` | Remove the VM's root and limits. |
-| `meta_json` / `reap_stale` | What to persist, and reaping after a runner restart. |
+| `meta_json` / `reap_stale` | What to persist, and reaping after a runner restart. A reap may keep one drive (`HvKeep`): moved back to the core's path once the VMM is confirmed gone, if it is a plain file with one link. |
 | `sweep` | At startup: remove everything the backend could have left. |
 
 Confinement (`HvConfiner`, `confine.c`): `jailer` (Firecracker, Linux), `sandbox` (vz, macOS)
