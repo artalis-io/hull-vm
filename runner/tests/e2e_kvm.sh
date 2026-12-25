@@ -194,6 +194,10 @@ case "$TARGET" in
 esac
 SBX=""; case "$TARGET" in macos-sandbox|macos-system) SBX=1 ;; esac
 vmm_count() { pgrep -x "$VMM" | wc -l | tr -d ' '; }
+sha256_of() { if command -v sha256sum >/dev/null; then sha256sum < "$1"; else shasum -a 256 < "$1"; fi | cut -d' ' -f1; }
+bytes_of() { stat -c %s "$1" 2>/dev/null || stat -f %z "$1"; }
+vm_root() { # a VM's root: the jail (Firecracker), or the backend's work directory (vz)
+    if [ "$TARGET" = linux-system ]; then echo "/srv/hull-vm/jail/firecracker/$1"; else echo "$VMROOTS/$1"; fi; }
 hv()  { echo "\$ hull-vm $*" >>"$LOG"; clix "$@"; }
 hvy() { echo "\$ hull-vm $* (approved: y)" >>"$LOG"; printf 'y\ny\n' | clix "$@"; }
 field() { awk -v k="$1" '$1==k{print $2}' "$2"; }
@@ -559,7 +563,7 @@ elif [ -n "${QUAL_ROOT:-}" ] || command -v docker >/dev/null; then
     hv stop "$R5" >/dev/null
 fi
 
-sec "guest jobs (hull-vm-jobs/1): hull test, hull build with an export, an output cap, a cancel"
+sec "guest jobs (hull-vm-jobs/1): hull test, hull build with an export, an output cap, a cancel ($VMM)"
 # Every run is stopped by now: a job VM needs no headroom from them.
 JH="Hull-VM-Protocol: hull-vm-jobs/1"
 japix() { apix -H "$JH" "$@"; }
@@ -588,13 +592,7 @@ jin() {  # jin OP LIMITS -> input id for $W/jfx
 jout() { japix "http://x/v1/jobs/$1/output/$2?offset=0&max=262144" | jq -r .data | b64d; }
 mkdir -p "$W/jfx" && cp -R "$SAMPLE/app.ts" "$SAMPLE/tests" "$W/jfx/"
 caps=$(japix http://x/v1/jobs/capabilities)
-if [ "$VMM" != firecracker ]; then
-    # VZ does not relay the job ports yet (HvBackend.jobs).
-    [ "$(echo "$caps" | jq -r '.profiles[0].jobs')" = false ] && ok "jobs: capabilities say this backend runs no jobs" || bad "jobs: capabilities" "$caps"
-    JIN=$(jin "kvm-job-input-$QOP" '{"wall_ms":300000}')
-    r=$(japix -d "$(jreq "kvm-job-refused-$QOP" "$JIN" test '{"wall_ms":300000}')" http://x/v1/jobs)
-    [ "$(echo "$r" | jq -r .reason)" = unsupported_profile ] && ok "jobs: refused here (unsupported_profile), nothing allocated" || bad "jobs: refusal" "$r"
-else
+{
     [ "$(echo "$caps" | jq -r '.profiles[0].jobs')" = true ] && [ "$(echo "$caps" | jq -r .host.guest_vm)" = true ] \
         && [ "$(echo "$caps" | jq -r '.profiles[0].image.sha256 | length')" = 64 ] \
         && [ "$(echo "$caps" | jq -r .limits.mem_mib.enforcement)" = host ] \
@@ -623,10 +621,10 @@ else
     [ "$(jq -r .state "$W/job.json")" = exited ] && [ "$(jq -r .exit_code "$W/job.json")" = 0 ] && [ "$a" = '[["app","exported"]]' ] \
         && ok "jobs: hull build . in a guest exited 0; app exported from the guest's ext4 drive ($JB)" || bad "jobs: build job" "$(cat "$W/job.json")"
     japix -D "$W/ah.txt" -o "$W/job-app" "http://x/v1/jobs/$JB/artifacts/app"
-    want=$(jq -r '.artifacts[0].sha256' "$W/job.json"); got=$(sha256sum < "$W/job-app" 2>/dev/null | cut -d' ' -f1)
+    want=$(jq -r '.artifacts[0].sha256' "$W/job.json"); got=$(sha256_of "$W/job-app" 2>/dev/null)
     [ -n "$want" ] && [ "$got" = "$want" ] && grep -qi "^x-hull-vm-sha256: $want" "$W/ah.txt" \
         && [ "$(head -c 4 "$W/job-app" | od -An -c | tr -d ' ')" = '177ELF' ] \
-        && [ "$(stat -c %s "$W/job-app")" = "$(jq -r '.artifacts[0].bytes' "$W/job.json")" ] \
+        && [ "$(bytes_of "$W/job-app")" = "$(jq -r '.artifacts[0].bytes' "$W/job.json")" ] \
         && ok "jobs: the artifact route serves the built ELF, its SHA-256 equal to the listed one" || bad "jobs: artifact" "$(head -5 "$W/ah.txt")"
 
     # An output cap: the first byte over it stops the guest.
@@ -645,11 +643,9 @@ else
     [ "$(jq -r .state "$W/job.json")" = cancelled ] && ok "jobs: cancelled while running: cancelled" || bad "jobs: cancel" "$r $(cat "$W/job.json")"
 
     [ "$(vmm_count)" = 0 ] && ok "jobs: no VMM left after the jobs" || bad "jobs: VMMs left" "$(vmm_count)"
-    if [ "$TARGET" = linux-system ]; then
-        left=0; for j in $JA $JB $JC $JD; do [ -e "/srv/hull-vm/jail/firecracker/$j" ] && left=1; done
-        [ $left = 0 ] && ok "jobs: their jails removed" || bad "jobs: jails left"
-    fi
-fi
+    left=0; for j in $JA $JB $JC $JD; do [ -e "$(vm_root "$j")" ] && left=1; done
+    [ $left = 0 ] && ok "jobs: their VM roots removed ($(vm_root '<job>'))" || bad "jobs: VM roots left"
+}
 
 if [ -n "${RESTART:-}" ]; then
     sec "runner restart: runs end, no grant survives"
@@ -880,33 +876,62 @@ if [ -n "${CRASH:-}" ]; then
         fi
     fi
     # Jobs: the runner SIGKILLed with a job's result on its out drive, which is
-    # in the job's jail. The restarted runner keeps the drive from the sweep
-    # (HvKeep) and recovers the result from it. A hold drop-in opens the window.
+    # in the job's VM root. The restarted runner keeps the drive from the sweep
+    # (HvKeep) and recovers the result from it. A hold hook opens the window:
+    # the qualification drop-in (linux-system), the plist (macos-system) or the
+    # dev runner's environment.
+    jhook_on() { # job-hold|export-hold
+        local v=HULL_VM_TEST_JOB_HOLD_S; [ "$1" = export-hold ] && v=HULL_VM_TEST_EXPORT_HOLD_S
+        if [ "$TARGET" = linux-system ]; then
+            qroot dropin "$1" 40 >> "$LOG" 2>&1 || return 1
+            DROPINS=1; qroot restart; sleep 2
+        else
+            runner_restart "$v=40"
+        fi
+    }
+    jhook_off() {
+        if [ "$TARGET" = linux-system ]; then
+            undrop
+            systemctl show hull-vm-runner -p Environment | grep -q HULL_VM_TEST && bad "test hook still set" || ok "test hook removed again"
+        else
+            runner_restart; hook_gone
+        fi
+    }
+    jcrash() { # SIGKILL the runner; until a new one answers. Prints how it came back.
+        local old new
+        case "$TARGET" in
+            linux-system)
+                old=$(svc_pid)
+                qroot crash 2>/dev/null || echo "  >> operator: run now on this host:  sudo systemctl kill --kill-whom=main --signal=SIGKILL hull-vm-runner" >> "$LOG" ;;
+            macos-system) old=$(svc_pid); launchctl kill SIGKILL "system/$LABEL" ;;
+            *) old=$(cat "$W/runner.pid"); kill -KILL "$old"; sleep 1; runner_start; echo "started again (pid $(cat "$W/runner.pid"))"; return 0 ;;
+        esac
+        for _ in $(seq 1 "${CRASH_WAIT:-600}"); do
+            new=$(svc_pid); [ -n "$new" ] && [ "$new" != "$old" ] && hv status >/dev/null 2>&1 && { echo "restarted by the service manager (pid $old -> $new)"; return 0; }
+            sleep 1
+        done
+        return 1
+    }
+    jlog_since() { # MARK: the runner's log since then (journal on Linux, the log file elsewhere)
+        if [ "$TARGET" = linux-system ]; then qroot journal "$1" 2>/dev/null; else tail -n +"$1" "$RLOG"; fi
+    }
     job_crash() { # hook(job-hold|export-hold) sub extra name
         sec "runner crash ($4): SIGKILL with a job's result on its drive; recovered from the kept drive"
-        if ! qroot dropin "$1" 40 >> "$LOG" 2>&1; then
+        if ! jhook_on "$1"; then
             bad "$1 drop-in: $QD (or QUAL_ROOT) not allowed, or too old (reinstall it: docs/runbook.md \"Qualify\")"; return
         fi
-        DROPINS=1; qroot restart; sleep 2
-        local L='{"wall_ms":300000}' in id old new t0 jr s
+        local L='{"wall_ms":300000}' in id t0 jr s how want=running
+        [ "$1" = export-hold ] && want=exporting
         in=$(jin "kvm-jc-in-$1-$QOP" "$L")
         id=$(japix -d "$(jreq "kvm-jc-$1-$QOP" "$in" "$2" "$L" "$3")" http://x/v1/jobs | jq -r '.job // empty')
         for _ in $(seq 240); do
             s=$(japix "http://x/v1/jobs/$id" | jq -r .state)
-            if [ "$1" = job-hold ]; then [ "$s" = running ] && [ "$(vmm_count)" = 0 ] && break
-            else [ "$s" = exporting ] && break; fi
+            [ "$s" = "$want" ] && [ "$(vmm_count)" = 0 ] && break
             sleep 0.5
         done
-        local want=running KILL="systemctl kill --kill-whom=main --signal=SIGKILL hull-vm-runner"
-        [ "$1" = export-hold ] && want=exporting
         [ "$s" = "$want" ] && [ "$(vmm_count)" = 0 ] && ok "job $id held ($s, its guest exited, its VMM gone)" || bad "job not held" "$s"
-        old=$(svc_pid); t0=$(date '+%Y-%m-%d %H:%M:%S')
-        qroot crash 2>/dev/null || echo "  >> operator: run now on this host:  sudo $KILL" | tee -a "$LOG"
-        new=""; for _ in $(seq 1 "${CRASH_WAIT:-600}"); do
-            new=$(svc_pid); [ -n "$new" ] && [ "$new" != "$old" ] && hv status >/dev/null 2>&1 && break
-            new=""; sleep 1
-        done
-        [ -n "$new" ] && ok "runner SIGKILLed (pid $old) and restarted by systemd (pid $new)" || bad "runner did not restart"
+        if [ "$TARGET" = linux-system ]; then t0=$(date '+%Y-%m-%d %H:%M:%S'); else t0=$(( $(wc -l < "$RLOG") + 1 )); fi
+        how=$(jcrash) && ok "runner SIGKILLed and $how" || bad "runner did not restart"
         jwait "$id"
         if [ "$1" = job-hold ]; then
             [ "$(jq -r .state "$W/job.json")" = exited ] && [ "$(jq -r .exit_code "$W/job.json")" = 0 ] && [ "$(jq -r .recovered "$W/job.json")" = true ] \
@@ -916,23 +941,18 @@ if [ -n "${CRASH:-}" ]; then
                 && [ "$(jq -c '[.artifacts[] | [.name, .state]]' "$W/job.json")" = '[["app","exported"]]' ] \
                 && ok "jobs: exited, recovered, app exported by recovery" || bad "jobs: recovered exports" "$(cat "$W/job.json")"
             japix -o "$W/jc-app" "http://x/v1/jobs/$id/artifacts/app"
-            [ "$(sha256sum < "$W/jc-app" | cut -d' ' -f1)" = "$(jq -r '.artifacts[0].sha256' "$W/job.json")" ] \
+            [ "$(sha256_of "$W/jc-app")" = "$(jq -r '.artifacts[0].sha256' "$W/job.json")" ] \
                 && [ "$(head -c 4 "$W/jc-app" | od -An -c | tr -d ' ')" = '177ELF' ] \
                 && ok "jobs: the recovered artifact is the ELF, its SHA-256 the listed one" || bad "jobs: recovered artifact"
         fi
-        jr=$(qroot journal "$t0" 2>/dev/null)
+        jr=$(jlog_since "$t0")
         echo "$jr" | grep -q 'out drive was not kept' && bad "jobs: the runner logged a drive not kept" || ok "jobs: no drive left unkept"
-        [ "$(vmm_count)" = 0 ] && [ ! -e "/srv/hull-vm/jail/firecracker/$id" ] && ok "jobs: no VMM, its jail removed" || bad "jobs: VMM or jail left"
+        [ "$(vmm_count)" = 0 ] && [ ! -e "$(vm_root "$id")" ] && ok "jobs: no VMM, its VM root removed" || bad "jobs: VMM or VM root left"
         echo "$jr" | grep -E 'previous runner|out drive|result' >> "$LOG"
-        undrop
-        systemctl show hull-vm-runner -p Environment | grep -q HULL_VM_TEST && bad "test hook still set" || ok "test hook removed again"
+        jhook_off
     }
-    if [ "$TARGET" = linux-system ]; then
-        job_crash job-hold test "" "job, before its result was recorded"
-        job_crash export-hold build '{exports:["app"]}' "job, while exporting"
-    else
-        na "runner crash with a job's result on its drive" "jobs run on Firecracker (linux-system) only"
-    fi
+    job_crash job-hold test "" "job, before its result was recorded"
+    job_crash export-hold build '{exports:["app"]}' "job, while exporting"
 fi
 
 if [ "$NA" -gt 0 ]; then echo "== $PASS passed, $FAIL failed, $NA not applicable to $TARGET" | tee -a "$LOG"
