@@ -462,7 +462,7 @@ name two jobs.
   - replay, `op_conflict`, and the operation lookup;
   - delete with a receipt, its replay, and the admission record's `cleaned_up`;
   - one active job per user, cancel with no orphan, the deadline, and delete of a running job;
-  - crash window (a) and (b), with `HULL_VM_TEST_JOB_HOLD_S` (dev only, refused in system mode)
+  - crash window (a) and (b), with `HULL_VM_TEST_JOB_HOLD_S` (a test hook; in system mode only the qualification drop-in sets it)
     holding J5. In each, a retry with the same op returns the same job and no second VMM
     starts. In (b), a cancel after the guest exited leaves the outcome `exited`.
 - `runner/tests/e2e_process.sh`, section "job output":
@@ -509,7 +509,7 @@ name two jobs.
     unchanged;
   - none for a cancelled or an `output_limited` job;
   - crash window (b) collects the exports in recovery. Crash window (c), with
-    `HULL_VM_TEST_EXPORT_HOLD_S` (dev only, refused in system mode) holding a job in
+    `HULL_VM_TEST_EXPORT_HOLD_S` (as `HULL_VM_TEST_JOB_HOLD_S`) holding a job in
     `exporting`: `exited`, `recovered`, its export collected by recovery, and `exporting` then
     the end in its events.
 - `runner/tests/test_units.c` (`jobs.*`, `spool.*`, `evlog.*`): the canonical form, limit

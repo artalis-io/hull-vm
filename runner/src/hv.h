@@ -199,14 +199,15 @@ typedef struct {
      * staging that many seconds after its operation is recorded, so a crash
      * between J1 and J2 can be tested. Refused in system mode. 0 = off. */
     int test_input_hold_s;
-    /* Tests only, dev mode: HULL_VM_TEST_JOB_HOLD_S holds each job that many
-     * seconds after its guest exited and before its result is read and
-     * recorded (J5), so a crash in that window can be tested. Refused in
-     * system mode. 0 = off. */
+    /* Tests only: HULL_VM_TEST_JOB_HOLD_S holds each job that many seconds
+     * after its guest exited and before its result is read and recorded (J5),
+     * so a crash in that window can be tested. In system mode only root can
+     * set it (the qualification drop-in, as HULL_VM_TEST_GUEST_EXIT_S); it
+     * only delays. 0 = off. */
     int test_job_hold_s;
-    /* Tests only, dev mode: HULL_VM_TEST_EXPORT_HOLD_S holds each job that
-     * many seconds in `exporting`, before its exports are collected, so a
-     * crash there can be tested. Refused in system mode. 0 = off. */
+    /* Tests only: HULL_VM_TEST_EXPORT_HOLD_S holds each job that many seconds
+     * in `exporting`, before its exports are collected, so a crash there can
+     * be tested. In system mode as HULL_VM_TEST_JOB_HOLD_S. 0 = off. */
     int test_export_hold_s;
     char hypervisor[64];              /* probed at startup, for reporting ("kvm (x86_64)") */
     char deprecated[512];             /* deprecated config keys seen, for a startup warning */
