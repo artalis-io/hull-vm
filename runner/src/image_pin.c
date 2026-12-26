@@ -7,17 +7,22 @@
  * worker, and every job's VM is prepared only after a check here has passed.
  *
  * A check opens the file without following links and hashes it only when its
- * identity changed since the last hash: device, inode, size, mtime and ctime.
- * Replacing the file gives a new inode; writing it in place, or touching it
- * back to its old mtime, changes its ctime. Either way the next check hashes
- * it again. The result for an identity is kept, so a mismatch stays a
- * mismatch until the file changes.
+ * identity changed since the last hash: device, inode, size and mtime.
+ * Replacing the file gives a new inode; writing it in place changes its mtime.
+ * Either way the next check hashes it again. The result for an identity is
+ * kept, so a mismatch stays a mismatch until the file changes.
  *
- * Not covered: a change by root between a passed check and the backend's
- * link or copy of the file; and an in-place rewrite of the same size within
- * one file-timestamp tick of the last hash (Linux timestamps are coarse, a
- * few ms), which leaves the identity unchanged. The image and every directory to it are root's
- * and not writable by others (config.c, system mode).
+ * Not the ctime: every backend places the image in a VM's root by a hard
+ * link, so each VM's prepare and removal changes it. With the ctime in the
+ * identity, every job hashed the whole image again, and a check that a link
+ * overlapped failed as changed while hashed.
+ *
+ * Not covered, until the runner's next start (a new pin hashes in full):
+ * an in-place rewrite of the same size with its mtime set back, or within one
+ * file-timestamp tick of the last hash (Linux timestamps are coarse, a few
+ * ms); and a change between a passed check and the backend's link or copy.
+ * Each needs root: the image and every directory to it are root's and not
+ * writable by others (config.c, system mode), and root can rewrite the pin.
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
@@ -33,17 +38,15 @@
 
 #ifdef __APPLE__
 #define MTIME(s) ((s).st_mtimespec)
-#define CTIME(s) ((s).st_ctimespec)
 #else
 #define MTIME(s) ((s).st_mtim)
-#define CTIME(s) ((s).st_ctim)
 #endif
 
 typedef struct {
     dev_t dev;
     ino_t ino;
     off_t size;
-    struct timespec mtime, ctime;
+    struct timespec mtime;
 } Ident;
 
 struct HvImagePin {
@@ -64,15 +67,13 @@ static Ident ident_of(const struct stat *st)
     i.ino = st->st_ino;
     i.size = st->st_size;
     i.mtime = MTIME(*st);
-    i.ctime = CTIME(*st);
     return i;
 }
 
 static int ident_eq(const Ident *a, const Ident *b)
 {
     return a->dev == b->dev && a->ino == b->ino && a->size == b->size && a->mtime.tv_sec == b->mtime.tv_sec &&
-           a->mtime.tv_nsec == b->mtime.tv_nsec && a->ctime.tv_sec == b->ctime.tv_sec &&
-           a->ctime.tv_nsec == b->ctime.tv_nsec;
+           a->mtime.tv_nsec == b->mtime.tv_nsec;
 }
 
 HvImagePin *hv_image_pin_new(const char *path, const char *want_sha256)

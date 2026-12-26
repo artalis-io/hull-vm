@@ -1193,22 +1193,30 @@ UTEST(image_pin, match_mismatch_replace_and_rewrite)
     ASSERT_EQ(2u, hv_image_pin_hashes(p));
     hv_err_clear(&e);
 
-    /* Rewritten in place, same size, its mtime set back: the ctime still
-     * changes, so it is hashed again (and matches again). File timestamps
-     * are coarse on Linux (a few ms): wait past one tick first. */
+    /* A hard link made and removed (each VM's prepare and removal does
+     * this): the same file, not hashed again. */
+    char lnk[200];
+    snprintf(lnk, sizeof lnk, "%s/vm-root-link", dir);
+    ASSERT_EQ(0, link(img, lnk));
+    ASSERT_EQ(-1, hv_image_pin_check(p, got, &e));
+    ASSERT_EQ(0, unlink(lnk));
+    ASSERT_EQ(-1, hv_image_pin_check(p, got, &e));
+    ASSERT_EQ(2u, hv_image_pin_hashes(p));
+    hv_err_clear(&e);
+
+    /* Rewritten in place (same size, so only the mtime tells): hashed
+     * again, and matches again. File timestamps are coarse on Linux (a few
+     * ms): wait past one tick first. */
     usleep(50000);
-    struct stat before;
-    ASSERT_EQ(0, stat(img, &before));
     int fd = open(img, O_WRONLY | O_TRUNC);
     ASSERT_TRUE(fd >= 0);
     ASSERT_EQ(16, (int)write(fd, "the pinned image", 16));
     close(fd);
-#ifdef __APPLE__
-    struct timespec ts[2] = {before.st_atimespec, before.st_mtimespec};
-#else
-    struct timespec ts[2] = {before.st_atim, before.st_mtim};
-#endif
-    ASSERT_EQ(0, utimensat(AT_FDCWD, img, ts, 0));
+    ASSERT_EQ(0, hv_image_pin_check(p, got, &e));
+    ASSERT_EQ(3u, hv_image_pin_hashes(p));
+    ASSERT_EQ(0, link(img, lnk));
+    ASSERT_EQ(0, hv_image_pin_check(p, got, &e));
+    ASSERT_EQ(0, unlink(lnk));
     ASSERT_EQ(0, hv_image_pin_check(p, got, &e));
     ASSERT_EQ(3u, hv_image_pin_hashes(p));
 
