@@ -47,12 +47,17 @@ for f in vmlinux rootfs.ext4 build-rootfs.ext4; do install -m 0444 "$IMG/$f" "/v
 
 install -d -m 0755 /etc/hull-vm
 HULL_SHA=$(sha256sum /usr/local/lib/hull-vm/hull | cut -d' ' -f1)
+# The build image's pin: its line in the SHA256SUMS checked above. The runner
+# verifies the installed image against it before any job's VM (image_pin.c).
+BUILD_SHA=$(awk '$2=="build-rootfs.ext4"{print $1}' "$IMG/SHA256SUMS")
+[[ "$BUILD_SHA" =~ ^[0-9a-f]{64}$ ]] || { echo "SHA256SUMS lists no build-rootfs.ext4"; exit 10; }
 cat > /etc/hull-vm/runner.json <<EOF
 {
   "mode": "system",
   "hull_sha256": "$HULL_SHA",
   "helper_user": "nobody",
-  "vm": { "isolation": "jailer", "vcpus": 1, "mem_mib": 512, "boot_timeout_s": 60 }
+  "vm": { "isolation": "jailer", "vcpus": 1, "mem_mib": 512, "boot_timeout_s": 60,
+          "build_rootfs_sha256": "$BUILD_SHA" }
 }
 EOF
 chmod 0644 /etc/hull-vm/runner.json

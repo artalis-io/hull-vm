@@ -228,6 +228,14 @@ int hv_sha256_file(const char *path, char out_hex[65], uint64_t *size_out)
 {
     int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return -1;
+    int rc = hv_sha256_fd(fd, out_hex, size_out);
+    close(fd);
+    return rc;
+}
+
+/* From fd's current offset to its end; fd stays open. */
+int hv_sha256_fd(int fd, char out_hex[65], uint64_t *size_out)
+{
     mbedtls_sha256_context ctx;
     mbedtls_sha256_init(&ctx);
     mbedtls_sha256_starts(&ctx, 0);
@@ -245,7 +253,6 @@ int hv_sha256_file(const char *path, char out_hex[65], uint64_t *size_out)
         mbedtls_sha256_update(&ctx, buf, (size_t)r);
         total += (uint64_t)r;
     }
-    close(fd);
     uint8_t h[32];
     mbedtls_sha256_finish(&ctx, h);
     mbedtls_sha256_free(&ctx);

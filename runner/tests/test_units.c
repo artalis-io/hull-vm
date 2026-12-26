@@ -6,6 +6,7 @@
  */
 #include "hv.h"
 
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -390,6 +391,29 @@ UTEST(config, nested_backend_confinement_and_disk_keys)
     ASSERT_STREQ("/opt/debugfs", c.vm.debugfs);
     ASSERT_STREQ("", c.deprecated);
     cfg_free(&c);
+}
+
+UTEST(config, build_image_pin)
+{
+    static HvConfig c;
+    HvErr e = {0};
+    const char *h = "8b1f1c3866e0f8e5918dbcaddc8f328914a71a1b2c189623d8b8279949896af7";
+    char j[400];
+    snprintf(j, sizeof j, "{\"mode\":\"dev\",\"vm\":{\"isolation\":\"none\",\"build_rootfs_sha256\":\"%s\"}}", h);
+    ASSERT_EQ(0, load_cfg(j, &c, &e));
+    ASSERT_STREQ(h, c.vm.build_rootfs_sha256);
+    cfg_free(&c);
+    /* Not 64 lowercase hex digits: refused, never compared loosely. */
+    static const char *const bad[] = {"8B1F1C3866E0F8E5918DBCADDC8F328914A71A1B2C189623D8B8279949896AF7",
+                                      "8b1f1c38", "zz1f1c3866e0f8e5918dbcaddc8f328914a71a1b2c189623d8b8279949896af7"};
+    for (int i = 0; i < 3; i++) {
+        snprintf(j, sizeof j, "{\"mode\":\"dev\",\"vm\":{\"isolation\":\"none\",\"build_rootfs_sha256\":\"%s\"}}",
+                 bad[i]);
+        ASSERT_EQ(-1, load_cfg(j, &c, &e));
+        ASSERT_STREQ("bad_value", e.reason);
+        hv_err_clear(&e);
+        cfg_free(&c);
+    }
 }
 
 UTEST(config, flat_keys_still_read_and_named)
@@ -1125,6 +1149,87 @@ UTEST(ext4, extract_refuses_links_dirs_and_devices)
     }
     hv_err_clear(&e);
     hv_rmtree(base);
+}
+
+/* ── image_pin.c ────────────────────────────────────────────────────────── */
+
+static void pin_write(const char *p, const char *d)
+{
+    FILE *f = fopen(p, "w");
+    if (f) {
+        fputs(d, f);
+        fclose(f);
+    }
+}
+
+UTEST(image_pin, match_mismatch_replace_and_rewrite)
+{
+    char dir[] = "/tmp/hv-pin-XXXXXX";
+    ASSERT_TRUE(mkdtemp(dir) != NULL);
+    char img[200], other[200], want[65], bad[65], got[65];
+    snprintf(img, sizeof img, "%s/build-rootfs.ext4", dir);
+    snprintf(other, sizeof other, "%s/other", dir);
+    pin_write(img, "the pinned image");
+    ASSERT_EQ(0, hv_sha256_buf("the pinned image", 16, want));
+    ASSERT_EQ(0, hv_sha256_buf("the pinned imagE", 16, bad));
+    HvErr e = {0};
+
+    /* Matches; a second check with nothing changed does not hash again. */
+    HvImagePin *p = hv_image_pin_new(img, want);
+    ASSERT_EQ(0, hv_image_pin_check(p, got, &e));
+    ASSERT_STREQ(want, got);
+    ASSERT_EQ(0, hv_image_pin_check(p, got, &e));
+    ASSERT_EQ(1u, hv_image_pin_hashes(p));
+
+    /* Replaced by another file (a new inode): hashed again, refused. */
+    pin_write(other, "the pinned imagE");
+    ASSERT_EQ(0, rename(other, img));
+    ASSERT_EQ(-1, hv_image_pin_check(p, got, &e));
+    ASSERT_STREQ("image_mismatch", e.reason);
+    ASSERT_STREQ(bad, got);
+    hv_err_clear(&e);
+    /* The mismatch stays one while the file is unchanged. */
+    ASSERT_EQ(-1, hv_image_pin_check(p, got, &e));
+    ASSERT_EQ(2u, hv_image_pin_hashes(p));
+    hv_err_clear(&e);
+
+    /* Rewritten in place, same size, its mtime set back: the ctime still
+     * changes, so it is hashed again (and matches again). File timestamps
+     * are coarse on Linux (a few ms): wait past one tick first. */
+    usleep(50000);
+    struct stat before;
+    ASSERT_EQ(0, stat(img, &before));
+    int fd = open(img, O_WRONLY | O_TRUNC);
+    ASSERT_TRUE(fd >= 0);
+    ASSERT_EQ(16, (int)write(fd, "the pinned image", 16));
+    close(fd);
+#ifdef __APPLE__
+    struct timespec ts[2] = {before.st_atimespec, before.st_mtimespec};
+#else
+    struct timespec ts[2] = {before.st_atim, before.st_mtim};
+#endif
+    ASSERT_EQ(0, utimensat(AT_FDCWD, img, ts, 0));
+    ASSERT_EQ(0, hv_image_pin_check(p, got, &e));
+    ASSERT_EQ(3u, hv_image_pin_hashes(p));
+
+    /* A link or a missing file: unreadable, never followed. */
+    ASSERT_EQ(0, rename(img, other));
+    ASSERT_EQ(0, symlink(other, img));
+    ASSERT_EQ(-1, hv_image_pin_check(p, got, &e));
+    ASSERT_STREQ("image_unreadable", e.reason);
+    hv_err_clear(&e);
+    unlink(img);
+    ASSERT_EQ(-1, hv_image_pin_check(p, got, &e));
+    ASSERT_STREQ("image_unreadable", e.reason);
+    hv_err_clear(&e);
+    hv_image_pin_free(p);
+
+    /* Unpinned: any plain file passes, with its digest. */
+    p = hv_image_pin_new(other, "");
+    ASSERT_EQ(0, hv_image_pin_check(p, got, &e));
+    ASSERT_STREQ(want, got);
+    hv_image_pin_free(p);
+    hv_rmtree(dir);
 }
 
 UTEST_MAIN();
