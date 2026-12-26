@@ -2,7 +2,7 @@
 # by install-system.sh before anything is installed; a file that does not match
 # is refused. Update only with a qualification record naming the new digests.
 # The two root filesystems: the init with job mode (dd2b25a), the aarch64 set,
-# qualified on Linux KVM at f899ed1 (#47); a macos-system run is pending.
+# qualified on Linux KVM at f899ed1 (#47) and on macOS at d4a27e3 (#52).
 #
 # Guest images: the Linux-built arm64 set (guest/images/build-images.sh on an
 # aarch64 host, reproducible since 044ccab; the same bytes as Milestone 2).
