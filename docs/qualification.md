@@ -1719,3 +1719,85 @@ candidate's own suite, before the merge (`6b2ee77`, on Mark's sign-off).
 | Installed CLI | `5a6193e4…` | `47d5a9ee…` |
 | KVM suite (every hook, development Hull v0.30.3 built on the host) | **109 passed, 0 failed**, 0 not applicable | **109 passed, 0 failed**, 0 not applicable |
 | Syscall denials since the install | journal 0, kernel 0 | journal 0, kernel 0 |
+
+## Jobs on VZ (#52, `d4a27e3`)
+
+The fourth phase C change: jobs run in a real guest on macOS ([docs/jobs.md](jobs.md)).
+- **Runner:** VZ sets `HvBackend.jobs`. For a job VM the driver gives its helper the guest
+  contract's job ports (1101, 1102), as it gives 1080 for a run. The guest-initiated ports are
+  defined once, in `hv.h` (`HV_PORT_*`).
+- **Sandbox:** the profile let the helper connect only to the runner's egress listener
+  (`v.sock_1080`). It now also allows `v.sock_1101` and `v.sock_1102`. `make test` checks that
+  the profile lists exactly the `HV_PORT_*` ports (`tests/check_sandbox_ports.sh`), since the
+  wrapper is built without Keel and cannot include `hv.h`.
+- **Suite:** the guest jobs section and both job crash cases run on every target. Off Linux
+  the hold hooks are set through the plist (`macos-system`) or the dev runner's environment.
+  `UP_WAIT` sets how long `macos-system` waits for the runner after a restart (default 30 s).
+- **Images:** unchanged. The macOS arm64 set (`vmlinux` `b634dace…`, `rootfs.ext4`
+  `0b8565c0…`, `build-rootfs.ext4` `8b1f1c38…`) was pinned in #47 and qualified there on Linux
+  KVM only. The `macos-system` run below qualifies it on macOS.
+
+Found by the `macos-system` runs (each result void; the runs below are on the fixed tree):
+- **At `c1f0cfa`: every job aborted, `guest_setup_failed`.** Under the sandbox the helper
+  could not reach the job's stream listeners, so the guest could not open its streams. The
+  `macos-dev` run has no sandbox and passed. Fixed in `eb2ec66` (the profile, above). The same
+  run lost 17 checks to restarts that took over 30 s on a loaded Mac (load average about 150):
+  the runner hashes the build image at startup. Moving that off the startup path is a
+  separate change; the suite's wait is now `UP_WAIT`.
+- **At `eb2ec66`: 128 passed, 1 failed.** The job-hold crash case took "running, no VMM" as a
+  job held after its guest exited. But a job is `running` from the moment its confinement
+  wrapper starts, and the wrapper becomes `hull-vm-vz` only when it execs the helper. On the
+  loaded Mac the suite crashed the runner in that window: the guest never ran and wrote no
+  result, and recovery rightly ended the job `runner_restarted`. Fixed in `d4a27e3` (test only):
+  the case also waits for the guest's stdout.
+
+What is qualified where:
+- **Jobs on VZ under the sandbox, with the launchd system install: on control-mac** (M1 Max,
+  macOS 26.6.2), by hand, below. It covers the guest jobs section (test, build with an export,
+  the output cap, cancel) and recovery from the kept drive after a SIGKILL of the runner, both
+  before the result is recorded and while exporting.
+- **Jobs on VZ without confinement: on control-mac, dev runner** (`macos-dev`, at `1351ad2`,
+  before the two fixes: neither touches the dev path's code). **83 passed, 0 failed**, 5 not
+  applicable: every guest jobs check and both job crash cases.
+- **Linux KVM: both hosts, unchanged by the fixes** (the installed runners are those of
+  `c1f0cfa`), below.
+
+### `macos-system` at `d4a27e3`
+
+The attested candidate (release run
+[51913671030](https://github.com/artalis-io/hull-vm/actions/runs/51913671030),
+`refs/heads/vz-jobs`), staged root-owned in `/Library/Hull-VM-Qual/d4a27e3` and checked there
+by full digest before `install.sh` ran. The suite and sample were a `git archive` of
+`d4a27e3`; the work directory was fresh, prepared from the same tree. Run with `RESTART=1
+CRASH=1 GUEST_EXIT=1 DUP_LABEL=1 UP_WAIT=120`.
+
+| | control-mac (arm64, macOS 26.6.2) |
+|---|---|
+| Version | `0.5.0-dev.d4a27e3` |
+| Bundle | `169e9653862cc5309ffb862764ff5041c242f59f8bbfd38b2716ce90bbeaf8fb` |
+| `install.sh` | `dbc4431d…` |
+| `hull-vm-runner` | `4080a511…` |
+| `hull-vm-vz` | `c8a664e1…` |
+| `hull-vm-sandbox` | `79b59010…` |
+| `hull`, `mke2fs`, `debugfs` | `e955b5a9…`, `17736186…`, `713851c5…` |
+| CLI | `7382f625…` |
+| Confinement probe | `4b8123b2…` |
+| Images | `vmlinux` `b634dace…`, `rootfs.ext4` `0b8565c0…`, `build-rootfs.ext4` `8b1f1c38…` |
+| Suite | **129 passed, 0 failed**, 3 not applicable (Linux cgroups, the jailer's cgroup removal, systemd `KillMode`) |
+
+### Linux KVM
+
+[Run 51915969687](https://github.com/artalis-io/hull-vm/actions/runs/51915969687) qualified the
+same candidate, with its own suite, before the merge (`e0378d0`, on Mark's sign-off).
+
+| | x86-64 (core-1) | ARM64 (spark-3eb0) |
+|---|---|---|
+| Version | `0.5.0-dev.d4a27e3` | `0.5.0-dev.d4a27e3` |
+| Attestation | `release.yml`, `refs/heads/vz-jobs` | `release.yml`, `refs/heads/vz-jobs` |
+| Bundle | `24b1058acaae7093696c7e7523478f1c64927a621d38162fb0b5a8e60a122ccb` | `926702659610a317609fd107d1e197474d930452ea14af130691389a8d011abd` |
+| `install.sh`, `SHA256SUMS` | `dbc4431d…`, `b3506e13…` | `dbc4431d…`, `b3506e13…` |
+| Installed files = bundle | 11 of 11 | 11 of 11 |
+| Installed runner | `50e8462d…` | `abf6b4a0…` |
+| Installed CLI | `5a6193e4…` | `47d5a9ee…` |
+| KVM suite (every hook, development Hull v0.30.3 built on the host) | **109 passed, 0 failed**, 0 not applicable | **109 passed, 0 failed**, 0 not applicable |
+| Syscall denials since the install | journal 0, kernel 0 | journal 0, kernel 0 |
