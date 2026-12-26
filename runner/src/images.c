@@ -112,6 +112,14 @@ int hv_mkfs_ext4(const HvConfig *c, const char *tree, const char *img, const cha
     argv[k++] = label;
     argv[k++] = "-b";
     argv[k++] = "4096";
+    /* No journal. The guest syncs and powers off without unmounting, and
+     * debugfs reads a drive without replaying its journal: a file whose
+     * last transaction was still only in the journal was missing on the host
+     * (a build's /result.json, about 1 in 20 on a loaded Mac). Without one,
+     * the guest's sync writes the metadata in place. The drives are
+     * disposable, so nothing needs the journal's crash recovery. */
+    argv[k++] = "-O";
+    argv[k++] = "^has_journal";
     argv[k++] = "-E";
     argv[k++] = owner_opt;
     if (tree) {
