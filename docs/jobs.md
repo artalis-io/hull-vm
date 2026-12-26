@@ -39,7 +39,7 @@ reference for what the runner implements. The routes sit beside `/v1/runs`, whic
 | `unsupported_protocol` | protocol header missing, unknown major, or the body disagrees |
 | `unsupported_profile` | no such profile on this host |
 | `limit_not_enforceable` | a `mandatory` limit this host does not enforce |
-| `limit_over_ceiling` | a requested limit above the profile's or host's maximum: a distinct reason, never folded into another (an addition to the agreed list, for Forge to acknowledge) |
+| `limit_over_ceiling` | a requested limit above the profile's or host's maximum: a distinct reason, never folded into another (an addition to the agreed list, acknowledged: docs/forge-contract.md) |
 | `over_quota` | inputs, input bytes or operation records exhausted |
 | `op_conflict` | the op id was used with a different verb or payload |
 | `not_found` | unknown, or another caller's: never disclosed |
