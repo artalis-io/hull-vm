@@ -143,6 +143,11 @@ static struct {
     HvHostFacts facts;
     HvLimitTable table;
     char image_sha[65];            /* the build guest image, or "" */
+    /* The build image's pin (image_pin.c): checked on a worker at startup
+     * and before every job's VM is prepared. image_state: 0 not checked
+     * yet, 1 matches, -1 does not (jobs refused until a restart). */
+    HvImagePin *pin;
+    int image_state;
     Op *ops;
     Input *inputs;
     struct Job *jobs;
@@ -381,7 +386,7 @@ static void h_capabilities(KlHttpRequest *req, KlHttpResponse *res, void *ud)
         /* A backend runs jobs once its job path is qualified (HvBackend.jobs):
          * the process double runs the steps on the host, a guest VM runs them
          * in the image's job mode. */
-        sh_json_write_kv_bool(w, "jobs", J.facts.jobs);
+        sh_json_write_kv_bool(w, "jobs", J.facts.jobs && J.image_state >= 0);
         sh_json_write_key(w, "image");
         sh_json_write_object_start(w);
         sh_json_write_kv_string(w, "role", "build");
@@ -1688,6 +1693,15 @@ static void job_prep_work(void *ud)
 static void job_prepare_work(void *ud)
 {
     Job *j = ud;
+    /* The image this VM boots is the pinned one, checked on this worker. */
+    if (J.pin && J.c->vm.build_rootfs_sha256[0]) {
+        char got[65];
+        if (hv_image_pin_check(J.pin, got, &j->err) != 0) {
+            j->vm.slot = -1;               /* nothing prepared: nothing to remove */
+            j->vm.gen = 0;
+            return;
+        }
+    }
     if (hv_priv_prepare(&j->spec, &j->vm, &j->err) != 0 && !j->err.code)
         hv_err_set(&j->err, HV_FAILED, "prepare", "cannot prepare the job's VM");
 }
@@ -1760,11 +1774,15 @@ static void job_vm_exit(pid_t pid, int status, void *ud);
 static void job_extract_work(void *ud);
 static void job_extract_done(void *ud);
 
+static void image_refused(const HvErr *e);
+
 static void job_start(void *ud)
 {
     Job *j = ud;
     j->working = 0;
     int cfd = -1;
+    if (j->err.code && (!strcmp(j->err.reason, "image_mismatch") || !strcmp(j->err.reason, "image_unreadable")))
+        image_refused(&j->err);
     if (j->err.code) {
         j->vm_started = 1;                 /* so removal undoes what prepare made */
         job_finish(j, JS_ABORTED, j->err.reason);
@@ -2332,6 +2350,9 @@ static void h_jobs(KlHttpRequest *req, KlHttpResponse *res, void *ud)
         if (!J.facts.jobs)
             hv_err_set(&e, HV_USAGE, "unsupported_profile",
                        "profile %s: this host's backend does not run jobs yet", r.lim.profile->name);
+        else if (J.image_state < 0)
+            hv_err_set(&e, HV_USAGE, "unsupported_profile",
+                       "profile %s: the build image does not match its pin", r.lim.profile->name);
         else if (jobs_active_of(uid) >= JOBS_ACTIVE_PER_USER)
             hv_err_set(&e, HV_BUSY, "over_quota", "you have %d active job (limit %d)", jobs_active_of(uid),
                        JOBS_ACTIVE_PER_USER);
@@ -3297,12 +3318,59 @@ void hv_jobs_shutdown(void)
     J.ev_tick = -1;
 }
 
-static void hash_image(void)
+/* Once the pin has failed, jobs are refused until the runner restarts with a
+ * matching image: capabilities say jobs: false, and admission refuses. */
+static void image_refused(const HvErr *e)
+{
+    if (J.image_state < 0) return;
+    J.image_state = -1;
+    hv_log("the build image failed its check: jobs are refused until the runner restarts with the pinned image",
+           "\"reason\":\"%s\",\"pin\":\"%s\"", e->reason, J.c->vm.build_rootfs_sha256);
+}
+
+/* The startup check, on a worker: the event loop never hashes the image.
+ * Pinned, the pin is advertised from the start and this verifies it.
+ * Unpinned (dev), the digest is advertised once this has hashed it. */
+static struct {
+    int rc;
+    char got[65];
+    HvErr e;
+} IMG;
+
+static void image_work(void *ud)
+{
+    (void)ud;
+    IMG.rc = hv_image_pin_check(J.pin, IMG.got, &IMG.e);
+}
+
+static void image_done(void *ud)
+{
+    (void)ud;
+    if (J.c->vm.build_rootfs_sha256[0]) {
+        if (IMG.rc == 0) {
+            if (J.image_state == 0) J.image_state = 1;
+        } else {
+            image_refused(&IMG.e);
+        }
+    } else if (IMG.rc == 0) {
+        memcpy(J.image_sha, IMG.got, sizeof J.image_sha);
+    }
+    hv_err_clear(&IMG.e);
+}
+
+static void image_check_start(void)
 {
     J.image_sha[0] = 0;
+    J.image_state = 0;
+    if (!J.c->vm.build_rootfs[0]) return;
     struct stat st;
-    if (!J.c->vm.build_rootfs[0] || stat(J.c->vm.build_rootfs, &st) != 0 || !S_ISREG(st.st_mode)) return;
-    if (hv_sha256_file(J.c->vm.build_rootfs, J.image_sha, NULL) != 0) J.image_sha[0] = 0;
+    const char *pin = J.c->vm.build_rootfs_sha256;
+    if (!pin[0] && (stat(J.c->vm.build_rootfs, &st) != 0 || !S_ISREG(st.st_mode))) return;  /* dev, no image */
+    if (pin[0]) memcpy(J.image_sha, pin, sizeof J.image_sha);
+    J.pin = hv_image_pin_new(J.c->vm.build_rootfs, pin);
+    /* Not submitted: a pinned image is still checked before each VM. */
+    if (hv_manager_submit(J.m, image_work, image_done, NULL) != 0)
+        hv_log("the build image check could not be queued; each job checks it before its VM", NULL);
 }
 
 void hv_jobs_init(HvManager *m)
@@ -3330,7 +3398,7 @@ void hv_jobs_init(HvManager *m)
         hv_mkdirs(hv_state(J.c, dir, sizeof dir, trav[i], NULL), 0711);
         chmod(dir, 0711);
     }
-    hash_image();
+    image_check_start();
 }
 
 int hv_jobs_register(KlHttpServer *s)

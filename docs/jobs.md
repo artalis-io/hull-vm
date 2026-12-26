@@ -133,7 +133,13 @@ A limit in `mandatory` must be host-enforced here. A guest-enforced one is never
 host.
 
 **Profile `hull-build-test-v1`:**
-- the signed build guest image;
+- the signed build guest image. Its `image.sha256` is the install's pin
+  (`vm.build_rootfs_sha256`), advertised from the moment the runner serves. Each job's VM is
+  prepared only after the image passed a check against it (docs/runbook.md, "The build image's
+  pin"). If the image fails its check, `jobs` is `false` until a restart, new jobs are refused
+  (`unsupported_profile`), and a job whose check failed is `aborted` (`image_mismatch` or
+  `image_unreadable`: a setup failure on the host). A dev runner without a pin advertises the
+  image's digest once it has hashed it, `null` before;
 - the program `hull` with exactly `["test","."]` and `["build","."]`;
 - environment keys `LANG`, `LC_ALL` and `TZ`;
 - an import cap of 256 MiB, 8192 entries and depth 32;

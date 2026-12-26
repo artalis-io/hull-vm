@@ -77,7 +77,7 @@ cat > "$W/runner.json" <<EOF
        "build_rootfs":"$W/no-build-image"},
  "limits":{"max_runs_per_user":2,"max_stages_per_user":200}}
 EOF
-# build_rootfs: not the host's own install (the runner hashes it at startup; the double has none)
+# build_rootfs: not the host's own install (the double boots no image; "the build image pin" below)
 chmod 600 "$W"/*.json
 start_runner
 
@@ -916,6 +916,61 @@ r=$(japi "http://x/v1/jobs/$JX")
 allev "$JX" > "$W/evx"
 evcheck < "$W/evx" && [ "$(jq -r 'select(.type=="state" or .type=="end") | .state // .type' "$W/evx" | tr '\n' ' ')" = "admitted starting running exporting end " ] \
     && ok "events: (c) exporting, then the end recovery added" || bad "events: crash c" "$(cat "$W/evx")"
+
+echo "== the build image pin (vm.build_rootfs_sha256; image_pin.c)"
+# The runner never hashes the image before it serves: the pin is advertised
+# at once and verified on a worker, and each job's VM is prepared only after
+# the image passed its check. A mismatch refuses jobs until a restart.
+sha_of() { if command -v sha256sum >/dev/null; then sha256sum < "$1"; else shasum -a 256 < "$1"; fi | cut -d' ' -f1; }
+cfg_image() {  # cfg_image PATH PIN ("" = unpinned)
+    jq --arg b "$1" --arg p "$2" '.vm.build_rootfs=$b | if $p == "" then del(.vm.build_rootfs_sha256) else .vm.build_rootfs_sha256=$p end' \
+        "$W/runner.json" > "$W/runner.json.new" && mv "$W/runner.json.new" "$W/runner.json" && chmod 600 "$W/runner.json"
+}
+caps_image() { japi http://x/v1/jobs/capabilities | jq -r '[.profiles[0].jobs, .profiles[0].image.sha256] | map(tostring) | join(" ")'; }
+printf 'the pinned build image\n' > "$W/build-img"
+PIN=$(sha_of "$W/build-img")
+kill "$RPID"; wait "$RPID" 2>/dev/null; RPID=""
+cfg_image "$W/build-img" "$PIN"
+start_runner
+[ "$(caps_image)" = "true $PIN" ] && ok "pin: capabilities advertise the pin as soon as the runner serves" || bad "pin: capabilities" "$(caps_image)"
+PI1=$(jinput e2e-pin-input-0000001 "$W/jfx" "$L")
+J=$(japi -d "$(jobreq e2e-pin-job-00000001 "$PI1" test "$L")" http://x/v1/jobs | jq -r '.job // empty')
+wait_job "$J" && [ "$(jq -r '[.state, .exit_code] | join(" ")' "$W/job.json")" = "exited 0" ] \
+    && ok "pin: a job runs on the pinned image" || bad "pin: job on the pinned image" "$(cat "$W/job.json")"
+# Replaced (a new file over it): the next job's check hashes it again.
+printf 'another image\n' > "$W/build-img.new" && mv "$W/build-img.new" "$W/build-img"
+PI2=$(jinput e2e-pin-input-0000002 "$W/jfx" "$L")
+J=$(japi -d "$(jobreq e2e-pin-job-00000002 "$PI2" test "$L")" http://x/v1/jobs | jq -r '.job // empty')
+wait_job "$J" && [ "$(jq -r '[.state, .reason] | join(" ")' "$W/job.json")" = "aborted image_mismatch" ] \
+    && ok "pin: a replaced image: the job is aborted (image_mismatch) before its VM is prepared" || bad "pin: replaced image" "$(cat "$W/job.json")"
+[ "$(caps_image)" = "false $PIN" ] && ok "pin: then capabilities say jobs: false" || bad "pin: capabilities after mismatch" "$(caps_image)"
+PI3=$(jinput e2e-pin-input-0000003 "$W/jfx" "$L")
+r=$(japi -d "$(jobreq e2e-pin-job-00000003 "$PI3" test "$L")" http://x/v1/jobs)
+[ "$(echo "$r" | jq -r .reason)" = unsupported_profile ] && ok "pin: and new jobs are refused (unsupported_profile)" || bad "pin: refusal after mismatch" "$r"
+grep -q 'the build image failed its check' "$W/runner.out" && ok "pin: the runner logged why" || bad "pin: log" ""
+# Corrupt at startup: the worker's check refuses jobs, the API still serves.
+kill "$RPID"; wait "$RPID" 2>/dev/null; RPID=""
+start_runner
+for _ in $(seq 50); do [ "$(caps_image)" = "false $PIN" ] && break; sleep 0.1; done
+[ "$(caps_image)" = "false $PIN" ] && ok "pin: a mismatched image at startup: found by the startup check, jobs: false" || bad "pin: startup mismatch" "$(caps_image)"
+api http://x/v1/health | jq -e .ok >/dev/null && ok "pin: and the runner serves meanwhile" || bad "pin: health"
+# Restored and restarted: jobs again.
+printf 'the pinned build image\n' > "$W/build-img.new" && mv "$W/build-img.new" "$W/build-img"
+kill "$RPID"; wait "$RPID" 2>/dev/null; RPID=""
+start_runner
+PI4=$(jinput e2e-pin-input-0000004 "$W/jfx" "$L")
+J=$(japi -d "$(jobreq e2e-pin-job-00000004 "$PI4" test "$L")" http://x/v1/jobs | jq -r '.job // empty')
+wait_job "$J" && [ "$(jq -r .state "$W/job.json")" = exited ] && [ "$(caps_image)" = "true $PIN" ] \
+    && ok "pin: restored and restarted: jobs run again" || bad "pin: restored" "$(cat "$W/job.json")"
+# Unpinned (dev): the digest is advertised once the worker has hashed it.
+kill "$RPID"; wait "$RPID" 2>/dev/null; RPID=""
+cfg_image "$W/build-img" ""
+start_runner
+for _ in $(seq 50); do [ "$(caps_image)" = "true $PIN" ] && break; sleep 0.1; done
+[ "$(caps_image)" = "true $PIN" ] && ok "pin: unpinned (dev): the image's digest, once hashed off the loop" || bad "pin: unpinned" "$(caps_image)"
+kill "$RPID"; wait "$RPID" 2>/dev/null; RPID=""
+cfg_image "$W/no-build-image" ""
+start_runner
 
 # Every run's persisted state is valid JSON, finished runs included (their VM
 # was removed before the last write): recovery and listings read these files.

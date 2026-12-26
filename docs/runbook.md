@@ -73,7 +73,7 @@ backend, confinement and disk format has its own object
 ```json
 "vm": {
   "backend": "firecracker", "isolation": "jailer",
-  "kernel": "...", "rootfs": "...", "build_rootfs": "...",
+  "kernel": "...", "rootfs": "...", "build_rootfs": "...", "build_rootfs_sha256": "<64 hex>",
   "vcpus": 1, "mem_mib": 512, "build_vcpus": 2, "build_mem_mib": 2048, "data_mib": 256,
   "boot_timeout_s": 60, "build_timeout_s": 300, "stop_grace_s": 5, "max_log_mib": 16,
   "firecracker": { "binary": "/usr/local/lib/hull-vm/firecracker" },
@@ -104,6 +104,20 @@ configured and for where its links resolve. A sticky bit does not make a directo
 
 `check-config` reports the first path that fails. The Linux installer checks its own parent
 directories before changing anything.
+
+**The build image's pin (system mode).** `vm.build_rootfs_sha256` is required in system mode.
+The installers write it from the digests they verified: the bundle's `SHA256SUMS` (Linux) or
+`packaging/macos/pinned.sha256` (macOS). The runner never hashes the image before it serves:
+- capabilities advertise the pin at once;
+- a worker verifies the installed image against it at startup;
+- each job's VM is prepared only after a check has passed. A check hashes the image again
+  whenever its identity changed (device, inode, size, mtime, ctime).
+
+A mismatch, or an image that is not a readable plain file, refuses jobs until the runner
+restarts with the pinned image: capabilities say `jobs: false`, a new job is refused
+(`unsupported_profile`), and a job whose check failed is `aborted` (`image_mismatch` or
+`image_unreadable`). The runner logs "the build image failed its check". Runs are unaffected.
+To recover, reinstall (or put back the pinned image) and restart the runner.
 
 `vm.jailer.args` takes only `--cgroup-version`, `--cgroup`, `--resource-limit` and `--netns`.
 The runner sets the jailer's other flags itself and watches the pid it forked.
