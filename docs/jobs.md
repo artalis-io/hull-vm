@@ -9,19 +9,15 @@ reference for what the runner implements. The routes sit beside `/v1/runs`, whic
 - capability discovery;
 - operation records with replay, conflict and recovery from a crash before admission;
 - inputs, with every check that runs before staging;
-- jobs on the process backend and on Firecracker (KVM), where the guest init's job mode runs
-  the steps in a VM booted from the build image: admission, the J2–J5 journal and its
+- jobs on the process backend, on Firecracker (KVM) and on VZ (macOS), where the guest
+  init's job mode runs the steps in a VM booted from the build image. A backend runs jobs only
+  once its job path is qualified (`HvBackend.jobs`). The VZ helper relays the job ports for a
+  job VM, as it relays the egress port for a run. Covered: admission, the J2–J5 journal and its
   recovery, the deadline, cancel, and delete with a cleanup receipt (below);
 - stdout and stderr as two capped streams, read by byte offset (below, "Output");
 - events with cursors and long-poll (below, "Events");
 - exports: the `exporting` state and `GET /v1/jobs/{j}/artifacts/{name}` (below,
   "Artifacts").
-
-Not yet:
-- jobs on VZ (macOS). Its helper relays only the run egress port, not the job ports, so a VZ
-  host refuses `POST /v1/jobs` with `unsupported_profile`, and capabilities say
-  `"jobs": false` on the profile. A backend runs jobs only once its job path is qualified
-  (`HvBackend.jobs`).
 
 ## Transport
 
@@ -518,7 +514,7 @@ name two jobs.
   existing file refused), and the event log (dense seqs, a torn tail dropped, nothing after the
   end, an existing file refused on create).
 - `runner/tests/e2e_kvm.sh`, section "guest jobs", the same steps in a real job guest on
-  Firecracker (the installed system runner, and the image's job mode):
+  Firecracker and on VZ (the image's job mode):
   - capabilities: jobs in a guest VM, the build image by digest, guest RAM host-enforced;
   - `hull test .` exits 0, its stdout (`3/3 tests passed`) over the guest's vsock stream, and
     its events (dense seqs, its states, output, one end);
@@ -526,7 +522,8 @@ name two jobs.
     route serves that ELF with the SHA-256 the job lists;
   - an 8-byte output cap: `output_limited`, exactly the cap kept;
   - a cancel while the guest runs: `cancelled`;
-  - no VMM and no jail left afterwards.
-  On VZ the same section checks the refusal (`"jobs": false`, `unsupported_profile`).
+  - no VMM and no VM root (jail or VZ work directory) left afterwards.
+  With `CRASH=1`, the runner is also SIGKILLed with a job held after its guest exited, before
+  J5 and while exporting. Each job must be recovered from its kept out drive, on every target.
 - **Not covered by the process backend:** another uid. Dev mode serves a single uid, so that
   waits for the system-mode suites.

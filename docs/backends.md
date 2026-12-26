@@ -52,8 +52,9 @@ The `sandbox` provider (macOS):
 - **The wrapper:** `hull-vm-sandbox` drops to the account and applies a deny-by-default sandbox
   profile (compiled in), then execs the helper. It fails closed.
 - **The profile allows** the VM service, the disk-image service, the system libraries, the VM's
-  root at `<vm.sandbox.base>/<run>` (owned by the account, mode 0700), and its two vsock relay
-  sockets. Nothing else: no network, no other files.
+  root at `<vm.sandbox.base>/<run>` (owned by the account, mode 0700), and its vsock relay
+  sockets: the helper's own, and the runner's listeners for ports 1080 (a run's egress), 1101
+  and 1102 (a job's stdout and stderr). Nothing else: no network, no other files.
 - **Reuse:** a pool account's launchd user domain outlives the helper. It is ended (`launchctl
   bootout`) before the account is given to another VM, and at startup. The VM fails closed if
   anything still runs as the account. An account with nothing running is not booted out:
@@ -134,7 +135,8 @@ The `sandbox` provider (macOS):
    - a launchd system install (`packaging/macos/`, docs/runbook.md).
 
    Qualified at `77349d1` for a single-operator install on an M1 Max with macOS 26.6.2
-   (docs/qualification.md, "Milestone 3"). The install moved to `/Library/Hull-VM` after the
+   (docs/qualification.md, "Milestone 3"). Jobs (`HvBackend.jobs`): the helper relays the
+   guest contract's job ports (1101, 1102) for a job VM, as it relays 1080 for a run. The install moved to `/Library/Hull-VM` after the
    2026-12-17 audit; installs from `057416f` are superseded.
 4. **Windows 11 x86-64:** Hyper-V / Windows Hypervisor Platform. Keel's IOCP backend for the
    runner, and hvsock for the transport.

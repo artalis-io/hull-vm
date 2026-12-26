@@ -39,7 +39,6 @@
  * and how the guest ends the VM (the helper exits when the guest stops). */
 #define VZ_BOOT_ARGS "console=hvc0 panic=1 quiet loglevel=3 root=/dev/vda ro rootfstype=ext4 " \
                      "hullvm.exit=poweroff"
-#define VZ_EGRESS_PORT 1080   /* the guest contract's guest-initiated port */
 
 static int copy_or_link(const char *src, const char *dst)
 {
@@ -119,7 +118,13 @@ static int vz_prepare(const HvConfig *c, HvVm *vm, HvErr *e)
     sh_json_write_kv_string(w, "uds", p);
     sh_json_write_key(w, "listen");
     sh_json_write_array_start(w);
-    if (!strcmp(vm->spec.kind, "run")) sh_json_write_int(w, VZ_EGRESS_PORT);
+    /* The helper relays only the guest-initiated ports it is given: the guest
+     * contract's, for this VM's kind. */
+    if (!strcmp(vm->spec.kind, "run")) sh_json_write_int(w, HV_PORT_EGRESS);
+    if (!strcmp(vm->spec.kind, "job")) {
+        sh_json_write_int(w, HV_PORT_JOB_STDOUT);
+        sh_json_write_int(w, HV_PORT_JOB_STDERR);
+    }
     sh_json_write_array_end(w);
     sh_json_write_object_end(w);
     char *cfg = hv_json_take(&j);
@@ -282,9 +287,8 @@ static int vz_meta_json(HvVm *vm, ShJsonWriter *w)
 
 static const HvBackend VZ = {
     .name = "vz",
-    /* .jobs: not yet. The helper relays only the run egress port, not the
-     * job ports, and the job path has not been qualified on macOS. */
     .hypervisor = "hvf",
+    .jobs = 1,
     .drive_from_tree = hv_ext4_drive_from_tree,
     .disk_extract = hv_ext4_disk_extract,
     .prepare = vz_prepare,

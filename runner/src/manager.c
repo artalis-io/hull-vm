@@ -46,7 +46,7 @@
 #define STAGE_TTL_MS (3600u * 1000u)
 #define LOG_CHUNK 65536
 #define LOG_WAIT_MS 25000
-#define EGRESS_PORT 1080
+#define EGRESS_PORT HV_PORT_EGRESS
 #define CONTROL_PORT 7         /* guest contract: the host's stop request */
 
 static const char *const SOURCE_SKIP[] = {".git", ".hull", "node_modules", "toolchain", NULL};

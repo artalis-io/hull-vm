@@ -54,8 +54,8 @@
 #define ENV_VALUE_MAX 32
 /* Guest contract (docs/architecture.md): a job's stdout and stderr arrive as
  * two guest-initiated streams, raw bytes. */
-#define JOB_STDOUT_PORT 1101
-#define JOB_STDERR_PORT 1102
+#define JOB_STDOUT_PORT HV_PORT_JOB_STDOUT
+#define JOB_STDERR_PORT HV_PORT_JOB_STDERR
 #define OUTPUT_READ_DEFAULT (64u << 10)
 #define OUTPUT_READ_MAX (256u << 10)
 static const char *const STREAM_NAME[2] = {"stdout", "stderr"};

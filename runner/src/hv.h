@@ -336,10 +336,17 @@ void hv_slot_free(unsigned char *slots, int n, int s);
 int hv_slot_release_at_finalize(unsigned char *slots, int n, int *slot, int vm_started, int vm_gone);
 void hv_slot_release_at_exit(unsigned char *slots, int n, int *slot, int finalized);
 
+/* The guest contract's guest-initiated ports (docs/architecture.md): a run's
+ * egress stream, and a job's stdout and stderr (raw bytes). A backend whose
+ * transport must name the ports it relays relays these for that VM kind. */
+#define HV_PORT_EGRESS 1080
+#define HV_PORT_JOB_STDOUT 1101
+#define HV_PORT_JOB_STDERR 1102
+
 typedef struct { char name[16]; char host_path[512]; int read_only; } HvDrive;
 
 typedef struct {
-    char run_id[32]; char kind[8];          /* "run" | "build" */
+    char run_id[32]; char kind[8];          /* "run" | "build" | "job" */
     char kernel[512], rootfs[512];
     HvDrive drives[4]; int ndrives;
     int vcpus, mem_mib, slot;

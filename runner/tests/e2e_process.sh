@@ -73,9 +73,11 @@ echo '{"default_grant_ttl_s":300,"max_grant_ttl_s":600}' > "$W/policy.json"
 cat > "$W/runner.json" <<EOF
 {"mode":"dev","state_dir":"$W/state","socket":"$S","trust_file":"$W/trust.json",
  "policy_file":"$W/policy.json","hull":"$HULL",
- "vm":{"backend":"process","isolation":"none","boot_timeout_s":20,"stop_grace_s":2},
+ "vm":{"backend":"process","isolation":"none","boot_timeout_s":20,"stop_grace_s":2,
+       "build_rootfs":"$W/no-build-image"},
  "limits":{"max_runs_per_user":2,"max_stages_per_user":200}}
 EOF
+# build_rootfs: not the host's own install (the runner hashes it at startup; the double has none)
 chmod 600 "$W"/*.json
 start_runner
 

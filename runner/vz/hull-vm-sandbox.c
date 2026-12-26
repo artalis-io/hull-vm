@@ -24,8 +24,9 @@
  * The profile allows only what Virtualization.framework was found to need
  * (Milestone 3 spike, runner/vz/spike/RESULTS.md on branch
  * spike-macos-sandbox): its VM service and the disk-image service, system
- * libraries, nine named sysctls, /dev/null, the VM's own root, and the two vsock
- * relay sockets in it. No network, IOKit, fork, exec or other daemons.
+ * libraries, nine named sysctls, /dev/null, the VM's own root, and the vsock
+ * relay sockets in it (the helper's own, and the runner's for ports 1080, 1101
+ * and 1102). No network, IOKit, fork, exec or other daemons.
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
@@ -76,8 +77,14 @@ static const char PROFILE[] =
     "(allow file-read* file-write* (subpath (param \"RUN_ROOT\")))\n"
     "(allow network-bind network-inbound\n"
     "       (local unix-socket (path-literal (string-append (param \"RUN_ROOT\") \"/v.sock\"))))\n"
+    /* the runner's listeners for the guest-initiated ports (hv.h): egress
+     * (HV_PORT_EGRESS) for a run, a job's stdout and stderr
+     * (HV_PORT_JOB_STDOUT, HV_PORT_JOB_STDERR). The helper relays only the
+     * ports its config lists, and the runner listens only on its VM's. */
     "(allow network-outbound\n"
-    "       (remote unix-socket (path-literal (string-append (param \"RUN_ROOT\") \"/v.sock_1080\"))))\n";
+    "       (remote unix-socket (path-literal (string-append (param \"RUN_ROOT\") \"/v.sock_1080\")))\n"
+    "       (remote unix-socket (path-literal (string-append (param \"RUN_ROOT\") \"/v.sock_1101\")))\n"
+    "       (remote unix-socket (path-literal (string-append (param \"RUN_ROOT\") \"/v.sock_1102\"))))\n";
 
 #define POOL_PREFIX "_hullvm"
 
