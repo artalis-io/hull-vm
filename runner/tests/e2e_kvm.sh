@@ -932,12 +932,19 @@ if [ -n "${CRASH:-}" ]; then
         [ "$1" = export-hold ] && want=exporting
         in=$(jin "kvm-jc-in-$1-$QOP" "$L")
         id=$(japix -d "$(jreq "kvm-jc-$1-$QOP" "$in" "$2" "$L" "$3")" http://x/v1/jobs | jq -r '.job // empty')
+        # Held: its VMM is gone, and for job-hold the guest has run (stdout
+        # written): a job is running from the moment its wrapper starts,
+        # before the VMM is exec'd, so "running, no VMM" alone can be a job
+        # still starting. exporting comes only after the guest exited.
+        local o=1
         for _ in $(seq 240); do
-            s=$(japix "http://x/v1/jobs/$id" | jq -r .state)
-            [ "$s" = "$want" ] && [ "$(vmm_count)" = 0 ] && break
+            japix "http://x/v1/jobs/$id" > "$W/jh.json"
+            s=$(jq -r .state "$W/jh.json")
+            [ "$want" = running ] && o=$(jq -r '.output.stdout.bytes // 0' "$W/jh.json")
+            [ "$s" = "$want" ] && [ "$o" -gt 0 ] && [ "$(vmm_count)" = 0 ] && break
             sleep 0.5
         done
-        [ "$s" = "$want" ] && [ "$(vmm_count)" = 0 ] && ok "job $id held ($s, its guest exited, its VMM gone)" || bad "job not held" "$s"
+        [ "$s" = "$want" ] && [ "$o" -gt 0 ] && [ "$(vmm_count)" = 0 ] && ok "job $id held ($s, its guest exited, its VMM gone)" || bad "job not held" "$s"
         if [ "$TARGET" = linux-system ]; then t0=$(date '+%Y-%m-%d %H:%M:%S'); else t0=$(( $(wc -l < "$RLOG") + 1 )); fi
         how=$(jcrash) && ok "runner SIGKILLed and $how" || bad "runner did not restart"
         jwait "$id"
