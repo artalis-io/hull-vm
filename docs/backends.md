@@ -87,7 +87,9 @@ The `sandbox` provider (macOS):
 2. **Guest image format.** ext4 images from `mkfs.ext4 -d`, each labelled with its role
    (`pkg`, `data`, `input`, `src`, `out`). The guest finds drives by label, not by device name,
    so virtio-blk (`vdX`) and SCSI (`sdX`) both work. Three files of the build output are read
-   back with `debugfs` (`disk_extract`). Read-only attachment is enforced by the VMM. Hyper-V
+   back with `debugfs` (`disk_extract`). The drives have no journal: the guest syncs and powers
+   off without unmounting, and `debugfs` does not replay a journal, so a journaled drive could
+   show the host stale metadata. Read-only attachment is enforced by the VMM. Hyper-V
    needs VHDX: a different `drive_from_tree` / `disk_extract`.
 3. **Guest kernel.** It must have virtio-vsock, virtio-blk, ext4, a serial console and
    **Landlock** (Hull fails closed without it). The kernel must also be new enough for Hull's

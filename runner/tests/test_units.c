@@ -1044,6 +1044,37 @@ static int x4(HvConfig *c, HvVm *vm, const char *scratch, const char *gp, uint64
     return hv_ext4_disk_extract(c, vm, "out", scratch, gps, names, caps, 1, dest, &u, &g, e);
 }
 
+/* Every drive is made without a journal: the guest powers off without
+ * unmounting, and debugfs does not replay a journal (s_feature_compat,
+ * COMPAT_HAS_JOURNAL 0x4, in the superblock at 1024). */
+UTEST(ext4, drives_have_no_journal)
+{
+    static HvConfig c;
+    char e2[512];
+    if (e2fs_dir(e2, sizeof e2) != 0) {
+        printf("  (skipped: no e2fsprogs)\n");
+        return;
+    }
+    memset(&c, 0, sizeof c);
+    snprintf(c.vm.mkfs, sizeof c.vm.mkfs, "%s/mkfs.ext4", e2);
+    char base[] = "/tmp/hv-nj-XXXXXX";
+    ASSERT_TRUE(mkdtemp(base) != NULL);
+    char ob[600], img[700];
+    snprintf(ob, sizeof ob, "%s/out", base);
+    HvErr e = {0};
+    ASSERT_EQ(0, hv_ext4_drive_from_tree(&c, NULL, ob, "out", 0, 64, getuid(), img, sizeof img, &e));
+    int fd = open(img, O_RDONLY);
+    ASSERT_TRUE(fd >= 0);
+    unsigned char sb[1024];
+    ASSERT_EQ(1024, (int)pread(fd, sb, sizeof sb, 1024));
+    close(fd);
+    ASSERT_EQ(0x53, sb[56]);                       /* s_magic 0xEF53, little-endian */
+    ASSERT_EQ(0xEF, sb[57]);
+    uint32_t compat = (uint32_t)sb[92] | (uint32_t)sb[93] << 8 | (uint32_t)sb[94] << 16 | (uint32_t)sb[95] << 24;
+    ASSERT_EQ(0u, compat & 0x4u);
+    hv_rmtree(base);
+}
+
 UTEST(ext4, extract_refuses_links_dirs_and_devices)
 {
     static HvConfig c;
