@@ -1,13 +1,13 @@
 # References and adopted practice
 
-## Revisions read (2026-12-12)
+## Reference revisions
 
 | Repository | Revision | Used as |
 |---|---|---|
 | artalis-io/hull | `origin/main` 8e0502bb. Toolchain, libhull and headers: tag v0.30.3 (Keel submodule `bedc7c63`, Keel v3.6.0) | Package and signature format, verifier, CLI app model, TypeScript, HTTP client, libhull, sh_json, utest.h, mbedTLS headers |
 | herdingsparks/hscli | `origin/main` aed8d16d | Primary CLI reference |
 | herdingsparks/hsctl | `origin/main` 8add22bb | Host lifecycle and operational tooling (with its pinned copy of herding-sparks `hs-privd`) |
-| artalis-io/keel | v3.6.0 `bedc7c63` (submodule) | Runner event loop, HTTP/1.1 over AF_UNIX, timers, thread pool |
+| artalis-io/keel | v3.6.9 `f3dc96c5` (runner submodule) | Runner event loop, HTTP/1.1 over AF_UNIX, timers, thread pool |
 
 ## Practices adopted
 
