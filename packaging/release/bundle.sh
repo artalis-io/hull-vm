@@ -96,6 +96,8 @@ case "$PLAT" in
         for f in hull-vm-vz hull-vm-sandbox; do install -m 0755 "$build/$f" "$b/bin/$f"; done
         codesign -d --entitlements - "$b/bin/hull-vm-vz" 2>/dev/null | grep -q com.apple.security.virtualization ||
             die "hull-vm-vz lacks the virtualization entitlement"
+        # Never the test build (runner/Makefile "test-helper"): its fault marker.
+        ! grep -aq 'hull-vm-vz-test-fault' "$b/bin/hull-vm-vz" || die "hull-vm-vz is the test build (HV_TEST_LATE_START)"
         for f in vmlinux rootfs.ext4 build-rootfs.ext4; do install -m 0444 "$IMG/$f" "$b/images/$f"; done
         mkdir -p "$b/e2fsprogs/sbin"
         ( cd "$E2FS" && shasum -a 256 -c --quiet SHA256SUMS ) || die "$E2FS does not match its SHA256SUMS"

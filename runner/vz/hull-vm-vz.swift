@@ -207,7 +207,10 @@ term.setEventHandler {
 term.resume()
 signal(SIGPIPE, SIG_IGN)
 
-vm.start { result in
+// What start's completion does. A test build (HV_TEST_LATE_START, runner/Makefile
+// "test-helper") runs it late, as a loaded host may: never in a release build,
+// which packaging/release/bundle.sh checks by the marker below.
+func started(_ result: Result<Void, Error>) {
     switch result {
     case .failure(let error): die("cannot start the VM: \(error)")
     case .success:
@@ -243,4 +246,11 @@ vm.start { result in
         log("started")
     }
 }
+#if HV_TEST_LATE_START
+let testFaultMarker = "hull-vm-vz-test-fault: start's completion runs 3 s late"
+log(testFaultMarker)
+vm.start { result in DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { started(result) } }
+#else
+vm.start { result in started(result) }
+#endif
 dispatchMain()

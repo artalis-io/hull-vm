@@ -277,6 +277,9 @@ elif [ "$TARGET" = macos-system ]; then
       ( cd /var/lib/hull-vm/images && shasum -a 256 vmlinux rootfs.ext4 build-rootfs.ext4 ) | sed 's/^/# /'; } >> "$LOG"
     trap '[ -n "$PLIST_CHANGED" ] && plist_env' EXIT
     up || exit 2
+    sec "the installed helper"
+    ! grep -aq 'hull-vm-vz-test-fault' "$L/hull-vm-vz" && ok "hull-vm-vz is a release build (no test fault)" \
+        || bad "hull-vm-vz is the test build (HV_TEST_LATE_START)"
 else
     # The work dir was prepared (SETUP_ONLY=1) on an aarch64 Linux host.
     [ -f "$W/trust.json" ] && [ -d "$W/pkg" ] && [ -d "$W/chg-a" ] || { echo "prepare $W with SETUP_ONLY=1 on aarch64 Linux first"; exit 2; }
@@ -298,6 +301,7 @@ CFG
       fi
       echo "# runner $(shasum -a 256 "$RUNNER" | cut -c1-64)"
       echo "# vz     $(shasum -a 256 "$VZ_HELPER" | cut -c1-64)"
+      grep -aq 'hull-vm-vz-test-fault' "$VZ_HELPER" && echo "# vz is the TEST build: start's completion runs 3 s late (HV_TEST_LATE_START)"
       echo "# cli    $(shasum -a 256 "$CLI" | cut -c1-64)"
       ( cd "$IMAGES" && shasum -a 256 vmlinux rootfs.ext4 build-rootfs.ext4 ) | sed 's/^/# /'; } >> "$LOG"
     trap 'runner_stop' EXIT
