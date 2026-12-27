@@ -1883,6 +1883,16 @@ static void job_vm_exit(pid_t pid, int status, void *ud)
     }
 }
 
+/* The step a job's guest reports it could not set up (guest/build/hull-vm-job.c),
+ * for the log. Guest data: only a known step is logged as itself. */
+static const char *setup_step(const char *s)
+{
+    static const char *const known[] = {"spec", "streams", "workspace", "copy", "fork", "wait"};
+    for (size_t i = 0; s && i < sizeof known / sizeof known[0]; i++)
+        if (!strcmp(s, known[i])) return known[i];
+    return "other";
+}
+
 /* What the guest reported in result.json, from the parse worker's summary
  * (never parsed as root). Returns the terminal state, or -1 if there is no
  * complete report. */
@@ -1930,6 +1940,8 @@ static int job_read_result(Job *j, HvVmRef vm, const char *scratch_dir)
         } else if (st && !strcmp(st, "failed")) {
             state = JS_ABORTED;
             snprintf(j->reason, sizeof j->reason, "guest_setup_failed");
+            hv_log("a job's guest could not set it up", "\"job\":\"%s\",\"step\":\"%s\"", j->id,
+                   setup_step(hv_json_str(doc, "step")));
         }
     }
     hv_err_clear(&e);
