@@ -1801,3 +1801,87 @@ same candidate, with its own suite, before the merge (`e0378d0`, on Mark's sign-
 | Installed CLI | `5a6193e4…` | `47d5a9ee…` |
 | KVM suite (every hook, development Hull v0.30.3 built on the host) | **109 passed, 0 failed**, 0 not applicable | **109 passed, 0 failed**, 0 not applicable |
 | Syscall denials since the install | journal 0, kernel 0 | journal 0, kernel 0 |
+
+## The build image is pinned and checked off the event loop (#55, `7069bee`)
+
+The runner hashed the 400 MB build image on the event loop before it served, only to advertise
+the digest. Restarts on a loaded Mac took 6–9 s, and over 30 s in the `c1f0cfa` run above.
+- **Pin:** the install writes `vm.build_rootfs_sha256` from the digests it already verified
+  (`SHA256SUMS` on Linux, `pinned.sha256` on macOS). `check-config` requires it in system mode
+  (`missing_pin`).
+- **Check:** the runner advertises the pin as soon as it serves. A worker verifies the installed
+  image at startup, and again before each job's VM is prepared (`image_pin.c`). It hashes again
+  only when the file's device, inode, size or mtime changes. A failed check reports
+  `jobs: false`, refuses new jobs and aborts the job (`image_mismatch` / `image_unreadable`)
+  until the runner restarts. Runs are unaffected.
+- **Not the ctime:** every backend places the image in a VM's root by a hard link, so each VM's
+  prepare and removal changes it. Not covered until the next start: a same-size rewrite in
+  place with its mtime set back, and a rewrite within one timestamp tick. Each needs root,
+  which can also rewrite the pin.
+- **Suite:** `e2e_kvm.sh` checks that a system install advertises the installed image's digest
+  as the pin (110 checks on KVM).
+
+Found by the `macos-system` runs (each result void; the runs below are on the fixed tree):
+- **At `21fba04`: 127 passed, 3 failed.** The runner log showed two `image_unreadable`
+  refusals, each about 3 s after a crash-recovery start, right after a VM's shutdown. The
+  check's identity included the ctime, which the VM root's hard link changes. Fixed in
+  `7069bee`: the identity is device, inode, size and mtime; a unit test links and unlinks the
+  image between checks and expects no second hash. (The 3 failed checks themselves were the
+  source build: `debugfs` could not find `/result.json` on the out drive. The guest powers off
+  without unmounting, and `debugfs` does not replay the ext4 journal. Reproduced in 2 of 40
+  builds on a dev runner; the fix, drives made without a journal, is #56.)
+- **At `7069bee`, first run: 127 passed, 3 failed.** The export-hold crash case's job ended
+  `aborted` / `guest_setup_failed` with no output. The VZ helper registered its guest → host
+  listeners only after `vm.start` completed, and a job's guest connects its streams once, so a
+  guest that connected first failed its setup (step `streams`). It predates #55: reproduced
+  every time on a dev runner with the registration 3 s late, gone with the listeners set
+  before start. The fix is #57. On Mark's decision the same tree was run again, below.
+
+`UP_WAIT` was left at its default (30 s) in both `7069bee` runs: every restart and crash case
+passed within it.
+
+### `macos-system` at `7069bee`
+
+The attested candidate (release run
+[51993939839](https://github.com/artalis-io/hull-vm/actions/runs/51993939839),
+`refs/heads/image-pin`), staged root-owned in `/Library/Hull-VM-Qual/7069bee` and checked there
+by full digest before `install.sh` ran. The suite and sample were a `git archive` of `7069bee`;
+the work directory was fresh, prepared from the same tree. Run with `RESTART=1 CRASH=1
+GUEST_EXIT=1 DUP_LABEL=1`. The second run used the same install and work directory (the
+installed runner, helper and wrapper checked equal to the bundle before it); the first run's
+log is kept.
+
+| | control-mac (arm64, macOS 26.6.2) |
+|---|---|
+| Version | `0.5.0-dev.7069bee` |
+| Bundle | `dcc3d2f2dae99fc7fb3cc6da2c3902d1a65766bcaf0321f7160eb218602a30ff` |
+| `install.sh` | `f5d17641…` |
+| `hull-vm-runner` | `7f6f9438…` |
+| `hull-vm-vz` | `c8a664e1…` |
+| `hull-vm-sandbox` | `79b59010…` |
+| `hull`, `mke2fs`, `debugfs` | `e955b5a9…`, `17736186…`, `713851c5…` |
+| CLI | `7382f625…` |
+| Confinement probe | `4b8123b2…` |
+| Images | `vmlinux` `b634dace…`, `rootfs.ext4` `0b8565c0…`, `build-rootfs.ext4` `8b1f1c38…` (the pin) |
+| Suite, first run | 127 passed, 3 failed (the VZ listener race, above), 3 not applicable |
+| Suite, second run | **130 passed, 0 failed**, 3 not applicable (Linux cgroups, the jailer's cgroup removal, systemd `KillMode`) |
+
+### Linux KVM
+
+[Run 52022401207](https://github.com/artalis-io/hull-vm/actions/runs/52022401207) qualified the
+same candidate, with its own suite, before the merge (`a02ad7f`, on Mark's sign-off).
+
+| | x86-64 (core-1) | ARM64 (spark-3eb0) |
+|---|---|---|
+| Version | `0.5.0-dev.7069bee` | `0.5.0-dev.7069bee` |
+| Attestation | `release.yml`, `refs/heads/image-pin` | `release.yml`, `refs/heads/image-pin` |
+| Bundle | `1994b2dd2689a3b6d99ab39a411d6a774a8cd8ba4e186c6cb5f4ad8a813a8040` | `d1b0b87949eb7d19cca69e678eaa7f725da3775c1f4fa92c4472c5a50d4323fd` |
+| `install.sh`, `SHA256SUMS` | `f5d17641…`, `1cb91679…` | `f5d17641…`, `1cb91679…` |
+| Installed files = bundle | 11 of 11 | 11 of 11 |
+| Installed runner | `1aec7ffa…` | `e81904f4…` |
+| Installed CLI | `5a6193e4…` | `47d5a9ee…` |
+| KVM suite (every hook, development Hull v0.30.3 built on the host) | **110 passed, 0 failed**, 0 not applicable | **110 passed, 0 failed**, 0 not applicable |
+| Syscall denials since the install | journal 0, kernel 0 | journal 0, kernel 0 |
+
+The `21fba04` candidate (release run 51942276449) had also passed kvm-qual (run 51980542997,
+110/0 on both hosts); `7069bee` voids it.
