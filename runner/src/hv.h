@@ -72,6 +72,7 @@ void *hv_xrealloc(void *p, size_t n, size_t size);
 int  hv_hex(const uint8_t *in, size_t n, char *out);       /* out >= 2n+1 */
 void hv_random_id(const char *prefix, char *out, size_t n);/* prefix + 12 hex */
 int  hv_sha256_file(const char *path, char out_hex[65], uint64_t *size_out);
+int  hv_sha256_fd(int fd, char out_hex[65], uint64_t *size_out);
 int  hv_sha256_buf(const void *d, size_t n, char out_hex[65]);
 int  hv_mkdirs(const char *path, mode_t mode);
 int  hv_rmtree(const char *path);                    /* restores write bits first */
@@ -161,6 +162,10 @@ typedef struct {
     struct {
         char backend[32], firecracker[512], jailer[512], vz[512], kernel[512], rootfs[512],
              build_rootfs[512], isolation[16], jail_base[512], mkfs[512], debugfs[512];
+        /* vm.build_rootfs_sha256: the build image's pinned digest (lowercase
+         * hex), required in system mode. Verified off the event loop before
+         * any job's VM is prepared (image_pin.c). */
+        char build_rootfs_sha256[65];
         /* vm.sandbox (macOS): the exec wrapper, the per-VM roots, the pool of
          * role accounts (one per concurrent VM). */
         char sandbox_wrapper[512], sandbox_base[512];
@@ -710,6 +715,14 @@ int  hv_manager_vms_total(HvManager *m);     /* live VMs: runs, builds and jobs 
 
 /* hull-vm-jobs/1 (jobs.c): capability discovery, operation records, inputs,
  * jobs. */
+/* image_pin.c: an image checked against its pinned digest. Thread-safe; a
+ * check may hash the whole file, so it runs on a worker, never the loop. */
+typedef struct HvImagePin HvImagePin;
+HvImagePin *hv_image_pin_new(const char *path, const char *want_sha256);  /* "" = unpinned */
+void hv_image_pin_free(HvImagePin *p);
+int  hv_image_pin_check(HvImagePin *p, char got[65], HvErr *e);
+unsigned hv_image_pin_hashes(HvImagePin *p);  /* how many times it hashed (tests) */
+
 void hv_jobs_init(HvManager *m);
 void hv_jobs_reap(void);                      /* startup, before the purge and the sweep */
 int  hv_jobs_recover(int *jobs_ended);        /* before the API serves; operations failed */

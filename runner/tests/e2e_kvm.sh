@@ -600,6 +600,12 @@ caps=$(japix http://x/v1/jobs/capabilities)
         && [ "$(echo "$caps" | jq -r '.profiles[0].image.sha256 | length')" = 64 ] \
         && [ "$(echo "$caps" | jq -r .limits.mem_mib.enforcement)" = host ] \
         && ok "jobs: capabilities: jobs in a guest VM, the build image named by digest, guest RAM host-enforced" || bad "jobs: capabilities" "$caps"
+    # System installs pin the build image (vm.build_rootfs_sha256): the
+    # advertised digest is the pin, and it is the installed image's.
+    if [ "$TARGET" = linux-system ] || [ "$TARGET" = macos-system ]; then
+        [ "$(echo "$caps" | jq -r '.profiles[0].image.sha256')" = "$(sha256_of /var/lib/hull-vm/images/build-rootfs.ext4)" ] \
+            && ok "jobs: the advertised build image digest is the pin, the installed image's" || bad "jobs: image pin" "$(echo "$caps" | jq -c '.profiles[0].image')"
+    fi
     L='{"wall_ms":300000}'
     JIN=$(jin "kvm-job-input-$QOP" "$L")
     [ -n "$JIN" ] && ok "jobs: input staged as the caller ($JIN)" || bad "jobs: input"

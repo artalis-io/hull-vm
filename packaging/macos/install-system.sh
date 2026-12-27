@@ -165,6 +165,7 @@ cat > /etc/hull-vm/runner.json <<EOF
     "kernel": "/private/var/lib/hull-vm/images/vmlinux",
     "rootfs": "/private/var/lib/hull-vm/images/rootfs.ext4",
     "build_rootfs": "/private/var/lib/hull-vm/images/build-rootfs.ext4",
+    "build_rootfs_sha256": "$(pinned build-rootfs.ext4)",
     "vz": { "binary": "$LIB/hull-vm-vz" },
     "sandbox": { "binary": "$LIB/hull-vm-sandbox", "base": "/private/var/lib/hull-vm/sandbox",
                  "uid_base": $POOL_UID, "uid_count": $POOL_COUNT }

@@ -8,7 +8,7 @@
  *     "trust_file", "policy_file", "hull", "hull_sha256", "helper_user",
  *     "vm": { "backend": "firecracker" | "vz" | "process",
  *             "isolation": "jailer" | "sandbox" | "none",
- *             "kernel", "rootfs", "build_rootfs", "vcpus", "mem_mib", "build_vcpus",
+ *             "kernel", "rootfs", "build_rootfs", "build_rootfs_sha256", "vcpus", "mem_mib", "build_vcpus",
  *             "build_mem_mib", "data_mib", "boot_timeout_s", "build_timeout_s",
  *             "stop_grace_s", "max_log_mib",
  *             "firecracker": { "binary" },
@@ -45,6 +45,15 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+
+/* A SHA-256 as the runner prints it: 64 lowercase hex digits. */
+static int is_sha256_hex(const char *s)
+{
+    if (strlen(s) != 64) return 0;
+    for (int i = 0; i < 64; i++)
+        if (!((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'a' && s[i] <= 'f'))) return 0;
+    return 1;
+}
 
 #define CPY(dst, src) snprintf((dst), sizeof(dst), "%s", (src))
 
@@ -246,7 +255,7 @@ int hv_config_load(HvConfig *c, const char *path, HvErr *e)
     static const char *const top[] = {"mode", "state_dir", "socket", "socket_group", "trust_file",
         "policy_file", "hull", "hull_sha256", "helper_user", "vm", "broker", "limits", NULL};
     static const char *const vmk[] = {"backend", "firecracker", "jailer", "ext4", "vz", "sandbox", "kernel",
-        "rootfs", "build_rootfs", "isolation", "max_log_mib", "vcpus", "mem_mib", "build_vcpus",
+        "rootfs", "build_rootfs", "build_rootfs_sha256", "isolation", "max_log_mib", "vcpus", "mem_mib", "build_vcpus",
         "build_mem_mib", "data_mib", "boot_timeout_s", "build_timeout_s", "stop_grace_s",
         /* deprecated flat keys, still read */
         "jail_base", "jail_uid_base", "jail_uid_count", "cgroups", "mem_overhead_mib", "pids_max",
@@ -280,6 +289,7 @@ int hv_config_load(HvConfig *c, const char *path, HvErr *e)
             get_str(vm, "kernel", c->vm.kernel, sizeof c->vm.kernel, e) ||
             get_str(vm, "rootfs", c->vm.rootfs, sizeof c->vm.rootfs, e) ||
             get_str(vm, "build_rootfs", c->vm.build_rootfs, sizeof c->vm.build_rootfs, e) ||
+            get_str(vm, "build_rootfs_sha256", c->vm.build_rootfs_sha256, sizeof c->vm.build_rootfs_sha256, e) ||
             get_str(vm, "isolation", c->vm.isolation, sizeof c->vm.isolation, e) ||
             get_int(vm, "vcpus", &c->vm.vcpus, 1, 32, e) ||
             get_int(vm, "mem_mib", &c->vm.mem_mib, 128, 65536, e) ||
@@ -291,6 +301,10 @@ int hv_config_load(HvConfig *c, const char *path, HvErr *e)
             get_int(vm, "stop_grace_s", &c->vm.stop_grace_s, 1, 120, e) ||
             get_int(vm, "max_log_mib", &c->vm.max_log_mib, 1, 1024, e))
             goto out;
+        if (c->vm.build_rootfs_sha256[0] && !is_sha256_hex(c->vm.build_rootfs_sha256)) {
+            hv_err_set(e, HV_USAGE, "bad_value", "vm.build_rootfs_sha256 must be 64 lowercase hex digits");
+            goto out;
+        }
         /* Each backend, confinement and disk format has its own object
          * (docs/runbook.md "Configuration"). The flat keys of earlier releases
          * are still read, and named in a startup warning. */
@@ -521,6 +535,13 @@ int hv_config_preflight(HvConfig *c, HvErr *e)
             hv_err_set(e, HV_DEPENDENCY, "missing_dependency", "not found: %s", need[i]);
             return -1;
         }
+    }
+    /* Root boots the build image for every job: system mode needs its pin
+     * (the installer writes it), so what a job boots is the image the
+     * install verified (image_pin.c). */
+    if (c->system && vmb && !c->vm.build_rootfs_sha256[0]) {
+        hv_err_set(e, HV_USAGE, "missing_pin", "system mode needs vm.build_rootfs_sha256 (reinstall to write it)");
+        return -1;
     }
     /* A root dev runner whose VMs run as their own accounts (jailer, sandbox)
      * reads guest output as those accounts, as system mode does: they must
