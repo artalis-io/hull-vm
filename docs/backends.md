@@ -81,7 +81,9 @@ The `sandbox` provider (macOS):
    - host-initiated streams send `CONNECT <port>\n` and get `OK <n>\n` back;
    - guest-initiated streams arrive on `<uds>_<port>`.
 
-   Run identity is that endpoint. Other options: macOS Virtualization.framework
+   Run identity is that endpoint. A backend listens for guest-initiated streams before the
+   guest starts: a job's init connects its stdout and stderr once, as soon as it boots, and a
+   refused connection fails the job's setup (step `streams`). Other options: macOS Virtualization.framework
    `VZVirtioSocketDevice` (listener / connect APIs), and Hyper-V sockets (hvsock, `AF_HYPERV`
    with service GUIDs) on Windows.
 2. **Guest image format.** ext4 images from `mkfs.ext4 -d`, each labelled with its role
