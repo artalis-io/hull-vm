@@ -7,8 +7,8 @@
 #                   `hull verify-release` checks against Hull's release key
 #   make clean
 #
-# Pins: HULL_VERSION (repo root), Keel = the vendor/keel submodule (the commit
-# that Hull's release builds with), mbedTLS headers = third_party/hull/mbedtls
+# Pins: HULL_VERSION (repo root), Keel = the vendor/keel submodule,
+# mbedTLS headers = third_party/hull/mbedtls
 # (from the same Hull tag; the mbedTLS objects themselves are inside libhull.a).
 
 HULL       ?= hull
@@ -128,7 +128,13 @@ $(GLUE): $(KEEL)/integrations/tls/mbedtls/tls_mbedtls.c | $(BUILD)
 	  -Ithird_party/hull/mbedtls/include -Ithird_party/hull/mbedtls \
 	  -DMBEDTLS_CONFIG_FILE='"hull_config.h"' -c -o $@ $<
 
-$(LIBKEEL):
+# Recheck Keel's own dependencies after a submodule update, even when an
+# archive already exists. Recompile consumers when the Keel version changes.
+$(OBJS) $(GLUE): $(KEEL)/VERSION
+.PHONY: check-keel
+check-keel:
+
+$(LIBKEEL): check-keel
 	$(MAKE) -C $(KEEL) libkeel.a KEEL_EXTRA_CFLAGS="$(PREFIX_MAP) $(HARDEN)"
 
 $(BUILD):

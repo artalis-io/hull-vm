@@ -59,7 +59,7 @@ The runner is instead native C on the same substrate Hull is built from, with pr
   - **extract (milestone 1):** build-guest output is read by `debugfs` running as the build's own jail uid (never root, never the shared helper uid), then staged by the stage worker as that uid. A sealed libhull extract worker is planned to replace `debugfs`.
 - **Signature verification:** stays `hull verify` (Hull's own tool VM, itself sandboxed), run as the helper uid. Hull's signature code is not a stable libhull ABI (`embed.h` exposes only sha256), so linking `signature.c` internals would be fragile.
 
-Build: link `libhull.a` and `libkeel.a` from the pinned Hull release, whose archives are signed in `hull.sha256` (docs/libhull_flavor.md), plus libm and pthread. Static on Linux. The same code carries to arm64 and macOS later, since Keel and libhull support darwin. Windows needs Keel's IOCP backend, plus a different VMM backend anyway.
+Build: verify `libhull.a` against the pinned Hull release’s signed `hull.sha256`. Build `libkeel.a` and the mbedTLS adapter from the runner’s Keel submodule and link them with libhull, libm and pthread. Static on Linux. The same code carries to arm64 and macOS later, since Keel and libhull support darwin. Windows needs Keel's IOCP backend, plus a different VMM backend anyway.
 
 Considered and set aside:
 - **Go:** simpler socket work, but outside the Hull and Keel stack.
@@ -380,7 +380,7 @@ start:
 ```
 cli/                 hull-vm CLI (TypeScript Hull app): app.ts, lib/, commands/, tests/
 runner/              hull-vm-runner (C11, Keel + libhull): src/*.c, tests/ (utest + e2e scripts)
-  vendor/keel/       Keel v3.6.0 (submodule, the commit Hull v0.30.3 builds with)
+  vendor/keel/       Keel v3.6.9 (runner submodule)
   third_party/hull/  embed.h, sh_json.h, sh_arena.h, mbedTLS headers (Hull v0.30.3)
 guest/init/          hull-vm-init.c (guest PID 1, static)
 guest/build/         hull-vm-build.c (the build steps; compiled into the init)
