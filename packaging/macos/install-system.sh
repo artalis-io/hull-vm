@@ -195,7 +195,9 @@ fi
 ! grep -rqs "$OLD_LIB" "$PLIST" /etc/hull-vm || die "$PLIST or /etc/hull-vm still refers to $OLD_LIB"
 [ ! -e "$OLD_LIB" ] || die "$OLD_LIB is still there"
 launchctl bootstrap system "$PLIST"
-for _ in $(seq 1 50); do [ -S /private/var/lib/hull-vm/run/runner.sock ] && break; sleep 0.2; done
+# Up to 60 s: on a loaded Mac (load average about 140) the runner took over
+# 10 s to listen after launchd started it.
+for _ in $(seq 1 300); do [ -S /private/var/lib/hull-vm/run/runner.sock ] && break; sleep 0.2; done
 launchctl print "system/$LABEL" | grep -E '^\s*(state|pid|last exit code) =' || true
 tail -3 /var/log/hull-vm/runner.log 2>/dev/null || true
 [ -S /private/var/lib/hull-vm/run/runner.sock ] || die "the runner did not start: see /var/log/hull-vm/runner.log"
