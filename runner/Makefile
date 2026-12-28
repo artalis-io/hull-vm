@@ -99,6 +99,14 @@ all: $(BUILD)/hull-vm-vz $(BUILD)/hull-vm-sandbox $(BUILD)/hull-vm-confine-probe
 $(BUILD)/hull-vm-vz: vz/hull-vm-vz.swift vz/vz.entitlements | $(BUILD)
 	swiftc -O -swift-version 5 -target arm64-apple-macos$(MACOSX_DEPLOYMENT_TARGET) -o $@ vz/hull-vm-vz.swift
 	codesign -s - --force --pagesize 16384 --entitlements vz/vz.entitlements $@
+# A test build of the helper, never packaged: start's completion runs 3 s late
+# (HV_TEST_LATE_START), as on a loaded host. Same name, its own directory, so the
+# suites' process checks still match it: VZ_HELPER=$(BUILD)/test/hull-vm-vz.
+test-helper: $(BUILD)/test/hull-vm-vz
+$(BUILD)/test/hull-vm-vz: vz/hull-vm-vz.swift vz/vz.entitlements | $(BUILD)
+	mkdir -p $(BUILD)/test
+	swiftc -O -swift-version 5 -D HV_TEST_LATE_START -target arm64-apple-macos$(MACOSX_DEPLOYMENT_TARGET) -o $@ vz/hull-vm-vz.swift
+	codesign -s - --force --pagesize 16384 --entitlements vz/vz.entitlements $@
 # The "sandbox" confinement provider's exec wrapper (confine.c): run by the
 # root runner, it drops to the VM's pool account and applies the profile.
 # Compiled to an object in $(BUILD) first: a one-step compile and link records
@@ -166,7 +174,7 @@ $(BUILD)/test_%: tests/test_%.c $(LIB_OBJS) $(GLUE) $(LIBHULL) $(LIBKEEL)
 clean:
 	rm -rf build/$(PLATFORM)
 
-.PHONY: all deps test clean
+.PHONY: all deps test clean test-helper
 
 # ── sanitizers and fuzzing ────────────────────────────────────────────────
 # make asan     the runner + tests with ASan/UBSan (build/<platform>-asan)

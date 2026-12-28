@@ -207,16 +207,23 @@ term.setEventHandler {
 term.resume()
 signal(SIGPIPE, SIG_IGN)
 
-vm.start { result in
+// guest -> host listeners before the VM starts: the guest may connect as soon
+// as it boots (a job's init connects its streams once, at once), before
+// start's completion runs. A late listener refuses that connection.
+guard let dev = vm.socketDevices.first as? VZVirtioSocketDevice else { die("no socket device") }
+for p in cfg.listen {
+    let l = VZVirtioSocketListener()
+    l.delegate = delegate
+    dev.setSocketListener(l, forPort: p)
+}
+
+// What start's completion does. A test build (HV_TEST_LATE_START, runner/Makefile
+// "test-helper") runs it late, as a loaded host may: never in a release build,
+// which packaging/release/bundle.sh checks by the marker below.
+func started(_ result: Result<Void, Error>) {
     switch result {
     case .failure(let error): die("cannot start the VM: \(error)")
     case .success:
-        guard let dev = vm.socketDevices.first as? VZVirtioSocketDevice else { die("no socket device") }
-        for p in cfg.listen {
-            let l = VZVirtioSocketListener()
-            l.delegate = delegate
-            dev.setSocketListener(l, forPort: p)
-        }
         // host -> guest: accept on uds, "CONNECT <port>" -> the guest's port.
         let lfd = unixListen(cfg.uds)
         Thread.detachNewThread {
@@ -243,4 +250,11 @@ vm.start { result in
         log("started")
     }
 }
+#if HV_TEST_LATE_START
+let testFaultMarker = "hull-vm-vz-test-fault: start's completion runs 3 s late"
+log(testFaultMarker)
+vm.start { result in DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) { started(result) } }
+#else
+vm.start { result in started(result) }
+#endif
 dispatchMain()
