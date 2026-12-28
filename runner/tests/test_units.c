@@ -820,6 +820,39 @@ UTEST(jobs, guest_spec_parses_only_the_profile_table)
     EXPECT_EQ(-1, hvj_parse(NULL, &s));
 }
 
+static int dial_refused(int port) { (void)port; errno = ECONNREFUSED; return -1; }
+static int dial_ok(int port) { (void)port; return 7; }
+
+/* Step "streams" says which stream did not connect, its errno and connect time. */
+UTEST(jobs, guest_streams_failure_names_the_stream)
+{
+    HvjStream o = hvj_open(dial_refused, HVJ_STDOUT_PORT), e = hvj_open(dial_ok, HVJ_STDERR_PORT);
+    EXPECT_EQ(-1, o.fd);
+    EXPECT_EQ(ECONNREFUSED, o.err);
+    EXPECT_TRUE(o.ms >= 0);
+    EXPECT_EQ(7, e.fd);
+    EXPECT_EQ(0, e.err);
+    char dir[] = "/tmp/hv-jobstreams-XXXXXX";
+    ASSERT_TRUE(mkdtemp(dir) != NULL);
+    o.ms = 2001;
+    e.ms = 3;
+    EXPECT_EQ(1, hvj_failed_streams(dir, &o, &e));
+    char path[200], buf[400] = {0};
+    snprintf(path, sizeof path, "%s/result.json", dir);
+    FILE *f = fopen(path, "r");
+    ASSERT_TRUE(f != NULL);
+    size_t n = fread(buf, 1, sizeof buf - 1, f);
+    fclose(f);
+    buf[n] = 0;
+    char want[300];
+    snprintf(want, sizeof want,
+             "{\"status\":\"failed\",\"step\":\"streams\",\"stream\":\"stdout\",\"errno_stdout\":%d,"
+             "\"errno_stderr\":0,\"connect_ms_stdout\":2001,\"connect_ms_stderr\":3}\n", ECONNREFUSED);
+    EXPECT_STREQ(want, buf);
+    unlink(path);
+    rmdir(dir);
+}
+
 /* ── job output spools (spool.c) ── */
 
 static int spool_client(const char *path)

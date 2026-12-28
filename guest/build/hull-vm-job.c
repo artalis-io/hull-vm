@@ -24,6 +24,9 @@
  *   {"status":"exited","exit_code":N}
  *   {"status":"signalled","signal":N}
  *   {"status":"failed","step":"<what could not be set up>"}
+ *   {"status":"failed","step":"streams","stream":"stdout"|"stderr"|"both",
+ *    "errno_stdout":N,"errno_stderr":N,"connect_ms_stdout":N,"connect_ms_stderr":N}
+ *     (each stream's connect: errno 0 if it connected, and how long it took)
  *
  * Like hull-vm-build.c, it is C compiled into the guest init (the image has
  * no shell) and built standalone for the runner's test-only process backend
@@ -39,6 +42,7 @@
 #include "hull-vm-build.c"
 
 #include <signal.h>
+#include <time.h>
 
 #define HVJ_VALUE_MAX 32
 #define HVJ_STDOUT_PORT 1101               /* guest contract: docs/architecture.md */
@@ -128,12 +132,58 @@ static int hvj_failed(const char *out, const char *step)
     return 1;
 }
 
+/* One guest-initiated stream as its connect left it: the descriptor (-1 if it
+ * did not connect), the errno of the failure (0 if it connected) and how long
+ * the connect took. Each stream is connected once, with no retry. */
+typedef struct {
+    int fd;
+    int err;
+    long ms;
+} HvjStream;
+
+/* Connects one stream with dial(port), timing it. */
+static HvjStream hvj_open(int (*dial)(int), int port)
+{
+    struct timespec t0, t1;
+    HvjStream s;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    errno = 0;
+    s.fd = dial(port);
+    s.err = s.fd < 0 ? (errno ? errno : EIO) : 0;
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    s.ms = (long)(t1.tv_sec - t0.tv_sec) * 1000 + (long)(t1.tv_nsec - t0.tv_nsec) / 1000000;
+    return s;
+}
+
+/* step "streams", saying which stream did not connect, why and after how long
+ * (on the console too: the result is read only after the VM exits). */
+static int hvj_failed_streams(const char *out, const HvjStream *o, const HvjStream *e)
+{
+    const HvjStream *s[2] = {o, e};
+    static const char *const name[2] = {"stdout", "stderr"};
+    static const int port[2] = {HVJ_STDOUT_PORT, HVJ_STDERR_PORT};
+    for (int k = 0; k < 2; k++)
+        if (s[k]->fd < 0)
+            printf("hull-vm-job: stream %s (port %d) did not connect after %ld ms: %s (errno %d)\n", name[k],
+                   port[k], s[k]->ms, strerror(s[k]->err), s[k]->err);
+    char j[320];
+    snprintf(j, sizeof j,
+             "{\"status\":\"failed\",\"step\":\"streams\",\"stream\":\"%s\",\"errno_stdout\":%d,"
+             "\"errno_stderr\":%d,\"connect_ms_stdout\":%ld,\"connect_ms_stderr\":%ld}\n",
+             o->fd < 0 && e->fd < 0 ? "both" : o->fd < 0 ? "stdout" : "stderr", o->err, e->err, o->ms, e->ms);
+    printf("hull-vm-job: failed (streams)\n");
+    fflush(stdout);
+    hvj_result(out, j);
+    return 1;
+}
+
 /* Runs the job with its stdout on out_fd and its stderr on err_fd (the two
  * streams; the caller has connected them, or -1 if it could not). Both are
  * closed here once the program has them, so the host sees EOF when the
  * program and everything it started are gone. */
-static int hv_job_steps(const char *cmdline, int out_fd, int err_fd)
+static int hv_job_steps(const char *cmdline, HvjStream so, HvjStream se)
 {
+    int out_fd = so.fd, err_fd = se.fd;
     const char *src = getenv("SRC"), *out = getenv("OUT"), *hull = getenv("HULL"), *home = getenv("HOME");
     if (!src || !out || !hull || !home) {
         printf("hull-vm-job: SRC, OUT, HULL and HOME must be set\n");
@@ -141,7 +191,7 @@ static int hv_job_steps(const char *cmdline, int out_fd, int err_fd)
     }
     HvJobSpec s;
     if (hvj_parse(cmdline, &s) != 0) return hvj_failed(out, "spec");
-    if (out_fd < 0 || err_fd < 0) return hvj_failed(out, "streams");
+    if (out_fd < 0 || err_fd < 0) return hvj_failed_streams(out, &so, &se);
     char work[HVB_PATH];
     if (snprintf(work, sizeof work, "%s/work", out) >= (int)sizeof work) return hvj_failed(out, "workspace");
     umask(022);
@@ -211,18 +261,26 @@ static int hvj_connect(const char *dir, unsigned port)
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
     if (fd < 0) return -1;
     if (connect(fd, (struct sockaddr *)&a, sizeof a) != 0) {
+        int err = errno;
         close(fd);
+        errno = err;
         return -1;
     }
     (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
     return fd;
 }
 
+static const char *g_streams_dir;
+static int hvj_dial(int port)
+{
+    return hvj_connect(g_streams_dir, (unsigned)port);
+}
+
 int main(void)
 {
     (void)hv_build_steps;              /* compiled in with the shared helpers */
-    const char *dir = getenv("HV_JOB_STREAMS");
-    int o = hvj_connect(dir, HVJ_STDOUT_PORT), e = hvj_connect(dir, HVJ_STDERR_PORT);
+    g_streams_dir = getenv("HV_JOB_STREAMS");
+    HvjStream o = hvj_open(hvj_dial, HVJ_STDOUT_PORT), e = hvj_open(hvj_dial, HVJ_STDERR_PORT);
     return hv_job_steps(getenv("HV_JOB_ARGS"), o, e);
 }
 #endif
