@@ -1316,6 +1316,7 @@ static void ev_wake(Job *j)
         EvWaiter *w = j->waiters;
         j->waiters = w->next;
         J.waiters--;
+        hv_log("DIAG events waiter answered", "\"job\":\"%s\",\"why\":\"wake\",\"reply\":\"%p\"", j->id, (void *)w->r);
         HvErr e = {0};
         char *b = events_json(j, w->after, &e);
         if (b) hv_reply_finish(w->r, 200, b);
@@ -1373,6 +1374,7 @@ static void ev_service(void)
             }
             *pp = w->next;
             J.waiters--;
+            hv_log("DIAG events waiter answered", "\"job\":\"%s\",\"why\":\"deadline\",\"reply\":\"%p\"", j->id, (void *)w->r);
             HvErr e = {0};
             char *b = events_json(j, w->after, &e);
             if (b) hv_reply_finish(w->r, 200, b);
@@ -1711,6 +1713,9 @@ static void job_prepare_work(void *ud)
  * restart before J5 ends the job with it too. Later ones change nothing. */
 static void job_stop(Job *j, int state, const char *reason)
 {
+    hv_log("DIAG job stop", "\"job\":\"%s\",\"state\":\"%s\",\"reason\":\"%s\",\"current\":\"%s\",\"forced\":%d,"
+           "\"vm_started\":%d,\"vm_exited\":%d,\"working\":%d",
+           j->id, JS_NAME[state], reason, JS_NAME[j->state], j->forced, j->vm_started, j->vm_exited, j->working);
     if (JS_TERMINAL(j->state)) return;
     if (j->forced < 0) {
         j->forced = state;
@@ -1753,6 +1758,7 @@ static int job_streams(Job *j)
             hv_err_set(&j->err, HV_FAILED, "transport", "cannot set up the job's %s", STREAM_NAME[k]);
             return -1;
         }
+        hv_spool_diag_tag(j->sp[k], j->id, STREAM_NAME[k]);   /* DIAGNOSTIC (Stage 1) */
     }
     return 0;
 }
@@ -1808,6 +1814,13 @@ static void job_start(void *ud)
     hv_json_init(&x);
     if (hv_priv_record(j->vm, &x.w) == 0) j->vm_record = hv_json_take(&x);
     else hv_json_free(&x);
+    {   /* DIAGNOSTIC (Stage 1): the VMM, its slot and what the backend persists (root, uid, pid). */
+        char tab[80];
+        hv_manager_slots_diag(J.m, tab, sizeof tab);
+        hv_log("DIAG job vm started", "\"job\":\"%s\",\"slot\":%d,\"slots\":\"%s\",\"vm_pid\":%d", j->id, j->slot, tab,
+               (int)j->vm_pid);
+        if (j->vm_record) hv_log("DIAG job vm record", "\"job\":\"%s\",\"record\":%s", j->id, j->vm_record);
+    }
     j->state = JS_RUNNING;                 /* J4 */
     j->started_at = hv_wall();
     job_write(j);
@@ -1815,6 +1828,7 @@ static void job_start(void *ud)
     j->flush_timer = kl_timer_add(hv_manager_ev(J.m), EVENT_FLUSH_MS, job_flush_tick, j);
     hv_logsink_attach(j->sink, cfd);
     hv_children_watch(j->vm_pid, job_vm_exit, j);
+    for (int k = 0; k < 2; k++) hv_spool_debug(j->sp[k], j->id, "vm_started");
     j->timer = kl_timer_add(hv_manager_ev(J.m), (uint64_t)j->lim[HV_LIM_WALL_MS], job_timeout, j);
 }
 
@@ -1868,6 +1882,11 @@ static void job_vm_exit(pid_t pid, int status, void *ud)
     (void)status;
     Job *j = ud;
     j->vm_exited = 1;
+    hv_log("DIAG job vm exited", "\"job\":\"%s\",\"vm_pid\":%d,\"exited\":%d,\"code\":%d,\"signalled\":%d,\"sig\":%d,"
+           "\"forced\":%d",
+           j->id, (int)pid, WIFEXITED(status) ? 1 : 0, WIFEXITED(status) ? WEXITSTATUS(status) : -1,
+           WIFSIGNALED(status) ? 1 : 0, WIFSIGNALED(status) ? WTERMSIG(status) : -1, j->forced);
+    for (int k = 0; k < 2; k++) hv_spool_debug(j->sp[k], j->id, "vm_exit");
     hv_priv_exited(j->vm);
     hv_logsink_close(j->sink);
     if (j->timer >= 0) kl_timer_cancel(hv_manager_ev(J.m), j->timer);
@@ -2145,6 +2164,45 @@ static void job_reclaim_done(void *ud)
 }
 
 /* J5: the outcome, recorded; then the VM, its slot and its drives go. */
+/* DIAGNOSTIC (Stage 1): the long-polls a job holds. */
+static int diag_waiters(const Job *j)
+{
+    int n = 0;
+    for (const EvWaiter *w = j->waiters; w; w = w->next) n++;
+    return n;
+}
+
+/* DIAGNOSTIC (Stage 1): a job whose guest could not set it up keeps the last
+ * 256 KiB of its console (the guest's console and the VMM helper's own
+ * diagnostics, which share it) in <state>/diag/<job>-console.log, root 0600
+ * in a root 0700 directory, before cleanup removes the job's files. Raw bytes,
+ * copied, never parsed. The VM itself is not kept. */
+static void diag_keep_console(const Job *j)
+{
+    enum { KEEP = 256 * 1024 };
+    char src[800], dir[600], dst[700];
+    snprintf(src, sizeof src, "%s/console.log", j->dir);
+    snprintf(dir, sizeof dir, "%s/diag", J.c->state_dir);
+    if (snprintf(dst, sizeof dst, "%s/%s-console.log", dir, j->id) >= (int)sizeof dst) return;
+    int fd = open(src, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
+    struct stat st;
+    if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        hv_log("DIAG console not kept", "\"job\":\"%s\",\"errno\":%d", j->id, errno);
+        if (fd >= 0) close(fd);
+        return;
+    }
+    off_t from = st.st_size > KEEP ? st.st_size - KEEP : 0;
+    char *buf = malloc(KEEP);
+    ssize_t n = buf ? pread(fd, buf, KEEP, from) : -1;
+    close(fd);
+    if (n < 0 || hv_mkdirs(dir, 0700) != 0 || chmod(dir, 0700) != 0 || hv_write_file(dst, buf, (size_t)n, 0600) != 0)
+        hv_log("DIAG console not kept", "\"job\":\"%s\",\"errno\":%d", j->id, errno);
+    else
+        hv_log("DIAG console kept", "\"job\":\"%s\",\"bytes\":%lld,\"of\":%lld,\"path\":\"%s\"", j->id, (long long)n,
+               (long long)st.st_size, dst);
+    free(buf);
+}
+
 static void job_finish(Job *j, int state, const char *reason)
 {
     if (JS_TERMINAL(j->state)) return;
@@ -2165,9 +2223,20 @@ static void job_finish(Job *j, int state, const char *reason)
     j->timer = -1;
     job_write(j);
     job_end_events(j);                     /* after J5: the end event reports it */
+    if (!strcmp(j->reason, "guest_setup_failed")) diag_keep_console(j);   /* DIAGNOSTIC (Stage 1) */
+    hv_log("DIAG job finish", "\"job\":\"%s\",\"state\":\"%s\",\"reason\":\"%s\",\"vm_started\":%d,\"vm_exited\":%d,"
+           "\"slot\":%d,\"fenced\":%d,\"waiters\":%d",
+           j->id, JS_NAME[state], j->reason, j->vm_started, j->vm_exited, j->slot, j->fenced, diag_waiters(j));
     if (j->vm_started) hv_priv_remove(j->vm);
+    hv_log("DIAG job vm removed", "\"job\":\"%s\",\"was_started\":%d", j->id, j->vm_started);
     j->vm_started = 0;
     if (j->slot >= 0 && !j->fenced) hv_manager_slot_free(J.m, j->slot);
+    {
+        char tab[80];
+        hv_manager_slots_diag(J.m, tab, sizeof tab);
+        hv_log("DIAG job slot released", "\"job\":\"%s\",\"slot\":%d,\"fenced\":%d,\"slots\":\"%s\"", j->id, j->slot,
+               j->fenced, tab);
+    }
     if (!j->fenced) j->slot = -1;
     if (j->sink) {
         hv_logsink_free(j->sink);
@@ -2219,6 +2288,8 @@ static char *job_cleanup_receipt(Job *j, const char *why, int64_t extra_bytes, i
 static void job_clean(Job *j, const char *why)
 {
     if (j->cleanup) return;
+    hv_log("DIAG job clean", "\"job\":\"%s\",\"why\":\"%s\",\"state\":\"%s\",\"slot\":%d,\"fenced\":%d,\"working\":%d",
+           j->id, why, JS_NAME[j->state], j->slot, j->fenced, j->working);
     hv_evlog_close(&j->ev);
     int64_t bytes = 0;
     DIR *d = opendir(j->dir);
@@ -2400,6 +2471,14 @@ static void h_jobs(KlHttpRequest *req, KlHttpResponse *res, void *ud)
     j->ev.fd = -1;
     j->forced = -1;
     j->admitted_at = hv_wall();
+    {   /* DIAGNOSTIC (Stage 1) */
+        char tab[80];
+        hv_manager_slots_diag(J.m, tab, sizeof tab);
+        hv_log("DIAG job admitted", "\"job\":\"%s\",\"op\":\"%s\",\"owner\":%u,\"slot\":%d,\"slots\":\"%s\","
+               "\"stdout_cap\":%lld,\"stderr_cap\":%lld",
+               j->id, j->op, (unsigned)j->owner, j->slot, tab, (long long)j->lim[HV_LIM_STDOUT_BYTES],
+               (long long)j->lim[HV_LIM_STDERR_BYTES]);
+    }
     j->receipt = job_receipt(j);
     char evp[700];
     snprintf(evp, sizeof evp, "%s/events", j->dir);
@@ -2620,6 +2699,7 @@ static void h_job_events(KlHttpRequest *req, KlHttpResponse *res, void *ud)
     }
     w->after = after;
     w->deadline = hv_now_ms() + (uint64_t)vals[1];
+    hv_log("DIAG events waiter", "\"job\":\"%s\",\"after\":%u,\"wait_ms\":%lld,\"reply\":\"%p\"", j->id, w->after, (long long)vals[1], (void *)w->r);
     w->next = j->waiters;
     j->waiters = w;
     J.waiters++;

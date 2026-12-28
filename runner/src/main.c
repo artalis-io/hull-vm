@@ -259,6 +259,8 @@ int main(int argc, char **argv)
     if (cfg.test_dup_label)
         hv_log("TEST HOOK: run guests get two drives labelled data and must refuse to boot "
                "(qualification only)", "\"label\":\"data\"");
+    /* DIAGNOSTIC (Stage 1): never a production build; this marker identifies it. */
+    hv_log("DIAGNOSTIC BUILD hull-vm-diag-stage1: e0ad137 with logging-only changes (not for production)", NULL);
     hv_log("serving", "\"socket\":\"%s\",\"mode\":\"%s\",\"backend\":\"%s\",\"isolation\":\"%s\","
                       "\"hypervisor\":\"%s\",\"version\":\"%s\"",
            act > 0 ? "(socket activation)" : cfg.socket, cfg.system ? "system" : "dev", be->name,

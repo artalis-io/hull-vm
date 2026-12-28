@@ -26,6 +26,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 struct HvSpool {
@@ -38,10 +39,57 @@ struct HvSpool {
     uint64_t size, cap, truncated;
     HvSpoolCb cb;
     void *ud;
+    /* DIAGNOSTIC (Stage 1): the listener's identity when it was made, to tell
+     * later whether descriptor lfd is still that socket. */
+    char tag[64];          /* "<job>/stdout" */
+    char lpath[200];       /* the listener's bound path */
+    dev_t ldev;
+    ino_t lino;
+    int lfd0;              /* the descriptor number it was made with */
 };
+
+/* DIAGNOSTIC (Stage 1): one line with the spool's state. `same` is 1 when lfd
+ * is still the socket it was made with (same dev/inode), 0 when the number
+ * now names another object, -1 when it is closed (EBADF) or there is none.
+ * The path's owner and mode are lstat'd (no link followed). */
+static void spool_diag(const HvSpool *s, const char *event, int err)
+{
+    int same = -1, listening = -1, ferr = 0;
+    if (s->lfd >= 0) {
+        struct stat st;
+        if (fstat(s->lfd, &st) == 0) {
+            same = st.st_dev == s->ldev && st.st_ino == s->lino;
+            int acc = 0;
+            socklen_t al = sizeof acc;
+            if (getsockopt(s->lfd, SOL_SOCKET, SO_ACCEPTCONN, &acc, &al) == 0) listening = acc != 0;
+        } else {
+            ferr = errno;
+        }
+    }
+    int pexists = 0;
+    long puid = -1, pmode = -1;
+    if (s->lpath[0]) {
+        struct stat ps;
+        if (lstat(s->lpath, &ps) == 0) {
+            pexists = 1;
+            puid = (long)ps.st_uid;
+            pmode = (long)(ps.st_mode & 07777);
+        } else {
+            pexists = -errno;
+        }
+    }
+    hv_log("DIAG spool",
+           "\"stream\":\"%s\",\"event\":\"%s\",\"err\":%d,\"lfd\":%d,\"lfd0\":%d,\"same\":%d,\"fstat_errno\":%d,"
+           "\"listening\":%d,\"path\":\"%s\",\"path_exists\":%d,\"path_uid\":%ld,\"path_mode\":%ld,\"in\":%d,"
+           "\"size\":%llu,\"truncated\":%llu,\"cap\":%llu,\"over\":%d,\"ended\":%d",
+           s->tag, event, err, s->lfd, s->lfd0, same, ferr, listening, s->lpath, pexists, puid, pmode, s->in,
+           (unsigned long long)s->size, (unsigned long long)s->truncated, (unsigned long long)s->cap, s->over,
+           s->ended);
+}
 
 static void stop_reading(HvSpool *s)
 {
+    if (s->in >= 0 || s->lfd >= 0) spool_diag(s, s->lfd >= 0 ? "stop.listener_closed" : "stop.stream_closed", 0);
     if (s->in >= 0) {
         kl_watcher_del(s->ev, s->in);
         close(s->in);
@@ -77,6 +125,7 @@ static void take(HvSpool *s, const char *d, size_t n)
     }
     if (s->truncated && !s->over) {
         s->over = 1;
+        spool_diag(s, "output_limit_reached", 0);
         if (s->cb) s->cb(s, s->ud);
     }
 }
@@ -111,7 +160,12 @@ static void on_stream(KlSocketHandle fd, KlEventMask ready, void *ud)
 static int accept_one(HvSpool *s)
 {
     int c = accept(s->lfd, NULL, NULL);
-    if (c < 0) return -1;
+    if (c < 0) {
+        int er = errno;
+        spool_diag(s, er == EAGAIN || er == EWOULDBLOCK ? "accept.none_waiting" : "accept.failed", er);
+        return -1;
+    }
+    spool_diag(s, "accept.stream_arrived", 0);
     kl_watcher_del(s->ev, s->lfd);
     close(s->lfd);
     s->lfd = -1;
@@ -162,10 +216,39 @@ HvSpool *hv_spool_new(KlEventCtx *ev, const char *path, uint64_t cap, int lfd, H
             return NULL;
         }
         s->lfd = lfd;
+        s->lfd0 = lfd;
+        struct stat st;
+        if (fstat(lfd, &st) == 0) {
+            s->ldev = st.st_dev;
+            s->lino = st.st_ino;
+        }
+        struct sockaddr_un a;
+        socklen_t al = sizeof a;
+        memset(&a, 0, sizeof a);
+        if (getsockname(lfd, (struct sockaddr *)&a, &al) == 0 && a.sun_family == AF_UNIX)
+            snprintf(s->lpath, sizeof s->lpath, "%.*s", (int)sizeof a.sun_path, a.sun_path);
     } else {
+        s->lfd0 = -1;
         s->ended = 1;
     }
     return s;
+}
+
+/* DIAGNOSTIC (Stage 1): name the stream in its lines, and log its listener. */
+void hv_spool_diag_tag(HvSpool *s, const char *job, const char *stream)
+{
+    if (!s) return;
+    snprintf(s->tag, sizeof s->tag, "%s/%s", job, stream);
+    spool_diag(s, "listener_created", 0);
+}
+
+void hv_spool_debug(const HvSpool *s, const char *job, const char *tag)
+{
+    if (!s) {
+        hv_log("DIAG spool", "\"job\":\"%s\",\"event\":\"%s\",\"spool\":null", job, tag);
+        return;
+    }
+    spool_diag(s, tag, 0);
 }
 
 /* The VM is gone: take the stream if it is waiting, read what it left in

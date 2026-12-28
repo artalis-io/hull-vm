@@ -227,9 +227,43 @@ static int sb_uid_procs(uid_t uid)
  * (launchd: "Domain is tearing down"). After a real bootout, launchd removes
  * the domain shortly after its last process exits: wait for that too. */
 #define SB_DOMAIN_SETTLE_US 500000
+
+/* DIAGNOSTIC (Stage 1): what runs as the pool account (pid:name, up to 12). */
+static void sb_diag_procs(uid_t uid, const char *event, int a, int b)
+{
+#if defined(__APPLE__)
+    char list[600] = "";
+    size_t used = 0;
+    int n = proc_listpids(PROC_UID_ONLY, uid, NULL, 0);
+    pid_t *pids = n > 0 ? calloc((size_t)n, 1) : NULL;
+    int count = 0;
+    if (pids) {
+        n = proc_listpids(PROC_UID_ONLY, uid, pids, n);
+        for (int i = 0; i < n / (int)sizeof(pid_t); i++) {
+            if (pids[i] <= 0) continue;
+            if (count++ >= 12) continue;
+            char name[64] = "?";
+            (void)proc_name(pids[i], name, sizeof name);
+            for (char *q = name; *q; q++)
+                if (*q == '"' || *q == '\\' || (unsigned char)*q < 0x20) *q = '_';
+            int w = snprintf(list + used, sizeof list - used, "%s%d:%s", used ? " " : "", (int)pids[i], name);
+            if (w < 0 || (size_t)w >= sizeof list - used) break;
+            used += (size_t)w;
+        }
+        free(pids);
+    }
+    hv_log("DIAG sandbox account", "\"uid\":%u,\"event\":\"%s\",\"a\":%d,\"b\":%d,\"procs\":%d,\"list\":\"%s\"",
+           (unsigned)uid, event, a, b, count, list);
+#else
+    (void)uid; (void)event; (void)a; (void)b;
+#endif
+}
+
 static int sb_bootout(uid_t uid)
 {
     int running = sb_uid_procs(uid);
+    uint64_t t0 = hv_now_ms();
+    sb_diag_procs(uid, running <= 0 ? "bootout.skipped_nothing_running" : "bootout.begin", running, 0);
     if (running <= 0) return running;
     char dom[32];
     snprintf(dom, sizeof dom, "user/%u", (unsigned)uid);
@@ -238,15 +272,19 @@ static int sb_bootout(uid_t uid)
     HvSpawn sp = {.argv = argv, .envp = envp, .timeout_s = 20, .out_max = 4096, .stdout_fd = -1};
     int st = 0;
     (void)hv_run(&sp, &st, NULL, NULL);       /* "no such domain" is fine: checked below */
+    sb_diag_procs(uid, "bootout.launchctl_done", st, (int)(hv_now_ms() - t0));
     for (int i = 0; i < 40; i++) {            /* up to 4 s for its processes to go */
         int left = sb_uid_procs(uid);
         if (left < 0) return left;
         if (left == 0) {
             usleep(SB_DOMAIN_SETTLE_US);      /* then for launchd to drop the domain */
-            return sb_uid_procs(uid);
+            int after = sb_uid_procs(uid);
+            sb_diag_procs(uid, "bootout.settled", i, (int)(hv_now_ms() - t0));
+            return after;
         }
         usleep(100000);
     }
+    sb_diag_procs(uid, "bootout.gave_up", 40, (int)(hv_now_ms() - t0));
     return sb_uid_procs(uid);
 }
 

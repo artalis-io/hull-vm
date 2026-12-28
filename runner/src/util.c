@@ -176,6 +176,12 @@ void hv_log(const char *msg, const char *fmt_kv, ...)
     snprintf(at, sizeof at, "%.3f", hv_wall());
     sh_json_write_key(&j.w, "at");
     sh_json_write_raw(&j.w, at, strlen(at));
+    /* DIAGNOSTIC (Stage 1): monotonic ms for ordering ("at" is the wall clock,
+     * for correlation with other logs). */
+    char mono[32];
+    snprintf(mono, sizeof mono, "%llu", (unsigned long long)hv_now_ms());
+    sh_json_write_key(&j.w, "mono");
+    sh_json_write_raw(&j.w, mono, strlen(mono));
     if (fmt_kv) {
         char kv[2048];
         va_list ap;

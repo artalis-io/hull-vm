@@ -571,6 +571,8 @@ uint64_t hv_spool_size(const HvSpool *s);        /* bytes kept */
 uint64_t hv_spool_truncated(const HvSpool *s);   /* bytes received past the cap, not kept */
 int  hv_spool_over(const HvSpool *s);
 int  hv_spool_ended(const HvSpool *s);           /* no more bytes will arrive */
+void hv_spool_debug(const HvSpool *s, const char *job, const char *tag);   /* DIAGNOSTIC (Stage 1) */
+void hv_spool_diag_tag(HvSpool *s, const char *job, const char *stream);   /* DIAGNOSTIC (Stage 1) */
 void hv_spool_free(HvSpool *s);
 
 /* evlog.c: a job's event log, fixed records; event seq n is record n - 1.
@@ -710,6 +712,7 @@ KlEventCtx *hv_manager_ev(HvManager *m);
  * -1. take: that slot if it is free (recovery and fencing), else -1. */
 int  hv_manager_slot_alloc(HvManager *m);
 int  hv_manager_slot_take(HvManager *m, int s);
+void hv_manager_slots_diag(HvManager *m, char *out, size_t n);   /* DIAGNOSTIC (Stage 1) */
 void hv_manager_slot_free(HvManager *m, int s);
 int  hv_manager_vms_total(HvManager *m);     /* live VMs: runs, builds and jobs */
 

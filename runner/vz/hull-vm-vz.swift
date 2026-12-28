@@ -48,6 +48,17 @@ func log(_ msg: String) {
     FileHandle.standardError.write("hull-vm-vz: \(msg)\n".data(using: .utf8)!)
 }
 
+// DIAGNOSTIC (Stage 1, hull-vm-diag-stage1): one line per event, with a
+// monotonic time in ms (ordering) and the wall clock (correlation with the
+// runner's log). Goes to stderr, which the runner keeps in the job's console.
+func diag(_ msg: String) {
+    var ts = timespec()
+    clock_gettime(CLOCK_MONOTONIC, &ts)
+    let mono = Int64(ts.tv_sec) * 1000 + Int64(ts.tv_nsec) / 1_000_000
+    let wall = String(format: "%.3f", Date().timeIntervalSince1970)
+    log("DIAG mono=\(mono) at=\(wall) \(msg)")
+}
+
 guard CommandLine.arguments.count == 2 else { die("usage: hull-vm-vz CONFIG.json") }
 let cfgData: Data
 do { cfgData = try Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[1])) } catch {
@@ -114,20 +125,23 @@ func unixListen(_ path: String) -> Int32 {
     return fd
 }
 
+/// DIAGNOSTIC (Stage 1): the errno of the last failed unixConnect.
+var lastConnectErrno: Int32 = 0
+
 func unixConnect(_ path: String) -> Int32 {
     let fd = socket(AF_UNIX, SOCK_STREAM, 0)
-    if fd < 0 { return -1 }
+    if fd < 0 { lastConnectErrno = errno; return -1 }
     var addr = sockaddr_un()
     addr.sun_family = sa_family_t(AF_UNIX)
     let bytes = Array(path.utf8)
-    if bytes.count >= MemoryLayout.size(ofValue: addr.sun_path) { close(fd); return -1 }
+    if bytes.count >= MemoryLayout.size(ofValue: addr.sun_path) { lastConnectErrno = ENAMETOOLONG; close(fd); return -1 }
     withUnsafeMutableBytes(of: &addr.sun_path) { p in
         for (i, c) in bytes.enumerated() { p[i] = c }
         p[bytes.count] = 0
     }
     let len = socklen_t(MemoryLayout<sockaddr_un>.size)
     let ok = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, len) } }
-    if ok != 0 { close(fd); return -1 }
+    if ok != 0 { lastConnectErrno = errno; close(fd); return -1 }
     return fd
 }
 
@@ -188,8 +202,14 @@ final class Delegate: NSObject, VZVirtualMachineDelegate, VZVirtioSocketListener
     func listener(_ listener: VZVirtioSocketListener, shouldAcceptNewConnection connection: VZVirtioSocketConnection,
                   from socketDevice: VZVirtioSocketDevice) -> Bool {
         let port = connection.destinationPort
+        diag("guest connects port=\(port) source_port=\(connection.sourcePort)")
         let up = unixConnect("\(cfg.uds)_\(port)")
-        if up < 0 { return false }
+        if up < 0 {
+            let e = lastConnectErrno
+            diag("guest connection REFUSED port=\(port) unixConnect errno=\(e) (\(String(cString: strerror(e))))")
+            return false
+        }
+        diag("guest connection accepted port=\(port) relay_fd=\(up)")
         live.keep(connection)
         relay(connection.fileDescriptor, up) { close(up); connection.close(); live.drop(connection) }
         return true
@@ -215,11 +235,15 @@ for p in cfg.listen {
     let l = VZVirtioSocketListener()
     l.delegate = delegate
     dev.setSocketListener(l, forPort: p)
+    diag("listener registered port=\(p)")
 }
+diag("hull-vm-diag-stage1 helper pid=\(getpid()) uid=\(getuid()) uds=\(cfg.uds) listen=\(cfg.listen)")
+diag("vm.start called")
 vm.start { result in
     switch result {
-    case .failure(let error): die("cannot start the VM: \(error)")
+    case .failure(let error): diag("vm.start failed: \(error)"); die("cannot start the VM: \(error)")
     case .success:
+        diag("vm.start completed")
         // host -> guest: accept on uds, "CONNECT <port>" -> the guest's port.
         let lfd = unixListen(cfg.uds)
         Thread.detachNewThread {
@@ -231,7 +255,7 @@ vm.start { result in
                     DispatchQueue.main.async {
                         dev.connect(toPort: port) { r in
                             switch r {
-                            case .failure: close(c)
+                            case .failure(let err): diag("host connect FAILED port=\(port): \(err)"); close(c)
                             case .success(let conn):
                                 let ok = "OK \(port)\n"
                                 _ = ok.withCString { write(c, $0, strlen($0)) }

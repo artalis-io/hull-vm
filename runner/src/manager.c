@@ -71,6 +71,7 @@ static void reply_on_resume(KlAsyncOp *op, void *ud)
 {
     (void)ud;
     Reply *r = (Reply *)op;
+    hv_log("DIAG reply resumed", "\"reply\":\"%p\",\"status\":%d", (void *)r, r->status);
     KlHttpResponse *res = kl_http_conn_response(op->conn);
     kl_http_response_status(res, r->status);
     kl_http_response_header(res, "Content-Type", "application/json");
@@ -83,6 +84,7 @@ static void reply_on_resume(KlAsyncOp *op, void *ud)
 static void reply_on_cancel(KlAsyncOp *op, void *ud)
 {
     (void)ud;
+    hv_log("DIAG reply cancelled (on_cancel)", "\"reply\":\"%p\",\"conn\":\"%p\"", (void *)op, (void *)op->conn);
     ((Reply *)op)->cancelled = 1;   /* the owner still holds it and frees on finish */
 }
 
@@ -97,11 +99,13 @@ static Reply *reply_suspend(KlHttpServer *srv, KlHttpRequest *req)
         free(r);
         return NULL;
     }
+    hv_log("DIAG reply suspended", "\"reply\":\"%p\",\"conn\":\"%p\"", (void *)r, (void *)r->op.conn);
     return r;
 }
 
 static void reply_finish(Reply *r, int status, char *body /* taken */)
 {
+    hv_log("DIAG reply finish", "\"reply\":\"%p\",\"cancelled\":%d,\"status\":%d", (void *)r, r->cancelled, status);
     if (r->cancelled) {
         free(body);
         free(r);
@@ -795,6 +799,14 @@ const HvBackend *hv_manager_backend(HvManager *m) { return m->be; }
 KlEventCtx *hv_manager_ev(HvManager *m) { return m->ev; }
 int hv_manager_slot_alloc(HvManager *m) { return alloc_slot(m); }
 void hv_manager_slot_free(HvManager *m, int s) { free_slot(m, s); }
+
+/* DIAGNOSTIC (Stage 1): the slot table, one character per slot ('1' held). */
+void hv_manager_slots_diag(HvManager *m, char *out, size_t n)
+{
+    size_t i = 0;
+    for (; n && i < n - 1 && (int)i < m->c->vm.slots; i++) out[i] = m->slots[i] ? '1' : '0';
+    if (n) out[i] = 0;
+}
 
 int hv_manager_slot_take(HvManager *m, int s)
 {
