@@ -261,6 +261,16 @@ The exit status comes from `result.json`, which the guest writes atomically as i
 It is extracted from the job's drive as the job's slot uid, under a 64 KiB cap, and parsed by
 the parse worker, never as root. It is the guest's own report, as untrusted as any guest output.
 
+**A guest setup failure says which step.** With `guest_setup_failed`, the runner's log line
+`a job's guest could not set it up` names the step the guest reported: `spec`, `streams`,
+`workspace`, `copy`, `fork` or `wait`, or `other` for anything else. For `streams`, the
+guest's two stream connects are made once each, with no retry, and the line also says which
+stream did not connect (`stdout`, `stderr` or `both`), each connect's errno (0 if it
+connected) and how long each connect took in milliseconds. An out-of-range number is logged
+as -1. The guest prints the same on its console, and the macOS helper logs there any guest
+stream it refused because the runner's listener did not accept, with the errno. This is
+diagnostics only: the outcome and the API are unchanged.
+
 When a job ends, its VMM, slot and drives are released. Its journal, output and console log
 stay until
 the job is deleted, or for one hour (`retention.job_s`), when it is cleaned automatically

@@ -241,7 +241,9 @@ static int vsock_connect_host(int port)
     int s = socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0);
     struct sockaddr_vm a = {.svm_family = AF_VSOCK, .svm_cid = HOST_CID, .svm_port = (unsigned)port};
     if (s < 0 || connect(s, (struct sockaddr *)&a, sizeof a) != 0) {
+        int err = errno;
         if (s >= 0) close(s);
+        errno = err;
         return -1;
     }
     return s;
@@ -508,8 +510,9 @@ static pid_t spawn_job(void)
         setenv("OUT", "/out", 1) != 0 || setenv("HULL", "/usr/local/bin/hull", 1) != 0)
         _exit(71);
     /* The streams first, as the job's own uid: if either cannot be
-     * connected, the steps record that (step "streams") and run nothing. */
-    int o = vsock_connect_host(HVJ_STDOUT_PORT), e = vsock_connect_host(HVJ_STDERR_PORT);
+     * connected, the steps record that (step "streams": which stream, its
+     * errno and connect time) and run nothing. */
+    HvjStream o = hvj_open(vsock_connect_host, HVJ_STDOUT_PORT), e = hvj_open(vsock_connect_host, HVJ_STDERR_PORT);
     _exit(hv_job_steps(g_cmdline, o, e));
 }
 

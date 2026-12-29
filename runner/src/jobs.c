@@ -1893,6 +1893,23 @@ static const char *setup_step(const char *s)
     return "other";
 }
 
+/* Step "streams": which stream did not connect, from the guest's report. Guest
+ * data: only a known name is logged as itself, and numbers only in range
+ * (else -1). */
+static const char *setup_stream(const char *s)
+{
+    static const char *const known[] = {"stdout", "stderr", "both"};
+    for (size_t i = 0; s && i < sizeof known / sizeof known[0]; i++)
+        if (!strcmp(s, known[i])) return known[i];
+    return "other";
+}
+
+static int64_t setup_num(const ShJsonValue *doc, const char *key, int64_t max)
+{
+    int64_t n = 0;
+    return is_int(sh_json_get(doc, key), &n) && n >= 0 && n <= max ? n : -1;
+}
+
 /* What the guest reported in result.json, from the parse worker's summary
  * (never parsed as root). Returns the terminal state, or -1 if there is no
  * complete report. */
@@ -1940,8 +1957,17 @@ static int job_read_result(Job *j, HvVmRef vm, const char *scratch_dir)
         } else if (st && !strcmp(st, "failed")) {
             state = JS_ABORTED;
             snprintf(j->reason, sizeof j->reason, "guest_setup_failed");
-            hv_log("a job's guest could not set it up", "\"job\":\"%s\",\"step\":\"%s\"", j->id,
-                   setup_step(hv_json_str(doc, "step")));
+            const char *step = setup_step(hv_json_str(doc, "step"));
+            if (!strcmp(step, "streams"))
+                hv_log("a job's guest could not set it up",
+                       "\"job\":\"%s\",\"step\":\"streams\",\"stream\":\"%s\",\"errno_stdout\":%lld,"
+                       "\"errno_stderr\":%lld,\"connect_ms_stdout\":%lld,\"connect_ms_stderr\":%lld",
+                       j->id, setup_stream(hv_json_str(doc, "stream")),
+                       (long long)setup_num(doc, "errno_stdout", 4095), (long long)setup_num(doc, "errno_stderr", 4095),
+                       (long long)setup_num(doc, "connect_ms_stdout", 86400000),
+                       (long long)setup_num(doc, "connect_ms_stderr", 86400000));
+            else
+                hv_log("a job's guest could not set it up", "\"job\":\"%s\",\"step\":\"%s\"", j->id, step);
         }
     }
     hv_err_clear(&e);

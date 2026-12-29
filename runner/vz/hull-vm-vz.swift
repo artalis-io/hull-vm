@@ -120,14 +120,14 @@ func unixConnect(_ path: String) -> Int32 {
     var addr = sockaddr_un()
     addr.sun_family = sa_family_t(AF_UNIX)
     let bytes = Array(path.utf8)
-    if bytes.count >= MemoryLayout.size(ofValue: addr.sun_path) { close(fd); return -1 }
+    if bytes.count >= MemoryLayout.size(ofValue: addr.sun_path) { close(fd); errno = ENAMETOOLONG; return -1 }
     withUnsafeMutableBytes(of: &addr.sun_path) { p in
         for (i, c) in bytes.enumerated() { p[i] = c }
         p[bytes.count] = 0
     }
     let len = socklen_t(MemoryLayout<sockaddr_un>.size)
     let ok = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { connect(fd, $0, len) } }
-    if ok != 0 { close(fd); return -1 }
+    if ok != 0 { let err = errno; close(fd); errno = err; return -1 }
     return fd
 }
 
@@ -189,7 +189,12 @@ final class Delegate: NSObject, VZVirtualMachineDelegate, VZVirtioSocketListener
                   from socketDevice: VZVirtioSocketDevice) -> Bool {
         let port = connection.destinationPort
         let up = unixConnect("\(cfg.uds)_\(port)")
-        if up < 0 { return false }
+        if up < 0 {
+            // Refusing closes the guest's connection: say why, once, on the console.
+            let err = errno
+            log("guest stream on port \(port) refused: the runner's listener: \(String(cString: strerror(err))) (errno \(err))")
+            return false
+        }
         live.keep(connection)
         relay(connection.fileDescriptor, up) { close(up); connection.close(); live.drop(connection) }
         return true
