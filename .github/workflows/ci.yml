@@ -60,6 +60,17 @@ jobs:
       - name: fuzz each target for 60 s
         run: make -C runner fuzz-run HULL=hull FUZZ_CC=clang FUZZ_SECONDS=60
 
+  formal-pins:
+    # The proofs are manual (formal/README.md); their source pins are not:
+    # a change to a proved source fails here until its area is reconciled.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: pin checker tests (stale, missing, unpinned, unreviewed)
+        run: python3 -I tools/tests/test_formal_pins.py
+      - name: every formal area's pins fresh, complete and reviewed
+        run: python3 -I tools/formal_pins.py check
+
   guest-init:
     strategy:
       fail-fast: false

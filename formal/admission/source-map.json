@@ -2,7 +2,18 @@
   "scope": "runner/src/admission.c: the per-owner counters of work in flight, the run and build admission decisions, and the hull-vm-jobs/1 limit decisions (hv_limit_enforcement, hv_admit_limits: A1) (CBMC target 5). manager.c and jobs.c are pinned for the acquire/release review in the harness header.",
   "files": {
     "runner/src/admission.c": "758e4c33f9b5a138b6dfef48c1833defed05a07ae9ea455f6e69053f44baaeb5",
-    "runner/src/manager.c": "105e99e03277d99d9eb157ec7f540632ac801336629929ae8b13c38eb0f813d3",
-    "runner/src/jobs.c": "9e8189841b71a86f9a2f919335fcdaaa94431830871fa272c95933abf182ff9d"
-  }
+    "runner/src/jobs.c": "9e8189841b71a86f9a2f919335fcdaaa94431830871fa272c95933abf182ff9d",
+    "runner/src/manager.c": "105e99e03277d99d9eb157ec7f540632ac801336629929ae8b13c38eb0f813d3"
+  },
+  "reviews": [
+    {
+      "date": "2026-12-30",
+      "files": {
+        "runner/src/admission.c": "758e4c33f9b5a138b6dfef48c1833defed05a07ae9ea455f6e69053f44baaeb5",
+        "runner/src/jobs.c": "9e8189841b71a86f9a2f919335fcdaaa94431830871fa272c95933abf182ff9d",
+        "runner/src/manager.c": "105e99e03277d99d9eb157ec7f540632ac801336629929ae8b13c38eb0f813d3"
+      },
+      "note": "Reviewed at 34c097b (#63): admission.c gained hv_limit_enforcement and hv_admit_limits (A1, now proved); the older functions are unchanged. manager.c and jobs.c acquire/release sites re-checked for the lifecycle assumption."
+    }
+  ]
 }

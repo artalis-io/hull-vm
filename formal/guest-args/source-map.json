@@ -1,6 +1,19 @@
 {
   "scope": "num and parse_cmdline in guest/init/hull-vm-init.c: how PID 1 of every guest parses the hullvm.* boot arguments (read_cmdline, which reads /proc/cmdline into a 4 KiB buffer, is not covered).",
   "files": {
+    "guest/build/hull-vm-build.c": "5e31acb175d08b3496ec06efdbfb1f6e72cca063785d69f9dedf89ec15fb60bb",
+    "guest/build/hull-vm-job.c": "d6658369759412ce6b2c45f0c016a258ea0952a1f21ebfd246bce3a73df3ba1c",
     "guest/init/hull-vm-init.c": "df83a17226468eab99ff43eb89f761de67024e3ead0a2d330dc5e3859433bc0a"
-  }
+  },
+  "reviews": [
+    {
+      "date": "2026-12-30",
+      "files": {
+        "guest/build/hull-vm-build.c": "5e31acb175d08b3496ec06efdbfb1f6e72cca063785d69f9dedf89ec15fb60bb",
+        "guest/build/hull-vm-job.c": "d6658369759412ce6b2c45f0c016a258ea0952a1f21ebfd246bce3a73df3ba1c",
+        "guest/init/hull-vm-init.c": "df83a17226468eab99ff43eb89f761de67024e3ead0a2d330dc5e3859433bc0a"
+      },
+      "note": "Reviewed at 34c097b (#63): num and parse_cmdline in hull-vm-init.c are unchanged. Newly pinned: hull-vm-job.c and hull-vm-build.c, included through the init; no checked entry reaches their functions."
+    }
+  ]
 }
