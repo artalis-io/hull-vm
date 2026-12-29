@@ -41,6 +41,16 @@
         "function": "check_lifecycle",
         "length": 1,
         "unwind": 66
+      },
+      {
+        "function": "check_limit_enforcement",
+        "length": 1,
+        "unwind": 2
+      },
+      {
+        "function": "check_admit_limits",
+        "length": 1,
+        "unwind": 24
       }
     ],
     "mutants": [
@@ -99,6 +109,62 @@
         "from": "    if (all >= max_total) return HV_ADMIT_HOST_LIMIT;\n    if (mine_builds",
         "to": "    if (all > max_total) return HV_ADMIT_HOST_LIMIT;\n    if (mine_builds",
         "check": "check_admit_build"
+      },
+      {
+        "name": "limits-ceiling-before-enforceable",
+        "file": "runner/src/admission.c",
+        "from": "    for (int i = 0; i < HV_LIM_COUNT; i++)\n        if (mandatory[i] && hv_limit_enforcement(f, i) != HV_ENF_HOST) {\n            hv_err_set(e, HV_REFUSED, \"limit_not_enforceable\",\n                       \"%s is mandatory but this host enforces it: %s\", LIMIT_NAMES[i],\n                       hv_enforce_name(hv_limit_enforcement(f, i)));\n            return -1;\n        }\n    for (int i = 0; i < HV_LIM_VALUED; i++) {\n        if (!req_set[i]) {\n            eff[i] = t->def[i];\n            continue;\n        }\n        if (req[i] < 1 || req[i] > t->max[i]) {\n            hv_err_set(e, HV_REFUSED, \"limit_over_ceiling\", \"%s must be 1..%lld\", LIMIT_NAMES[i],\n                       (long long)t->max[i]);\n            return -1;\n        }\n        eff[i] = req[i];\n    }\n    return 0;",
+        "to": "    for (int i = 0; i < HV_LIM_VALUED; i++) {\n        if (!req_set[i]) {\n            eff[i] = t->def[i];\n            continue;\n        }\n        if (req[i] < 1 || req[i] > t->max[i]) {\n            hv_err_set(e, HV_REFUSED, \"limit_over_ceiling\", \"%s must be 1..%lld\", LIMIT_NAMES[i],\n                       (long long)t->max[i]);\n            return -1;\n        }\n        eff[i] = req[i];\n    }\n    for (int i = 0; i < HV_LIM_COUNT; i++)\n        if (mandatory[i] && hv_limit_enforcement(f, i) != HV_ENF_HOST) {\n            hv_err_set(e, HV_REFUSED, \"limit_not_enforceable\",\n                       \"%s is mandatory but this host enforces it: %s\", LIMIT_NAMES[i],\n                       hv_enforce_name(hv_limit_enforcement(f, i)));\n            return -1;\n        }\n    return 0;",
+        "check": "check_admit_limits"
+      },
+      {
+        "name": "limits-lower-off-by-one",
+        "file": "runner/src/admission.c",
+        "from": "if (req[i] < 1 || req[i] > t->max[i]) {",
+        "to": "if (req[i] < 0 || req[i] > t->max[i]) {",
+        "check": "check_admit_limits"
+      },
+      {
+        "name": "limits-upper-off-by-one",
+        "file": "runner/src/admission.c",
+        "from": "if (req[i] < 1 || req[i] > t->max[i]) {",
+        "to": "if (req[i] < 1 || req[i] >= t->max[i]) {",
+        "check": "check_admit_limits"
+      },
+      {
+        "name": "limits-default-is-ceiling",
+        "file": "runner/src/admission.c",
+        "from": "eff[i] = t->def[i];",
+        "to": "eff[i] = t->max[i];",
+        "check": "check_admit_limits"
+      },
+      {
+        "name": "limits-guest-enforced-accepted",
+        "file": "runner/src/admission.c",
+        "from": "if (mandatory[i] && hv_limit_enforcement(f, i) != HV_ENF_HOST) {",
+        "to": "if (mandatory[i] && hv_limit_enforcement(f, i) == HV_ENF_UNSUPPORTED) {",
+        "check": "check_admit_limits"
+      },
+      {
+        "name": "limits-mandatory-valued-only",
+        "file": "runner/src/admission.c",
+        "from": "    for (int i = 0; i < HV_LIM_COUNT; i++)\n        if (mandatory[i]",
+        "to": "    for (int i = 0; i < HV_LIM_VALUED; i++)\n        if (mandatory[i]",
+        "check": "check_admit_limits"
+      },
+      {
+        "name": "limits-highest-refusal-named",
+        "file": "runner/src/admission.c",
+        "from": "    for (int i = 0; i < HV_LIM_COUNT; i++)\n        if (mandatory[i]",
+        "to": "    for (int i = HV_LIM_COUNT - 1; i >= 0; i--)\n        if (mandatory[i]",
+        "check": "check_admit_limits"
+      },
+      {
+        "name": "enforcement-vmm-caps-from-vm",
+        "file": "runner/src/admission.c",
+        "from": "return f->vmm_caps ? HV_ENF_HOST : HV_ENF_UNSUPPORTED;",
+        "to": "return f->guest_vm ? HV_ENF_HOST : HV_ENF_UNSUPPORTED;",
+        "check": "check_limit_enforcement"
       }
     ]
   }

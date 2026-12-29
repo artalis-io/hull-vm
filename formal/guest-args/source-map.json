@@ -1,6 +1,6 @@
 {
   "scope": "num and parse_cmdline in guest/init/hull-vm-init.c: how PID 1 of every guest parses the hullvm.* boot arguments (read_cmdline, which reads /proc/cmdline into a 4 KiB buffer, is not covered).",
   "files": {
-    "guest/init/hull-vm-init.c": "b30f3de6bfd00485326fd7b0210fbab05d3ffc7e06791d987da4df29d6dabbf0"
+    "guest/init/hull-vm-init.c": "df83a17226468eab99ff43eb89f761de67024e3ead0a2d330dc5e3859433bc0a"
   }
 }
