@@ -66,10 +66,16 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: pin checker tests (stale, missing, unpinned, unreviewed)
+        with:
+          submodules: true          # Keel's headers are pinned too
+          fetch-depth: 0            # the base branch, for append-only review entries
+      - name: pin checker tests (stale, missing, unpinned, unreviewed, rewritten)
         run: python3 -I tools/tests/test_formal_pins.py
       - name: every formal area's pins fresh, complete and reviewed
         run: python3 -I tools/formal_pins.py check
+      - name: review entries append-only against the base branch
+        if: github.event_name == 'pull_request'
+        run: python3 -I tools/formal_pins.py check --base "origin/${{ github.base_ref }}"
 
   guest-init:
     strategy:

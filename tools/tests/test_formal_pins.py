@@ -9,6 +9,7 @@ import contextlib
 import io
 import json
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -30,13 +31,14 @@ class Tree:
     def __init__(self):
         self.root = Path(tempfile.mkdtemp())
         write(self.root / 'runner/src/hv.h', '/* header */\n')
-        write(self.root / 'runner/src/a.c', '#include "hv.h"\n#include "b.c"\nint a(void) { return 1; }\n')
+        write(self.root / 'runner/vendor/keel/include/keel/k.h', '/* vendored */\n')
+        write(self.root / 'runner/src/a.c', '#include "hv.h"\n#include <keel/k.h>\n#include <stdio.h>\n#include "b.c"\nint a(void) { return 1; }\n')
         write(self.root / 'runner/src/b.c', 'int b(void) { return 2; }\n')
         write(self.root / 'runner/src/other.c', 'int other(void) { return 3; }\n')
         write(self.root / 'formal/area/checks.json', json.dumps({'cbmc': {'harness': 'harness.c'}}))
         write(self.root / 'formal/area/harness.c', '#include "a.c"\nvoid check(void) {}\n')
         write(self.root / 'formal/area/source-map.json', json.dumps({'scope': 'test', 'files': {}}))
-        self.quiet(formal_pins.review, self.root, 'area', 'first review of a.c and b.c')
+        self.quiet(formal_pins.review, self.root, 'area', 'first review of a.c, b.c, hv.h and runner/vendor/keel/include/')
 
     def quiet(self, fn, *args):
         out = io.StringIO()
@@ -72,7 +74,8 @@ class PinTests(unittest.TestCase):
 
     def test_fresh_tree_passes(self):
         self.assertEqual(self.t.check(), 0, self.t.out)
-        self.assertEqual(sorted(self.t.map()['files']), ['runner/src/a.c', 'runner/src/b.c'])
+        self.assertEqual(sorted(self.t.map()['files']),
+                         ['runner/src/a.c', 'runner/src/b.c', 'runner/src/hv.h', 'runner/vendor/keel/include/keel/k.h'])
 
     def test_stale_pin_names_area_and_file(self):
         write(self.t.root / 'runner/src/b.c', 'int b(void) { return 4; }\n')
@@ -150,6 +153,42 @@ class PinTests(unittest.TestCase):
         before = (self.t.root / 'formal/area/source-map.json').read_bytes()
         self.t.check()
         self.assertEqual((self.t.root / 'formal/area/source-map.json').read_bytes(), before)
+
+    def test_stale_header(self):
+        write(self.t.root / 'runner/src/hv.h', '/* header, changed */\n')
+        self.assertFails('area: stale pin: runner/src/hv.h')
+
+    def test_unpinned_vendored_header(self):
+        write(self.t.root / 'runner/vendor/keel/include/keel/k.h', '#include "k2.h"\n')
+        write(self.t.root / 'runner/vendor/keel/include/keel/k2.h', '/* new */\n')
+        self.assertFails('area: the harness is built from runner/vendor/keel/include/keel/k2.h, which is not pinned')
+
+    def test_forged_review_entry_must_name_files(self):
+        write(self.t.root / 'runner/src/b.c', 'int b(void) { return 4; }\n')
+        sm = self.t.map()
+        sm['files']['runner/src/b.c'] = formal_pins.sha256(self.t.root / 'runner/src/b.c')
+        sm['reviews'].append({'date': 'x', 'files': dict(sm['files']), 'note': 'looked'})
+        self.t.set_map(sm)
+        self.assertFails('area: review entry 2 changes runner/src/b.c without naming it')
+
+    def test_review_entry_without_note(self):
+        sm = self.t.map()
+        sm['reviews'].append({'date': 'x', 'files': dict(sm['files']), 'note': ''})
+        self.t.set_map(sm)
+        self.assertFails('area: review entry 2 has no pins or no note')
+
+    def test_base_entries_are_append_only(self):
+        git = ['git', '-C', str(self.t.root)]
+        subprocess.run(git + ['init', '-q'], check=True)
+        subprocess.run(git + ['-c', 'user.name=t', '-c', 'user.email=t@t', 'add', '-A'], check=True)
+        subprocess.run(git + ['-c', 'user.name=t', '-c', 'user.email=t@t', '-c', 'commit.gpgsign=false',
+                              'commit', '-qm', 'base'], check=True)
+        self.assertEqual(self.t.quiet(formal_pins.check, self.t.root, 'HEAD'), 0, self.t.out)
+        sm = self.t.map()
+        sm['reviews'][0]['note'] = 'rewritten history naming a.c b.c hv.h runner/vendor/keel/include/'
+        self.t.set_map(sm)
+        self.assertEqual(self.t.quiet(formal_pins.check, self.t.root, 'HEAD'), 1, self.t.out)
+        self.assertIn('area: review entries before HEAD were changed or removed', self.t.out)
 
 
 if __name__ == '__main__':
