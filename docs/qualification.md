@@ -1885,3 +1885,67 @@ same candidate, with its own suite, before the merge (`a02ad7f`, on Mark's sign-
 
 The `21fba04` candidate (release run 51942276449) had also passed kvm-qual (run 51980542997,
 110/0 on both hosts); `7069bee` voids it.
+
+## A guest stream that does not connect says which, why and when (#61, `d70b959`)
+
+Diagnostics only: no retry, timeout, deadline, protocol or stream-lifecycle change. The guest
+init records which job stream failed to connect (`stdout`, `stderr` or `both`), each stream's
+errno and connect time; the runner logs them (known names only, numbers only in range); the VZ
+helper logs a guest stream it refused, with the errno. The init change gives new root
+filesystems; every other image and VMM file is byte-identical to its pin.
+
+### Images, rebuilt independently
+
+| | x86-64 | aarch64 (and the macOS set) |
+|---|---|---|
+| `rootfs.ext4` | `39c3e073b7933217a1a91aa5bee1ed9734bf00ac5dead604425196172abfddda` | `613a32b7ca5321c9ce70dba6647cb0582c48f10c8481b8483287529429deed60` |
+| `build-rootfs.ext4` | `22543439bc671b6ccd39a314335109a8efff3973d6135a568ed6ddde2a015fa7` | `b852e7a4ae76378b3929a16cdcf29d1a3474968a2a4b9b7d527a09c734c36a19` |
+| Built by hand on | core-1, from a `git archive` of `6dfda73` | spark-3eb0, from a `git archive` of `3710fb0` |
+| `firecracker`, `jailer`, `vmlinux`, `hull` | equal to their pins | equal to their pins |
+
+`release.yml` on GitHub's runners rebuilt both sets for the candidate and matched every pin. On
+core-1 the build ran as `lab` in a transient systemd unit that alone held the `docker` group
+(no change to `lab`'s groups; checked from a fresh session afterwards).
+
+### Linux KVM
+
+[Run 52502246534](https://github.com/artalis-io/hull-vm/actions/runs/52502246534) qualified the
+candidate (release run [52497603025](https://github.com/artalis-io/hull-vm/actions/runs/52497603025),
+`refs/heads/diag-stream-errors`).
+
+| | x86-64 (core-1) | ARM64 (spark-3eb0) |
+|---|---|---|
+| Version | `0.5.0-dev.d70b959` | `0.5.0-dev.d70b959` |
+| Bundle | `306a39c0f1ed7567ad8c59e305366a0397c800ddfb09afe6fc1eb6c83790db7a` | `9e2bd0471223e7d5d01bdc503b32a880a6b9b77b6d78e76de11a8a95af6df132` |
+| `install.sh`, `SHA256SUMS` | `620b78ec…`, `17f47b86…` | `620b78ec…`, `17f47b86…` |
+| Installed files = bundle | 11 of 11 | 11 of 11 |
+| Installed runner | `f8f122a4…` | `bce01f3c…` |
+| Installed CLI | `5a6193e4…` | `47d5a9ee…` |
+| KVM suite (every hook, development Hull) | **110 passed, 0 failed**, 0 not applicable | **110 passed, 0 failed**, 0 not applicable |
+| Syscall denials since the install | journal 0, kernel 0 | journal 0, kernel 0 |
+
+### `macos-system` at `d70b959`
+
+The attested candidate, staged root-owned in `/Library/Hull-VM-Qual/d70b959` and checked there by
+full digest before `install.sh` ran. The suite and sample were a `git archive` of `d70b959`; the
+work directory was fresh, prepared from the same tree. Run with `RESTART=1 CRASH=1 GUEST_EXIT=1
+DUP_LABEL=1`; production (`e0ad137`) restored and checked afterwards.
+
+| | control-mac (arm64, macOS 26.6.2) |
+|---|---|
+| Version | `0.5.0-dev.d70b959` |
+| Bundle | `391ddf75f1ee4d9bb81025fd72a032ef3ce6174044580e8d83fd818f52256584` |
+| `install.sh` | `620b78ec…` |
+| `hull-vm-runner` | `1089b8e2…` |
+| `hull-vm-vz` | `da20ee98…` |
+| `hull-vm-sandbox` | `79b59010…` |
+| `hull`, `mke2fs`, `debugfs` | `e955b5a9…`, `17736186…`, `713851c5…` |
+| CLI | `7382f625…` |
+| Confinement probe | `4b8123b2…` |
+| Images | `vmlinux` `b634dace…`, `rootfs.ext4` `613a32b7…`, `build-rootfs.ext4` `b852e7a4…` |
+| `runner.json` | `e46750ad…` (production's, with the new `build_rootfs_sha256`) |
+| Suite | **131 passed, 0 failed**, 3 not applicable (Linux cgroups, the jailer's cgroup removal, systemd `KillMode`) |
+
+A first window stopped before the suite: the window script expected production's `runner.json`,
+not one naming the new build image. The installed file was correct; the script was fixed and the
+window run again.

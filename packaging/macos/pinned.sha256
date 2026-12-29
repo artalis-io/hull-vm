@@ -2,8 +2,8 @@
 # by install-system.sh before anything is installed; a file that does not match
 # is refused. Update only with a qualification record naming the new digests.
 # The two root filesystems: the aarch64 set of the init whose stream failures
-# say which stream, its errno and connect time (3710fb0), pending a
-# qualification record.
+# say which stream, its errno and connect time (3710fb0), qualified at
+# d70b959 (#61, docs/qualification.md).
 #
 # Guest images: the Linux-built arm64 set (guest/images/build-images.sh on an
 # aarch64 host, reproducible since 044ccab; the same bytes as Milestone 2).
