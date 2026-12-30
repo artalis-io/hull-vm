@@ -1,0 +1,194 @@
+{
+  "cbmc": {
+    "harness": "harness.c",
+    "sources": {},
+    "flags": [
+      "--bounds-check",
+      "--pointer-check",
+      "--pointer-overflow-check",
+      "--signed-overflow-check",
+      "--pointer-primitive-check",
+      "--unwinding-assertions",
+      "--no-standard-checks",
+      "--drop-unused-functions"
+    ],
+    "checks": [
+      {
+        "function": "check_safety",
+        "length": 8,
+        "unwind": 10
+      },
+      {
+        "function": "check_safety_steady",
+        "length": 8,
+        "unwind": 10
+      },
+      {
+        "function": "check_recovery_idempotent",
+        "length": 6,
+        "unwind": 8
+      },
+      {
+        "function": "witness_reclaim_reuse",
+        "length": 1,
+        "unwind": 6,
+        "expect": "reachable"
+      },
+      {
+        "function": "witness_migration_release",
+        "length": 1,
+        "unwind": 6,
+        "expect": "reachable"
+      }
+    ],
+    "mutants": [
+      {
+        "name": "authorize-before-t2",
+        "file": "formal/ledger/model.c",
+        "from": "    if (!l->up || l->c[s].st != C_LAUNCHED || !l->c[s].gated || l->rc[s].active) return 0;\n",
+        "to": "    if (!l->up || (l->c[s].st != C_LAUNCHED && l->c[s].st != C_RESERVED) || !l->c[s].gated || l->rc[s].active) return 0;\n",
+        "check": "check_safety"
+      },
+      {
+        "name": "overlapping-reclamation",
+        "file": "formal/ledger/model.c",
+        "from": "    if (l->c[s].st != C_FENCED || l->rc[s].active) return;\n",
+        "to": "    if (l->c[s].st != C_FENCED) return;\n",
+        "check": "check_safety"
+      },
+      {
+        "name": "snapshot-ignores-processes",
+        "file": "formal/ledger/model.c",
+        "from": "        if (step == 2 && alive_on(l, s)) {\n",
+        "to": "        if (0) {\n",
+        "check": "check_safety"
+      },
+      {
+        "name": "release-without-durable-write",
+        "file": "formal/ledger/model.c",
+        "from": "    if (!dwrite(l, s, R_RELEASED, l->c[s].gen, l->rec[s].proc, l->rec[s].mig)) return 0;\n",
+        "to": "    (void)dwrite(l, s, R_RELEASED, l->c[s].gen, l->rec[s].proc, l->rec[s].mig);\n",
+        "check": "check_safety"
+      },
+      {
+        "name": "count-fenced-as-unused",
+        "file": "formal/ledger/model.c",
+        "from": "        if (s < l->slot_count && l->c[s].st != C_RELEASED) n++;\n",
+        "to": "        if (s < l->slot_count && l->c[s].st != C_RELEASED && l->c[s].st != C_FENCED) n++;\n",
+        "check": "check_safety"
+      },
+      {
+        "name": "ignore-max-runs",
+        "file": "formal/ledger/model.c",
+        "from": "    if (used(l) >= l->max_runs) return 0;\n",
+        "to": "\n",
+        "check": "check_safety"
+      },
+      {
+        "name": "allocate-above-vm-slots",
+        "file": "formal/ledger/model.c",
+        "from": "    if (s >= l->cfg_slots || s >= l->slot_count) return 0;\n",
+        "to": "    if (s >= l->slot_count) return 0;\n",
+        "check": "check_safety"
+      },
+      {
+        "name": "admit-while-draining",
+        "file": "formal/ledger/model.c",
+        "from": "    if (!l->serving || l->marker != M_INIT || l->draining) return 0;\n",
+        "to": "    if (!l->serving || l->marker != M_INIT) return 0;\n",
+        "check": "check_safety"
+      },
+      {
+        "name": "accept-stale-completion",
+        "file": "formal/ledger/model.c",
+        "from": "    if (id != l->rc[s].id || gen != l->c[s].gen || seq != l->rc[s].seq || l->rc[s].gen != l->c[s].gen ||\n",
+        "to": "    if (gen != l->c[s].gen || seq != l->rc[s].seq || l->rc[s].gen != l->c[s].gen ||\n",
+        "check": "check_safety"
+      },
+      {
+        "name": "teardown-failure-as-success",
+        "file": "formal/ledger/model.c",
+        "from": "    if (!success) {\n",
+        "to": "    if (!success && step != 1) {\n",
+        "check": "check_safety"
+      },
+      {
+        "name": "skip-evidence-step",
+        "file": "formal/ledger/model.c",
+        "from": "    l->rc[s].step = step + 1;\n",
+        "to": "    l->rc[s].step = step + 2;\n",
+        "check": "check_safety"
+      },
+      {
+        "name": "recovery-frees-reserved",
+        "file": "formal/ledger/model.c",
+        "from": "        case R_RESERVED:\n",
+        "to": "        case R_RESERVED: cache_set(l, s, C_RELEASED, r.gen); break;\n",
+        "check": "check_safety"
+      },
+      {
+        "name": "missing-record-released",
+        "file": "formal/ledger/model.c",
+        "from": "            cache_set(l, s, C_UNKNOWN, 0);                   /* missing or unreadable: fenced */\n",
+        "to": "            cache_set(l, s, C_RELEASED, l->rec[s].gen);\n",
+        "check": "check_safety"
+      },
+      {
+        "name": "worker-without-round-trip",
+        "file": "formal/ledger/model.c",
+        "from": "        return 0;\n    *out = w;\n",
+        "to": "        ;\n    *out = w;\n",
+        "check": "check_safety"
+      },
+      {
+        "name": "released-not-rechecked",
+        "file": "formal/ledger/model.c",
+        "from": "            if (!alive_on(l, s) && ok(l)) {\n",
+        "to": "            if (ok(l)) {\n",
+        "check": "check_safety"
+      },
+      {
+        "name": "migration-skips-records",
+        "file": "formal/ledger/model.c",
+        "from": "            if (l->rec[s].st == R_FENCED && l->rec[s].mig == l->mseq) continue;   /* idempotent */\n",
+        "to": "            continue;\n",
+        "check": "check_safety"
+      },
+      {
+        "name": "admin-release-without-quiescence",
+        "file": "formal/ledger/model.c",
+        "from": "    if (!(rebooted || (quiet && ok(l)))) return;\n",
+        "to": "    if (!(rebooted || ok(l))) return;\n",
+        "check": "check_safety_steady"
+      },
+      {
+        "name": "rollback-without-lock",
+        "file": "formal/ledger/model.c",
+        "from": "    if (l->up || l->marker != M_INIT) return;\n",
+        "to": "    if (l->marker != M_INIT) return;\n",
+        "check": "check_safety"
+      },
+      {
+        "name": "clone-ignores-state",
+        "file": "formal/ledger/model.c",
+        "from": "    if (!l->up || l->c[s].st != C_RESERVED || l->c[s].gated) return;\n",
+        "to": "    if (!l->up) return;\n",
+        "check": "check_safety"
+      },
+      {
+        "name": "t2-failure-keeps-gate",
+        "file": "formal/ledger/model.c",
+        "from": "    l->c[s].gated = 0;                         /* gate closed without the byte: EOF */\n    l->c[s].st = C_FENCED;\n",
+        "to": "    l->c[s].st = C_LAUNCHED;\n",
+        "check": "check_safety"
+      },
+      {
+        "name": "recovery-skips-orphans",
+        "file": "formal/ledger/model.c",
+        "from": "            if (alive_on(l, s)) kill_slot(l, s);              /* orphan: kill, or refuse */\n            if (alive_on(l, s)) {\n",
+        "to": "            if (0) {\n",
+        "check": "check_safety"
+      }
+    ]
+  }
+}
