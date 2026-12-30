@@ -49,6 +49,11 @@ typedef struct {
      * state/ and the host: */
     int pre_ledger_state;       /* any run, build, job or VM record, per-VM cgroup or pool-uid process */
     int prior_ledger_use;       /* state/ shows a ledger existed: its absence is refused */
+    /* 0: the runner (creates, migrates, raises). HV_LEDGER_ADMIN: an admin
+     * command with the runner stopped: takes the lock, but only opens an
+     * initialized ledger as it is. HV_LEDGER_INSPECT: read-only, no lock and
+     * no write of any kind (ledger status while a runner runs). */
+    int mode;
 } HvLedgerOpen;
 
 typedef struct {
@@ -72,6 +77,8 @@ typedef struct {
     int migrated;               /* this open ran (or resumed) a migration */
     uint64_t dropped;           /* worker answers refused */
 } HvLedger;
+
+enum { HV_LEDGER_ADMIN = 1, HV_LEDGER_INSPECT = 2 };
 
 /* §7 steps 1-3 and the marker state machine (§3.4), migration included (§9):
  * 0 with every slot either known or fenced with its generation unknown
@@ -107,5 +114,16 @@ int hv_ledger_used(const HvLedger *L);
 int hv_ledger_pick(const HvLedger *L);
 /* Slots fenced with their generation unknown (released by operator recovery only). */
 int hv_ledger_ambiguous(const HvLedger *L);
+
+/* Operator recovery (§10), with the runner stopped (HV_LEDGER_ADMIN), after
+ * the caller has established host quiescence: slot s, whose generation is
+ * unknown (missing or unreadable record), gets its file moved into
+ * quarantine/ (kept, never read for decisions) and a fresh released record.
+ * 0, or -1 (nothing changed in the ledger). */
+int hv_ledger_quarantine_reset(HvLedger *L, int s, char *why, size_t n);
+
+/* §9 rollback: the marker becomes rolled_back, durably (the caller has
+ * checked every precondition, under the lock). 0 or -1. */
+int hv_ledger_mark_rolled_back(HvLedger *L, char *why, size_t n);
 
 #endif

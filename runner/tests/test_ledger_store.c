@@ -670,4 +670,81 @@ UTEST(store, batch_reads_and_refuses_like_single)
     rm();
 }
 
+static HvLedgerOpen mode_opts(int slots, int mode)
+{
+    HvLedgerOpen o = opts(slots, 0);
+    o.mode = mode;
+    return o;
+}
+
+UTEST(store, inspect_is_read_only_and_lock_free)
+{
+    mk();
+    HvLedger A, I;
+    ASSERT_EQ(0, open_l(&A, opts(2, 0)));            /* a runner holds the lock */
+    put("1.json.tmp", "half");
+    ASSERT_EQ(0, open_l(&I, mode_opts(2, HV_LEDGER_INSPECT)));
+    EXPECT_EQ(1, I.stale_tmp);                       /* counted, not removed */
+    EXPECT_EQ(0, hv_ledger_ambiguous(&I));
+    EXPECT_EQ(-1, I.lockfd);
+    char t[64];
+    EXPECT_EQ(0, file_text("1.json.tmp", t, sizeof t));
+    hv_ledger_close(&I);
+    hv_ledger_close(&A);
+    rm();
+}
+
+UTEST(store, admin_open_never_creates_or_migrates)
+{
+    mk();
+    HvLedger L;
+    EXPECT_EQ(-1, open_l(&L, mode_opts(2, HV_LEDGER_ADMIN)));   /* no ledger: not created */
+    EXPECT_NE(0, access(dir, F_OK));
+    ASSERT_EQ(0, open_l(&L, opts(2, 0)));
+    hv_ledger_close(&L);
+    ASSERT_EQ(0, open_l(&L, mode_opts(4, HV_LEDGER_ADMIN)));     /* opened as it is: no raise */
+    EXPECT_EQ(2, L.m.slot_count);
+    hv_ledger_close(&L);
+    rm();
+}
+
+UTEST(store, quarantine_reset_only_for_an_unknown_generation)
+{
+    mk();
+    HvLedger L;
+    ASSERT_EQ(0, open_l(&L, opts(2, 1)));            /* both fenced (migration) */
+    hv_ledger_close(&L);
+    put("1.json", "not a record");
+    ASSERT_EQ(0, open_l(&L, mode_opts(2, HV_LEDGER_ADMIN)));
+    EXPECT_EQ(0, L.slot[1].known);
+    EXPECT_EQ(-1, hv_ledger_quarantine_reset(&L, 0, NULL, 0));   /* known: evidence only */
+    ASSERT_EQ(0, hv_ledger_quarantine_reset(&L, 1, NULL, 0));
+    EXPECT_EQ((int)HV_LS_RELEASED, (int)L.slot[1].rec.state);
+    hv_ledger_close(&L);
+    char q[400];
+    snprintf(q, sizeof q, "%s/quarantine", dir);
+    EXPECT_EQ(0, access(q, F_OK));                   /* the unreadable file is kept */
+    ASSERT_EQ(0, open_l(&L, opts(2, 1)));
+    EXPECT_EQ(1, L.slot[1].known);
+    EXPECT_EQ(1, hv_ledger_used(&L));                /* slot 0 still fenced */
+    hv_ledger_close(&L);
+    rm();
+}
+
+UTEST(store, rolled_back_marker_then_refenced_on_next_start)
+{
+    mk();
+    HvLedger L;
+    ASSERT_EQ(0, open_l(&L, opts(2, 0)));
+    hv_ledger_close(&L);
+    ASSERT_EQ(0, open_l(&L, mode_opts(2, HV_LEDGER_ADMIN)));
+    ASSERT_EQ(0, hv_ledger_mark_rolled_back(&L, NULL, 0));
+    hv_ledger_close(&L);
+    ASSERT_EQ(0, open_l(&L, opts(2, 0)));
+    EXPECT_EQ((int)HV_LMO_AFTER_ROLLBACK, (int)L.m.origin);
+    EXPECT_EQ(2, hv_ledger_used(&L));
+    hv_ledger_close(&L);
+    rm();
+}
+
 UTEST_MAIN();

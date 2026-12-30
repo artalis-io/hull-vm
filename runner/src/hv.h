@@ -22,6 +22,7 @@
 
 #include <keel/keel.h>
 #include "ledger.h"
+#include <stdio.h>
 #include <sh_json.h>
 
 #define HV_VERSION "0.5.0"
@@ -802,6 +803,11 @@ void hv_priv_ledger_probe_run(HvProbe *p);
 void hv_priv_ledger_probe_done(HvProbe *p, uint64_t now_ms);
 int  hv_priv_ledger_probe_now(int slot);      /* reset a slot's backoff (ledger probe) */
 void hv_priv_ledger_health(ShJsonWriter *w, uint64_t now_ms);
+/* §9 step 1: no T1 after this returns (reserve refuses "draining"). */
+void hv_priv_ledger_drain(void);
+/* The ledger admin commands (§9, §10), with the runner stopped except for
+ * status: argv[0] is "status" or "release". 0 or -1 (e). */
+int  hv_priv_ledger_admin(int argc, char **argv, FILE *out, HvErr *e);
 
 typedef struct HvManager HvManager;
 HvManager *hv_manager_new(HvConfig *c, const HvBackend *be, KlHttpServer *srv,

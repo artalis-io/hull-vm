@@ -216,7 +216,7 @@ static int take_lock(HvLedger *L, char *why, size_t n)
  * are removed (their content was never acknowledged: §5); any other entry
  * outside §3.1 refuses. *records: whether any <s>.json exists; *marker:
  * whether LEDGER exists; *beyond: the highest record slot. */
-static int enumerate(HvLedger *L, int *marker, int *records, int *beyond, char *why, size_t n)
+static int enumerate(HvLedger *L, int readonly, int *marker, int *records, int *beyond, char *why, size_t n)
 {
     *marker = 0;
     *records = 0;
@@ -264,6 +264,10 @@ static int enumerate(HvLedger *L, int *marker, int *records, int *beyond, char *
         break;
     }
     closedir(d);
+    if (readonly) {
+        L->stale_tmp = nstale;   /* counted, not removed */
+        return rc;
+    }
     for (int i = 0; rc == 0 && i < nstale; i++) {
         if (hv_ledger_remove_stale_tmp(L->dfd, stale[i], L->owner, why, n) < 0) rc = -1;
         else L->stale_tmp++;
@@ -457,15 +461,20 @@ int hv_ledger_open(HvLedger *L, const HvLedgerOpen *o, const HvLedgerEnv *env, c
     if (!env->parse || !env->digest || !env->entropy) return fail(why, n, "no parse worker, digest or entropy", NULL);
     struct stat st;
     int absent = lstat(o->dir, &st) != 0 && errno == ENOENT;
+    if (absent && o->mode) return fail(why, n, "there is no ledger", NULL);
     if (absent) {
         if (o->prior_ledger_use) return fail(why, n, "the ledger is missing, but state/ shows it was in use", NULL);
         if (mkdir(o->dir, 0700) != 0 || flush_parent(o->dir) != 0)
             return fail(why, n, "cannot create the ledger directory", strerror(errno));
     }
     if (hv_ledger_dir_open(o->dir, o->owner, &L->dfd, why, n) != 0) return -1;
-    if (take_lock(L, why, n) != 0) goto out;
+    if (o->mode != HV_LEDGER_INSPECT && take_lock(L, why, n) != 0) goto out;
     int marker, records, beyond;
-    if (enumerate(L, &marker, &records, &beyond, why, n) != 0) goto out;
+    if (enumerate(L, o->mode == HV_LEDGER_INSPECT, &marker, &records, &beyond, why, n) != 0) goto out;
+    if (!marker && o->mode) {
+        fail(why, n, "the ledger has no marker", NULL);
+        goto out;
+    }
     if (!marker) {
         /* Uninitialized: only a directory created before the first marker was durable. */
         if (records) {
@@ -498,6 +507,14 @@ int hv_ledger_open(HvLedger *L, const HvLedgerOpen *o, const HvLedgerEnv *env, c
         }
         L->m = m;
         L->x.slot_count = m.slot_count;
+        if (o->mode == HV_LEDGER_INSPECT) {
+            load(L);              /* whatever the marker says: shown, never changed */
+            return 0;
+        }
+        if (o->mode && m.state != HV_LM_INITIALIZED) {
+            fail(why, n, "the ledger is not initialized (start the runner to complete it)", NULL);
+            goto out;
+        }
         if (m.state == HV_LM_ROLLED_BACK &&
             set_marker(L, HV_LM_MIGRATING, HV_LMO_AFTER_ROLLBACK, m.slot_count, why, n) != 0)
             goto out;
@@ -512,7 +529,7 @@ int hv_ledger_open(HvLedger *L, const HvLedgerOpen *o, const HvLedgerEnv *env, c
         goto out;
     }
     if (!L->migrated) load(L);
-    if (raise_count(L, why, n) != 0) goto out;
+    if (!o->mode && raise_count(L, why, n) != 0) goto out;
     return 0;
 out:
     hv_ledger_close(L);
@@ -613,4 +630,37 @@ int hv_ledger_ambiguous(const HvLedger *L)
     int a = 0;
     for (int s = 0; s < L->m.slot_count; s++) a += !L->slot[s].known;
     return a;
+}
+
+int hv_ledger_quarantine_reset(HvLedger *L, int s, char *why, size_t n)
+{
+    if (L->lockfd < 0) return fail(why, n, "not opened under the lock", NULL);
+    if (s < 0 || s >= L->m.slot_count) return fail(why, n, "no such slot", NULL);
+    if (L->slot[s].known) return fail(why, n, "the slot's generation is known: release it on evidence", NULL);
+    if (mkdirat(L->dfd, "quarantine", 0700) != 0 && errno != EEXIST)
+        return fail(why, n, "cannot create quarantine/", strerror(errno));
+    int q = openat(L->dfd, "quarantine", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    struct stat st;
+    if (q < 0 || fstat(q, &st) != 0 || st.st_uid != L->owner || (st.st_mode & 07777) != 0700) {
+        if (q >= 0) close(q);
+        return fail(why, n, "quarantine/ is not the runner's, mode 0700", NULL);
+    }
+    char name[16], kept[64];
+    slot_name(s, name);
+    snprintf(kept, sizeof kept, "%s.%llu", name, (unsigned long long)now(L));
+    if (renameat(L->dfd, name, q, kept) != 0 && errno != ENOENT) {
+        int err = errno;
+        close(q);
+        return fail(why, n, "cannot move the record into quarantine/", strerror(err));
+    }
+    int fq = hv_ledger_flush(q);
+    close(q);
+    if (fq != 0 || hv_ledger_flush(L->dfd) != 0) return fail(why, n, "cannot flush the ledger directory", NULL);
+    return establish(L, s, 1, why, n);
+}
+
+int hv_ledger_mark_rolled_back(HvLedger *L, char *why, size_t n)
+{
+    if (L->lockfd < 0) return fail(why, n, "not opened under the lock", NULL);
+    return set_marker(L, HV_LM_ROLLED_BACK, L->m.origin, L->m.slot_count, why, n);
 }

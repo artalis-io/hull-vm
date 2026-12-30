@@ -2349,6 +2349,48 @@ static void h_health(KlHttpRequest *req, KlHttpResponse *res, void *ud)
     respond(res, 200, hv_json_take(&j));
 }
 
+/* The ledger admin commands that act on the running runner (proposal §9,
+ * §10): root only in system mode. */
+static int ledger_admin_ok(HvManager *m, KlHttpRequest *req, HvErr *e)
+{
+    Caller c;
+    if (authorize(m, req, &c, e) != 0) return -1;
+    if (m->c->system && c.uid != 0) {
+        hv_err_set(e, HV_PRIV, "not_root", "the ledger commands are root's");
+        return -1;
+    }
+    return 0;
+}
+
+static void h_ledger_drain(KlHttpRequest *req, KlHttpResponse *res, void *ud)
+{
+    (void)ud;
+    HvErr e = {0};
+    if (ledger_admin_ok(g_m, req, &e) != 0) return respond_err(res, &e);
+    hv_priv_ledger_drain();
+    respond(res, 200, hv_strdup("{\"ok\":true,\"draining\":true}"));
+}
+
+static void h_ledger_probe(KlHttpRequest *req, KlHttpResponse *res, void *ud)
+{
+    (void)ud;
+    HvErr e = {0};
+    SHArena *a = NULL;
+    if (ledger_admin_ok(g_m, req, &e) != 0) return respond_err(res, &e);
+    ShJsonValue *v = body_json(req, &a, &e);
+    const ShJsonValue *sv = v ? sh_json_get(v, "slot") : NULL;
+    int slot = sv && sh_json_type(sv) == SH_JSON_NUMBER ? (int)sh_json_as_int(sv, -1) : -1;
+    if (a) sh_arena_free(a);
+    if (e.code) return respond_err(res, &e);
+    if (hv_priv_ledger_probe_now(slot) != 0) {
+        hv_err_set(&e, HV_NOT_FOUND, "not_fenced", "slot %d is not waiting on evidence", slot);
+        return respond_err(res, &e);
+    }
+    char b[64];
+    snprintf(b, sizeof b, "{\"ok\":true,\"slot\":%d}", slot);
+    respond(res, 200, hv_strdup(b));
+}
+
 static void h_stage(KlHttpRequest *req, KlHttpResponse *res, void *ud)
 {
     (void)ud;
@@ -3165,6 +3207,8 @@ int hv_api_register(KlHttpServer *s, HvManager *m)
     KlHttpBodyReaderFactory buf = kl_http_body_reader_buffer;
     int rc = 0;
     rc |= kl_http_server_route(s, "GET", "/v1/health", h_health, NULL, NULL);
+    rc |= kl_http_server_route(s, "POST", "/v1/ledger/drain", h_ledger_drain, max, buf);
+    rc |= kl_http_server_route(s, "POST", "/v1/ledger/probe", h_ledger_probe, max, buf);
     rc |= kl_http_server_route(s, "POST", "/v1/stage", h_stage, max, buf);
     rc |= kl_http_server_route(s, "GET", "/v1/stages/:id", h_stage_get, NULL, NULL);
     rc |= kl_http_server_route(s, "POST", "/v1/builds", h_build, max, buf);

@@ -9,6 +9,7 @@
  */
 #include "hv.h"
 
+#include "ledger_io.h"
 #include "ledger_store.h"
 
 #include <dirent.h>
@@ -130,7 +131,7 @@ static int names_generation(const char *sub, const char *name)
     return found;
 }
 
-int hv_priv_ledger_open(HvErr *e)
+static int ledger_open_mode(int mode, HvErr *e)
 {
     G.c = hv_priv_config();
     G.be = hv_priv_backend();
@@ -141,7 +142,7 @@ int hv_priv_ledger_open(HvErr *e)
         hv_err_set(e, HV_DEPENDENCY, "ledger", "cannot read this boot's identity");
         return -1;
     }
-    HvLedgerOpen o = {.dir = dir, .owner = geteuid(), .cfg_slots = G.c->vm.slots};
+    HvLedgerOpen o = {.dir = dir, .owner = geteuid(), .cfg_slots = G.c->vm.slots, .mode = mode};
     o.expect.evidence = G.be->evidence_kind ? G.be->evidence_kind(G.c) : HV_LE_PID;
     if (G.c->cgroup_vms[0]) {
         snprintf(G.cgroup_vms, sizeof G.cgroup_vms, "/sys/fs/cgroup/%s", G.c->cgroup_vms);
@@ -161,13 +162,23 @@ int hv_priv_ledger_open(HvErr *e)
     G.open = rc == 0;
     pthread_mutex_unlock(&LL);
     if (rc != 0) {
-        hv_err_set(e, HV_FAILED, "ledger", "the slot ledger refuses to serve: %s", why);
+        hv_err_set(e, HV_FAILED, "ledger", mode ? "cannot open the slot ledger: %s" : "the slot ledger refuses to serve: %s",
+                   why);
         return -1;
     }
+    if (mode) return 0;
+    /* For the ledger admin commands, which run outside the runner's unit
+     * and cannot learn its cgroup from their own (§10). */
+    char cg[700];
+    hv_state(G.c, cg, sizeof cg, "runner.cgroup", NULL);
+    if (G.c->cgroup_vms[0]) (void)hv_write_file(cg, G.c->cgroup_vms, strlen(G.c->cgroup_vms), 0600);
+    else unlink(cg);
     hv_log("slot ledger", "\"slot_count\":%d,\"used\":%d,\"ambiguous\":%d,\"migrated\":%d,\"stale_tmp\":%d",
            G.L.m.slot_count, hv_ledger_used(&G.L), hv_ledger_ambiguous(&G.L), G.L.migrated, G.L.stale_tmp);
     return 0;
 }
+
+int hv_priv_ledger_open(HvErr *e) { return ledger_open_mode(0, e); }
 
 /* ── termination evidence (§8) ──────────────────────────────────────────── */
 
@@ -286,11 +297,26 @@ static int hold_ok(const HvSlotHold *h)
            !strcmp(G.L.slot[h->slot].rec.generation, h->gen);
 }
 
+static int draining;   /* §9 rollback step 1: no T1 once set (checked under LL) */
+
+void hv_priv_ledger_drain(void)
+{
+    pthread_mutex_lock(&LL);
+    draining = 1;
+    pthread_mutex_unlock(&LL);
+    hv_log("slot ledger: draining (no new reservation)", "\"used\":%d", hv_priv_slots_used());
+}
+
 int hv_priv_slot_reserve(int kind, const char *id, HvSlotHold *h, HvErr *e)
 {
     h->slot = -1;
     h->gen[0] = 0;
     pthread_mutex_lock(&LL);
+    if (draining) {
+        pthread_mutex_unlock(&LL);
+        hv_err_set(e, HV_BUSY, "draining", "the runner is draining for maintenance");
+        return -1;
+    }
     /* The host limit, atomically with the reservation (§2: used < max_runs). */
     int s = G.open && hv_ledger_used(&G.L) < G.c->limits.max_runs ? hv_ledger_pick(&G.L) : -1;
     if (s < 0) {
@@ -585,6 +611,243 @@ void hv_priv_ledger_health(ShJsonWriter *w, uint64_t now_ms)
     sh_json_write_kv_int(w, "stale_results", (int64_t)stale_results);
     sh_json_write_kv_int(w, "write_failures", (int64_t)write_failures);
     sh_json_write_kv_bool(w, "orphans_unresolved", orphans_left != 0);
+    sh_json_write_kv_bool(w, "draining", draining);
     sh_json_write_object_end(w);
     pthread_mutex_unlock(&LL);
+}
+
+/* ── the ledger admin commands (§9, §10), with the runner stopped ──────── */
+
+#ifdef __APPLE__
+#include <libproc.h>
+#endif
+
+/* ADMIN.log: every use, appended and flushed (§10). */
+static void admin_log(const char *cmd, const char *detail, const char *result)
+{
+    if (G.L.dfd < 0) return;
+    int fd = openat(G.L.dfd, "ADMIN.log", O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    char line[2048];
+    int k = snprintf(line, sizeof line, "{\"at\":%.3f,\"uid\":%d,\"command\":\"%s\",\"detail\":\"%s\",\"result\":\"%s\"}\n",
+                     hv_wall(), (int)getuid(), cmd, detail, result);
+    if (k > 0 && (size_t)k < sizeof line) (void)!write(fd, line, (size_t)k);
+    (void)hv_ledger_flush(fd);
+    close(fd);
+}
+
+/* Another process running the runner's executable (a runner, or a gated
+ * child that may still be root), apart from this one and its own children. */
+static int other_runner_process(void)
+{
+    char self[4096];
+    if (!realpath(G.c->exe, self)) return 1;
+#ifdef __APPLE__
+    int n = proc_listpids(PROC_ALL_PIDS, 0, NULL, 0);
+    if (n <= 0) return 1;
+    pid_t *p = calloc((size_t)n / sizeof(pid_t) + 64, sizeof *p);
+    if (!p) return 1;
+    n = proc_listpids(PROC_ALL_PIDS, 0, p, n + 64 * (int)sizeof(pid_t));
+    int found = 0;
+    for (int i = 0; i < n / (int)sizeof(pid_t) && !found; i++) {
+        if (p[i] <= 0 || p[i] == getpid()) continue;
+        char path[PROC_PIDPATHINFO_MAXSIZE];
+        struct proc_bsdinfo bi;
+        if (proc_pidpath(p[i], path, sizeof path) <= 0) continue;
+        if (proc_pidinfo(p[i], PROC_PIDTBSDINFO, 0, &bi, sizeof bi) == (int)sizeof bi && (pid_t)bi.pbi_ppid == getpid())
+            continue;
+        found = !strcmp(path, self);
+    }
+    free(p);
+    return found;
+#else
+    DIR *d = opendir("/proc");
+    if (!d) return 1;
+    int found = 0;
+    struct dirent *de;
+    while (!found && (de = readdir(d))) {
+        if (de->d_name[0] < '1' || de->d_name[0] > '9') continue;
+        pid_t pid = (pid_t)atoi(de->d_name);
+        if (pid == getpid()) continue;
+        char lp[64], path[4096], st[512];
+        snprintf(lp, sizeof lp, "/proc/%d/exe", (int)pid);
+        ssize_t k = readlink(lp, path, sizeof path - 1);
+        if (k <= 0) continue;
+        path[k] = 0;
+        if (strcmp(path, self)) continue;
+        snprintf(lp, sizeof lp, "/proc/%d/stat", (int)pid);
+        int fd = open(lp, O_RDONLY | O_CLOEXEC);
+        ssize_t r = fd >= 0 ? read(fd, st, sizeof st - 1) : -1;
+        if (fd >= 0) close(fd);
+        int ppid = -1;
+        if (r > 0) {
+            st[r] = 0;
+            char *rp = strrchr(st, ')');
+            if (rp) sscanf(rp + 2, "%*c %d", &ppid);
+        }
+        if (ppid == (int)getpid()) continue;
+        found = 1;
+    }
+    closedir(d);
+    return found;
+#endif
+}
+
+/* §10's quiet host, checked by the tool itself; why names the first failure. */
+static int host_quiescent(char *why, size_t n)
+{
+    if (other_runner_process()) return snprintf(why, n, "another process runs the runner's executable"), 0;
+    for (int s = 0; s < G.L.m.slot_count; s++) {
+        const HvLedgerSlot *x = &G.L.slot[s];
+        if (x->known && x->rec.has_process && hv_ledger_pid_evidence(&x->rec) != HV_EV_GONE)
+            return snprintf(why, n, "slot %d's recorded process may still exist", s), 0;
+    }
+#ifdef __linux__
+    if (G.c->cgroup_vms[0]) {
+        char vms[700];
+        snprintf(vms, sizeof vms, "/sys/fs/cgroup/%s", G.c->cgroup_vms);
+        DIR *d = opendir(vms);
+        if (!d && errno != ENOENT) return snprintf(why, n, "cannot list %s", vms), 0;
+        struct dirent *de;
+        while (d && (de = readdir(d))) {
+            if (de->d_name[0] == '.' || de->d_type != DT_DIR) continue;
+            char p[1000], buf[256];
+            snprintf(p, sizeof p, "%s/%s/cgroup.events", vms, de->d_name);
+            int fd = open(p, O_RDONLY | O_CLOEXEC);
+            ssize_t r = fd >= 0 ? read(fd, buf, sizeof buf - 1) : -1;
+            if (fd >= 0) close(fd);
+            if (r > 0) buf[r] = 0;
+            if (r <= 0 || !strstr(buf, "populated 0")) {
+                closedir(d);
+                return snprintf(why, n, "per-VM cgroup %s is populated or unreadable", de->d_name), 0;
+            }
+        }
+        if (d) closedir(d);
+    }
+    for (int i = 0; !strcmp(G.c->vm.isolation, "jailer") && i < G.c->vm.jail_uid_count; i++)
+        if (hv_uid_has_process((uid_t)(G.c->vm.jail_uid_base + i)))
+            return snprintf(why, n, "a process runs as slot uid %d", G.c->vm.jail_uid_base + i), 0;
+#endif
+#ifdef __APPLE__
+    /* Only for the sandbox's pool: a dev runner (isolation none) never
+     * touches the pool accounts. */
+    for (int i = 0; !strcmp(G.c->vm.isolation, "sandbox") && i < G.c->vm.sandbox_uid_count; i++) {
+        uid_t u = (uid_t)(G.c->vm.sandbox_uid_base + i);
+        int k = 0;
+        if (hv_pool_snapshot(u, NULL, 0, &k) != 0 || k != 0)
+            return snprintf(why, n, "pool uid %u has a process (or cannot be enumerated)", (unsigned)u), 0;
+        if (hv_pool_bootout(G.c, i, "-", (uint32_t)u, "admin") == HV_BOOTOUT_FAILED)
+            return snprintf(why, n, "pool uid %u's domain is not torn down or proven absent", (unsigned)u), 0;
+    }
+#endif
+    return 1;
+}
+
+static void print_rec(FILE *out, int s)
+{
+    static const char *const FR[] = {"", "recovery", "teardown", "migration", "write_failure"};
+    const HvLedgerSlot *x = &G.L.slot[s];
+    if (!x->known) {
+        fprintf(out, "{\"slot\":%d,\"state\":\"fenced\",\"generation\":null,\"why\":\"%s\"}\n", s, x->why);
+        return;
+    }
+    const HvSlotRec *r = &x->rec;
+    fprintf(out, "{\"slot\":%d,\"state\":\"%s\",\"generation\":\"%s\",\"seq\":%llu,\"owner\":\"%s\",\"fence\":%s%s%s%s}\n",
+            s, hv_ledger_state_name(r->state), r->generation, (unsigned long long)r->seq, r->owner_id,
+            r->state == HV_LS_FENCED ? "\"" : "null", r->state == HV_LS_FENCED ? FR[r->fence] : "",
+            r->state == HV_LS_FENCED ? "\"" : "", x->uncertain ? ",\"uncertain\":true" : "");
+}
+
+int hv_priv_ledger_admin(int argc, char **argv, FILE *out, HvErr *e)
+{
+    const char *cmd = argc > 0 ? argv[0] : "";
+    int require_empty = 0, confirmed = 0, quiescent = 0, slot = -1;
+    const char *gen = NULL;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--require-empty")) require_empty = 1;
+        else if (!strcmp(argv[i], "--operator-confirmed")) confirmed = 1;
+        else if (!strcmp(argv[i], "--host-quiescent")) quiescent = 1;
+        else if (!strcmp(argv[i], "--generation") && i + 1 < argc) gen = argv[++i];
+        else if (slot < 0 && argv[i][0] >= '0' && argv[i][0] <= '9') slot = atoi(argv[i]);
+        else {
+            hv_err_set(e, HV_USAGE, "usage", "unknown argument %s", argv[i]);
+            return -1;
+        }
+    }
+    if (!strcmp(cmd, "status") && !require_empty) {
+        if (ledger_open_mode(HV_LEDGER_INSPECT, e) != 0) return -1;
+        static const char *const MS[] = {"", "migrating", "initialized", "rolled_back"};
+        fprintf(out, "{\"marker\":\"%s\",\"slot_count\":%d,\"used\":%d,\"ambiguous\":%d,\"stale_tmp\":%d}\n",
+                MS[G.L.m.state], G.L.m.slot_count, hv_ledger_used(&G.L), hv_ledger_ambiguous(&G.L), G.L.stale_tmp);
+        for (int s = 0; s < G.L.m.slot_count; s++)
+            if (!G.L.slot[s].known || G.L.slot[s].rec.state != HV_LS_RELEASED || G.L.slot[s].uncertain) print_rec(out, s);
+        hv_ledger_close(&G.L);
+        return 0;
+    }
+    if (geteuid() != 0 && G.c && G.c->system) {
+        hv_err_set(e, HV_PRIV, "not_root", "ledger %s needs root", cmd);
+        return -1;
+    }
+    if (!strcmp(cmd, "status")) {         /* --require-empty: §9 step 3 */
+        if (!confirmed) {
+            hv_err_set(e, HV_USAGE, "usage", "--require-empty needs --operator-confirmed");
+            return -1;
+        }
+        if (ledger_open_mode(HV_LEDGER_ADMIN, e) != 0) return -1;   /* the lock: no runner can run */
+        char why[300] = "";
+        int ok = hv_ledger_ambiguous(&G.L) == 0;
+        if (!ok) snprintf(why, sizeof why, "a slot's generation is unknown");
+        for (int s = 0; ok && s < G.L.m.slot_count; s++)
+            if (G.L.slot[s].uncertain || G.L.slot[s].rec.state != HV_LS_RELEASED)
+                ok = 0, snprintf(why, sizeof why, "slot %d is not released", s);
+        if (ok) ok = host_quiescent(why, sizeof why);
+        int rc = -1;
+        if (ok && hv_ledger_mark_rolled_back(&G.L, why, sizeof why) == 0) rc = 0;
+        admin_log("status --require-empty --operator-confirmed", why, rc == 0 ? "rolled_back" : "refused");
+        hv_ledger_close(&G.L);
+        if (rc != 0) hv_err_set(e, HV_REFUSED, "not_empty", "rollback refused: %s", why);
+        else fprintf(out, "{\"ok\":true,\"marker\":\"rolled_back\"}\n");
+        return rc;
+    }
+    if (!strcmp(cmd, "release")) {        /* §10 */
+        if (slot < 0 || !gen) {
+            hv_err_set(e, HV_USAGE, "usage", "ledger release SLOT --generation G [--host-quiescent]");
+            return -1;
+        }
+        if (ledger_open_mode(HV_LEDGER_ADMIN, e) != 0) return -1;
+        char why[300] = "", detail[400];
+        int rc = -1;
+        if (slot >= G.L.m.slot_count) {
+            snprintf(why, sizeof why, "no slot %d", slot);
+        } else if (!G.L.slot[slot].known) {
+            /* Generation unknown: only on a quiet host, and only through quarantine. */
+            if (strcmp(gen, "unknown")) snprintf(why, sizeof why, "slot %d's generation is unknown: use --generation unknown", slot);
+            else if (!quiescent) snprintf(why, sizeof why, "an unknown generation needs --host-quiescent");
+            else if (host_quiescent(why, sizeof why) && hv_ledger_quarantine_reset(&G.L, slot, why, sizeof why) == 0)
+                rc = 0, snprintf(why, sizeof why, "host quiescent; the record quarantined");
+        } else if (strcmp(G.L.slot[slot].rec.generation, gen)) {
+            snprintf(why, sizeof why, "slot %d has generation %s", slot, G.L.slot[slot].rec.generation);
+        } else if (G.L.slot[slot].rec.state == HV_LS_RELEASED && !G.L.slot[slot].uncertain) {
+            rc = 0, snprintf(why, sizeof why, "already released");
+        } else {
+            int ev = evidence_for(&G.L.slot[slot].rec, 1);
+            if (ev != HV_EV_GONE && quiescent && host_quiescent(why, sizeof why)) ev = HV_EV_GONE;
+            else if (ev != HV_EV_GONE && !why[0])
+                snprintf(why, sizeof why, "the evidence is %s", ev == HV_EV_ALIVE ? "alive" : "unknown");
+            if (ev == HV_EV_GONE) {
+                settle_ev(slot, 0, HV_LF_RECOVERY, 1, HV_EV_GONE);
+                if (G.L.slot[slot].rec.state == HV_LS_RELEASED && !G.L.slot[slot].uncertain)
+                    rc = 0, snprintf(why, sizeof why, quiescent ? "released (host quiescent)" : "released on evidence");
+                else snprintf(why, sizeof why, "the release was not durable");
+            }
+        }
+        snprintf(detail, sizeof detail, "slot %d generation %s%s: %s", slot, gen, quiescent ? " --host-quiescent" : "", why);
+        admin_log("release", detail, rc == 0 ? "released" : "refused");
+        hv_ledger_close(&G.L);
+        if (rc != 0) hv_err_set(e, HV_REFUSED, "not_released", "%s", why);
+        else fprintf(out, "{\"ok\":true,\"slot\":%d,\"detail\":\"%s\"}\n", slot, why);
+        return rc;
+    }
+    hv_err_set(e, HV_USAGE, "usage", "ledger status [--require-empty --operator-confirmed] | release SLOT --generation G [--host-quiescent] | probe SLOT | drain");
+    return -1;
 }
