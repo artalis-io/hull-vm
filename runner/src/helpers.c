@@ -104,6 +104,85 @@ int hv_parse_untrusted(const HvConfig *c, const char *kind, const char *path, ui
     return 0;
 }
 
+/* A ledger file's bytes, already read and checked by root through their
+ * descriptor (ledger_io.c), parsed by the sealed worker as the helper uid
+ * (docs/proposals/2026-12-30-slot-ledger.md §3.3). The worker reads them
+ * from an unlinked copy root wrote, and its answer must be exactly
+ * `answer_size` bytes. The caller then accepts it only through
+ * hv_ledger_accept / hv_ledger_marker_accept: nothing here trusts it.
+ * 0 with the answer; -1 if the worker failed, timed out, refused the
+ * document (exit 5) or answered with any other length. */
+int hv_ledger_worker(const HvConfig *c, int marker, const char *bytes, size_t len, uint64_t request,
+                     int slot, void *answer, size_t answer_size, HvErr *e)
+{
+    char empty[700];
+    hv_state(c, empty, sizeof empty, "empty", NULL);
+    if (hv_mkdirs(empty, 0755) != 0 || chmod(empty, 0755) != 0) {
+        hv_err_set(e, HV_FAILED, "parse_worker", "cannot create %s", empty);
+        return -1;
+    }
+    char ip[760], op[760];
+    snprintf(ip, sizeof ip, "%s/.ledger-in-XXXXXX", empty);
+    snprintf(op, sizeof op, "%s/.ledger-out-XXXXXX", empty);
+    int in = mkstemp(ip);
+    if (in < 0) {
+        hv_err_set(e, HV_FAILED, "parse_worker", "cannot create the worker's input");
+        return -1;
+    }
+    unlink(ip);
+    hv_set_cloexec(in);
+    int out = mkstemp(op);
+    if (out < 0) {
+        close(in);
+        hv_err_set(e, HV_FAILED, "parse_worker", "cannot create the worker's output");
+        return -1;
+    }
+    unlink(op);
+    hv_set_cloexec(out);
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(in, bytes + off, len - off);
+        if (w < 0 && errno == EINTR) continue;
+        if (w <= 0) break;
+        off += (size_t)w;
+    }
+    if (off != len || lseek(in, 0, SEEK_SET) != 0) {
+        close(in);
+        close(out);
+        hv_err_set(e, HV_FAILED, "parse_worker", "cannot prepare the worker's input");
+        return -1;
+    }
+    char rq[24], sl[16];
+    snprintf(rq, sizeof rq, "%llu", (unsigned long long)request);
+    snprintf(sl, sizeof sl, "%d", slot);
+    const char *argv[] = {c->exe, "parse-worker", marker ? "ledger-marker" : "ledger-record", empty, rq, sl, NULL};
+    const char *envp[] = {"PATH=/usr/bin:/bin", "LC_ALL=C", "HOME=/nonexistent", NULL};
+    HvSpawn s = {.argv = argv, .envp = envp, .cwd = "/", .uid = c->helper_uid, .gid = c->helper_gid,
+                 .drop = hv_drop_for(c->helper_uid), .timeout_s = 10, .out_max = 4096, .stdout_fd = out,
+                 .stdin_fd = in};
+    int status = 0;
+    char *log = NULL;
+    size_t ln = 0;
+    int rc = hv_run(&s, &status, &log, &ln);
+    free(log);
+    close(in);
+    if (rc != 0 || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        close(out);
+        hv_err_set(e, HV_FAILED, "ledger_unreadable", "the parse worker refused or failed (status %d)", status);
+        return -1;
+    }
+    struct stat st;
+    ssize_t r = -1;
+    if (fstat(out, &st) == 0 && st.st_size == (off_t)answer_size && lseek(out, 0, SEEK_SET) == 0)
+        r = read(out, answer, answer_size);
+    close(out);
+    if (r != (ssize_t)answer_size) {
+        hv_err_set(e, HV_FAILED, "ledger_unreadable", "the parse worker's answer is not one answer");
+        return -1;
+    }
+    return 0;
+}
+
 /* `hull verify --binary APP [--developer-key KEYFILE] PKG` as the helper uid,
  * in a private temp directory the helper owns (its HOME and cache). The key
  * file holds key_hex, the trusted signer's key, if any. Its output (16 KiB)

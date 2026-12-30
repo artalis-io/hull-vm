@@ -6,7 +6,9 @@
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
+#include "hv.h"
 #include "ledger.h"
+#include "ledger_parse.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -208,7 +210,7 @@ UTEST(ledger, state_specific_fields)
 typedef struct {
     char bytes[HV_LEDGER_BYTES_MAX + 1];
     int len;
-    unsigned char digest[32];
+    char digest[65];
     HvLedgerAnswer a;
 } Case;
 
@@ -218,8 +220,9 @@ static Case honest(HvLedgerState st)
     memset(&c, 0, sizeof c);
     c.a.rec = rec(st);
     c.len = hv_ledger_rec_encode(&c.a.rec, c.bytes, sizeof c.bytes);
-    memset(c.digest, 0x5a, 32);                /* the digest root computed; the worker echoes it */
-    memcpy(c.a.digest, c.digest, 32);
+    memset(c.digest, 'a', 64);                 /* the digest root computed; the worker echoes it */
+    c.digest[64] = 0;
+    memcpy(c.a.digest, c.digest, 65);
     c.a.request = 41;
     c.a.slot = 7;
     return c;
@@ -252,7 +255,7 @@ UTEST(ledger, binding_request_slot_digest)
     Case c = honest(HV_LS_FENCED);
     Case f = c; f.a.request = 40; EXPECT_EQ(-1, accept(&f, &CG));             /* a stale request */
     f = c; f.a.slot = 6; EXPECT_EQ(-1, accept(&f, &CG));
-    f = c; f.a.digest[31] ^= 1; EXPECT_EQ(-1, accept(&f, &CG));
+    f = c; f.a.digest[31] = 'b'; EXPECT_EQ(-1, accept(&f, &CG));
     /* The record naming another slot than its file. */
     f = c; f.a.rec.slot = 6;
     f.len = hv_ledger_rec_encode(&f.a.rec, f.bytes, sizeof f.bytes);
@@ -322,6 +325,105 @@ UTEST(ledger, marker)
     m.slot_count = 4097; EXPECT_EQ(-1, hv_ledger_marker_valid(&m, NULL, 0));
     m.slot_count = 4096; EXPECT_EQ(0, hv_ledger_marker_valid(&m, NULL, 0));
     m.state = (HvMarkerState)4; EXPECT_EQ(-1, hv_ledger_marker_valid(&m, NULL, 0));
+}
+
+/* ── the parse worker's side (ledger_parse.c) ──────────────────────────── */
+
+static int parse_text(const char *text, HvSlotRec *r)
+{
+    SHArena *a = NULL;
+    ShJsonValue *v = hv_json_parse(text, strlen(text), &a);
+    int rc = v ? hv_ledger_parse_rec(v, r, NULL, 0) : -1;
+    if (a) sh_arena_free(a);
+    return rc;
+}
+
+/* The honest record's text with `from` replaced by `to` (once). */
+static int parse_edit(const char *from, const char *to, HvSlotRec *r)
+{
+    HvSlotRec h = rec(HV_LS_FENCED);
+    char b[HV_LEDGER_BYTES_MAX + 1], e[HV_LEDGER_BYTES_MAX + 64];
+    hv_ledger_rec_encode(&h, b, sizeof b);
+    char *p = strstr(b, from);
+    if (!p) return 99;
+    snprintf(e, sizeof e, "%.*s%s%s", (int)(p - b), b, to, p + strlen(from));
+    return parse_text(e, r);
+}
+
+UTEST(ledger_parse, round_trip_through_root)
+{
+    for (int st = HV_LS_RESERVED; st <= HV_LS_RELEASED; st++) {
+        Case c = honest((HvLedgerState)st);
+        HvSlotRec r;
+        ASSERT_EQ(0, parse_text(c.bytes, &r));
+        EXPECT_EQ(0, memcmp(&r, &c.a.rec, sizeof r));
+        Case w = c;
+        w.a.rec = r;
+        EXPECT_EQ(0, accept(&w, &CG));
+    }
+}
+
+UTEST(ledger_parse, strict)
+{
+    HvSlotRec r;
+    EXPECT_EQ(-1, parse_edit("\"seq\":3,", "\"seq\":3,\"seq\":4,", &r));                 /* duplicate key */
+    EXPECT_EQ(-1, parse_edit("\"seq\":3,", "\"seq\":3,\"extra\":1,", &r));               /* unknown key */
+    EXPECT_EQ(-1, parse_edit("\"id\":\"j-abc_DEF-123\"}", "\"id\":\"j-abc_DEF-123\",\"id\":\"x\"}", &r));
+    EXPECT_EQ(-1, parse_edit("\"seq\":3,", "", &r));                                     /* missing */
+    EXPECT_EQ(-1, parse_edit("\"seq\":3,", "\"seq\":\"3\",", &r));                       /* a string */
+    EXPECT_EQ(-1, parse_edit("\"seq\":3,", "\"seq\":3.5,", &r));                         /* not integral */
+    EXPECT_EQ(-1, parse_edit("\"seq\":3,", "\"seq\":-3,", &r));
+    EXPECT_EQ(-1, parse_edit("\"seq\":3,", "\"seq\":9007199254740992,", &r));            /* 2^53 */
+    EXPECT_EQ(-1, parse_edit("hull-vm-slot/1", "hull-vm-slot/2", &r));                   /* a later schema */
+    EXPECT_EQ(-1, parse_edit("\"state\":\"fenced\"", "\"state\":\"free\"", &r));
+    EXPECT_EQ(-1, parse_edit("\"kind\":\"cgroup\",", "\"kind\":\"cgroup\",\"uid\":1,", &r));
+    EXPECT_EQ(-1, parse_edit("\"since_seq\":2}", "\"since_seq\":2,\"x\":0}", &r));
+    EXPECT_EQ(-1, parse_text("[]", &r));
+    EXPECT_EQ(-1, parse_text("{}", &r));
+}
+
+UTEST(ledger_parse, accepted_parse_but_not_canonical)
+{
+    /* "3e0" parses as 3, and whitespace is fine to a parser: the fields are
+     * right, but root refuses the bytes, which are not its encoding. */
+    Case c = honest(HV_LS_FENCED);
+    char *p = strstr(c.bytes, "\"seq\":3,");
+    ASSERT_TRUE(p != NULL);
+    char e[HV_LEDGER_BYTES_MAX + 8];
+    snprintf(e, sizeof e, "%.*s\"seq\": 3e0,%s", (int)(p - c.bytes), c.bytes, p + strlen("\"seq\":3,"));
+    HvSlotRec r;
+    ASSERT_EQ(0, parse_text(e, &r));
+    Case w = c;
+    snprintf(w.bytes, sizeof w.bytes, "%s", e);
+    w.len = (int)strlen(e);
+    w.a.rec = r;
+    EXPECT_EQ(-1, accept(&w, &CG));
+}
+
+UTEST(ledger_parse, marker)
+{
+    HvMarker m;
+    memset(&m, 0, sizeof m);
+    m.state = HV_LM_INITIALIZED;
+    m.origin = HV_LMO_FRESH;
+    m.slot_count = 4;
+    m.seq = 2;
+    snprintf(m.boot_id, sizeof m.boot_id, "%s", "4f3c2a1b-0d9e-4c8b-a7f6-5e4d3c2b1a09");
+    char b[HV_LEDGER_BYTES_MAX + 1];
+    int k = hv_ledger_marker_encode(&m, b, sizeof b);
+    ASSERT_GT(k, 0);
+    SHArena *a = NULL;
+    ShJsonValue *v = hv_json_parse(b, (size_t)k, &a);
+    HvLedgerMarkerAnswer ans;
+    memset(&ans, 0, sizeof ans);
+    ASSERT_EQ(0, hv_ledger_parse_marker(v, &ans.m, NULL, 0));
+    sh_arena_free(a);
+    ans.request = 9;
+    memset(ans.digest, 'c', 64);
+    EXPECT_EQ(0, hv_ledger_marker_accept(b, (size_t)k, ans.digest, 9, &ans, NULL, 0));
+    EXPECT_EQ(-1, hv_ledger_marker_accept(b, (size_t)k, ans.digest, 8, &ans, NULL, 0));
+    ans.m.slot_count = 5;                                                               /* forged */
+    EXPECT_EQ(-1, hv_ledger_marker_accept(b, (size_t)k, ans.digest, 9, &ans, NULL, 0));
 }
 
 UTEST_MAIN();

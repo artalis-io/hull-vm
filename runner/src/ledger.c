@@ -211,11 +211,11 @@ int hv_ledger_marker_encode(const HvMarker *m, char *out, size_t n)
     return finish(&o, out, n);
 }
 
-int hv_ledger_accept(const char *bytes, size_t len, const unsigned char digest[32], uint64_t request,
+int hv_ledger_accept(const char *bytes, size_t len, const char digest[65], uint64_t request,
                      int slot, const HvLedgerAnswer *a, const HvLedgerExpect *x, char *why, size_t n)
 {
     if (len > HV_LEDGER_BYTES_MAX) return fail(why, n, "record over 4096 bytes");
-    if (a->request != request || a->slot != slot || memcmp(a->digest, digest, 32) != 0)
+    if (a->request != request || a->slot != slot || memcmp(a->digest, digest, 65) != 0)
         return fail(why, n, "the worker's answer is for another request, slot or content");
     if (hv_ledger_rec_valid(&a->rec, why, n) != 0) return -1;
     if (a->rec.slot != slot) return fail(why, n, "the record names another slot than its file");
@@ -234,6 +234,20 @@ int hv_ledger_accept(const char *bytes, size_t len, const unsigned char digest[3
         if ((uint64_t)x->uid_base + (uint64_t)slot != (uint64_t)a->rec.uid)
             return fail(why, n, "pool uid is not uid_base + slot");
     }
+    return 0;
+}
+
+int hv_ledger_marker_accept(const char *bytes, size_t len, const char digest[65], uint64_t request,
+                            const HvLedgerMarkerAnswer *a, char *why, size_t n)
+{
+    if (len > HV_LEDGER_BYTES_MAX) return fail(why, n, "marker over 4096 bytes");
+    if (a->request != request || memcmp(a->digest, digest, 65) != 0)
+        return fail(why, n, "the worker's answer is for another request or content");
+    if (hv_ledger_marker_valid(&a->m, why, n) != 0) return -1;
+    char canon[HV_LEDGER_BYTES_MAX + 1];
+    int k = hv_ledger_marker_encode(&a->m, canon, sizeof canon);
+    if (k < 0 || (size_t)k != len || memcmp(canon, bytes, len) != 0)
+        return fail(why, n, "not the canonical encoding of the worker's answer");
     return 0;
 }
 

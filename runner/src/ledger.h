@@ -92,11 +92,20 @@ int hv_ledger_marker_encode(const HvMarker *m, char *out, size_t n);
 typedef struct {
     uint64_t request;
     int slot;
-    unsigned char digest[32];                  /* SHA-256 of the bytes, as the worker computed it */
+    char digest[65];                           /* SHA-256 of the bytes, lowercase hex, as the worker computed it */
     HvSlotRec rec;
 } HvLedgerAnswer;
-int hv_ledger_accept(const char *bytes, size_t len, const unsigned char digest[32], uint64_t request,
+int hv_ledger_accept(const char *bytes, size_t len, const char digest[65], uint64_t request,
                      int slot, const HvLedgerAnswer *a, const HvLedgerExpect *x, char *why, size_t n);
+
+/* The marker's answer, accepted the same way (bound, valid, canonical). */
+typedef struct {
+    uint64_t request;
+    char digest[65];
+    HvMarker m;
+} HvLedgerMarkerAnswer;
+int hv_ledger_marker_accept(const char *bytes, size_t len, const char digest[65], uint64_t request,
+                            const HvLedgerMarkerAnswer *a, char *why, size_t n);
 
 /* §4: the only transitions. */
 typedef enum {

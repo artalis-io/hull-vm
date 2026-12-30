@@ -20,6 +20,9 @@
  *   result: {"valid":true, "status":S|null, "step":S|null, "document":O}
  *   either: {"valid":false, "why":S}
  *
+ *   hull-vm-runner parse-worker ledger-record|ledger-marker EMPTY_DIR REQUEST SLOT
+ *   writes a fixed-size binary answer instead (ledger_main below).
+ *
  * Scalars are passed through raw (strings up to 256 bytes, else null): every
  * trust decision on them stays in the runner (verify.c), as AGENTS.md
  * requires. File names must be at most 1024 bytes with no NUL, or the
@@ -40,6 +43,9 @@
 #include <unistd.h>
 
 #include <hull/embed.h>
+
+#include "ledger.h"
+#include "ledger_parse.h"
 
 #define PW_MAX_IN (4u << 20)
 #define PW_MAX_SCALAR 256
@@ -149,9 +155,65 @@ static void summary_sig(ShJsonWriter *w, const ShJsonValue *doc)
     sh_json_write_object_end(w);
 }
 
+/* parse-worker ledger-record|ledger-marker EMPTY_DIR REQUEST SLOT: one
+ * ledger file (at most 4096 bytes) on stdin; on stdout, the fixed-size
+ * binary answer (HvLedgerAnswer or HvLedgerMarkerAnswer) and nothing else.
+ * Exit 5: not a valid ledger document (root counts the file unreadable).
+ * Root accepts the answer only through hv_ledger_accept. */
+static int ledger_main(int argc, char **argv)
+{
+    int marker = !strcmp(argv[2], "ledger-marker");
+    char *end = NULL;
+    if (argc != 6) return 2;
+    unsigned long long request = strtoull(argv[4], &end, 10);
+    if (!*argv[4] || *end) return 2;
+    long slot = strtol(argv[5], &end, 10);
+    if (!*argv[5] || *end || slot < -1 || slot >= HV_LEDGER_SLOTS_MAX) return 2;
+    char in[HV_LEDGER_BYTES_MAX + 2];
+    size_t len = 0;
+    for (;;) {
+        ssize_t r = read(0, in + len, sizeof in - 1 - len);
+        if (r < 0 && errno == EINTR) continue;
+        if (r < 0) return 3;
+        if (r == 0) break;
+        len += (size_t)r;
+        if (len > HV_LEDGER_BYTES_MAX) return 5;
+    }
+    char digest[65];
+    if (hv_sha256_buf(in, len, digest) != 0) return 3;
+    {
+        struct passwd pwb, *pw = NULL;
+        char pwbuf[4096];
+        (void)getpwuid_r(getuid(), &pwb, pwbuf, sizeof pwbuf, &pw);
+    }
+    HlEmbed *e = hl_embed_new(argv[3]);
+    if (!e || hl_embed_sandbox_phase1(e) != 0 || hl_embed_seal(e, NULL) != 0) return 4;
+    SHArena *a = NULL;
+    ShJsonValue *doc = len ? hv_json_parse(in, len, &a) : NULL;
+    if (!doc) return 5;
+    char why[128];
+    if (marker) {
+        HvLedgerMarkerAnswer ans;
+        memset(&ans, 0, sizeof ans);
+        ans.request = request;
+        memcpy(ans.digest, digest, sizeof ans.digest);
+        if (hv_ledger_parse_marker(doc, &ans.m, why, sizeof why) != 0) return 5;
+        return write(1, &ans, sizeof ans) == (ssize_t)sizeof ans ? 0 : 3;
+    }
+    HvLedgerAnswer ans;
+    memset(&ans, 0, sizeof ans);
+    ans.request = request;
+    ans.slot = (int)slot;
+    memcpy(ans.digest, digest, sizeof ans.digest);
+    if (hv_ledger_parse_rec(doc, &ans.rec, why, sizeof why) != 0) return 5;
+    return write(1, &ans, sizeof ans) == (ssize_t)sizeof ans ? 0 : 3;
+}
+
 int hv_parse_worker_main(int argc, char **argv)
 {
     signal(SIGPIPE, SIG_DFL);
+    if (argc >= 3 && (!strcmp(argv[2], "ledger-record") || !strcmp(argv[2], "ledger-marker")))
+        return ledger_main(argc, argv);
     if (argc != 4 || (strcmp(argv[2], "sig") && strcmp(argv[2], "result"))) {
         fprintf(stderr, "usage: parse-worker sig|result EMPTY_DIR\n");
         return 2;

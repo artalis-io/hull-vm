@@ -282,6 +282,11 @@ int hv_copy_in(const HvConfig *c, const char *src, int is_file, const char *dest
                HvErr *e);
 int hv_stage_worker_main(int argc, char **argv);            /* "stage-worker" mode */
 int hv_parse_worker_main(int argc, char **argv);            /* "parse-worker" mode */
+/* A ledger file's checked bytes, parsed by the sealed worker as the helper
+ * uid; a fixed-size binary answer that the caller accepts only through
+ * hv_ledger_accept (helpers.c). */
+int hv_ledger_worker(const HvConfig *c, int marker, const char *bytes, size_t len, uint64_t request,
+                     int slot, void *answer, size_t answer_size, HvErr *e);
 /* Untrusted JSON (package.sig, a build guest's result.json) is parsed only by
  * the sealed parse worker (parse_worker.c), run as uid/gid (drop=1) with the
  * file on its stdin. *out is the worker's fixed-shape summary (an object with
