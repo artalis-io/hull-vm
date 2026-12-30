@@ -2,12 +2,12 @@
 # baseline, re-qualified at 77349d1). release.yml rebuilds it with
 # guest/images/build-images.sh and refuses to publish anything that differs.
 # Update only with a qualification record naming the new digests.
-# The two root filesystems: the init whose stream failures say which stream,
-# its errno and connect time (diag-stream-errors, 3710fb0), qualified at
-# d70b959 (#61, docs/qualification.md).
+# The two root filesystems: the init with #72's parser hardening (a second
+# hullvm.job refused, the boot line read whole or not at all, snprintf
+# results checked), pending a qualification record.
 b33f46cd6d88834cf6a4f8d184f08f219809c636236bffd286d233a60602a2ba  firecracker
 ddadbaa15b5c942271a83b7040ca7259c8ccf92a9e08d44cce0b86fa407ba460  jailer
 8c29c59b43ee4c4f741626f96f91dc9de7c8361ae828b045281f786e2cc142d6  vmlinux
-39c3e073b7933217a1a91aa5bee1ed9734bf00ac5dead604425196172abfddda  rootfs.ext4
-22543439bc671b6ccd39a314335109a8efff3973d6135a568ed6ddde2a015fa7  build-rootfs.ext4
+171b605050cdeb819d64bd6de36f92f68774e9b055cb10081c3062c7b74d70aa  rootfs.ext4
+f882d24bb35932616c67955c7fe3daac3b506c1df30bccc3e69aa6a028b95326  build-rootfs.ext4
 af87efaebd4bf283d3d73a42474e6a74eec2dab3876d84ea29c211f8080cfe0e  hull
