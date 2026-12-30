@@ -77,9 +77,16 @@ transition. A database would be adopted only if that proved insufficient.
 | `state/slots/ADMIN.log` | regular file, 1 link | root | 0600 | append-only operator audit (§10) |
 | `state/slots/quarantine/` | directory | root | 0700 | unreadable records moved aside by operator recovery only (§10); never read for decisions |
 
-Any other entry in `state/slots/` is refused at startup, and the runner does not serve. That
-includes a leftover `*.tmp`, which is removed only by the write path that owns it (§5) and is
-otherwise reported.
+Any other entry in `state/slots/` is refused at startup, and the runner does not serve.
+
+A leftover `<name>.tmp`, where `<name>` is `LEDGER` or a slot file, is the trace of a write that
+did not complete. Its rename never happened, so `<name>` still holds the last durable content,
+and the tmp's bytes were never acknowledged or read. Startup applies the write path's own step 1
+(§5) to it: if it is a regular file of root's with one link, it is removed, the removal is
+reported and the directory is flushed. Otherwise the runner refuses to serve. *(Amended
+2026-12-30 in implementation, pending review: the earlier text refused every leftover tmp. That
+contradicted restartable migration (§3.4) and recovery after a crash during any write, because
+a kill -9 mid-write would have needed an operator.)*
 
 ### 3.2 Record `hull-vm-slot/1`
 
@@ -102,7 +109,7 @@ read further.
 | `state` | `"reserved"`, `"launched"`, `"fenced"`, `"releasing"` or `"released"` | all |
 | `seq` | integer 1..2^53−1. +1 on every write of this slot's record. | all |
 | `boot_id` | 36 chars, a lowercase canonical UUID (8-4-4-4-12): Linux `/proc/sys/kernel/random/boot_id`, macOS `kern.bootsessionuuid` lowercased, at the write | all |
-| `owner` | object `{"kind": "run"\|"build"\|"job", "id": ID}`. ID is 1..64 chars `[A-Za-z0-9_-]`, in the owner's own id syntax. | all but `released`, where it names the last owner |
+| `owner` | object `{"kind": "run"\|"build"\|"job", "id": ID}`. ID is 1..64 chars `[A-Za-z0-9_-]`, in the owner's own id syntax. | present iff T1 created the generation: required in `reserved` and `launched`, and kept through `fenced`, `releasing` and `released` (where it names the last owner). **Absent** for a generation T1 did not create (migration, REFENCE): such a record is never `reserved` or `launched`, has no `process`, and is fenced only with reason `migration` or `recovery`. A `migration` fence never has an owner. *(Amended 2026-12-30 in implementation, pending review: the earlier text required an owner in every state, but migration and REFENCE records have none.)* |
 | `evidence` | `{"kind":"cgroup","path":P}`: P equals `<vm.cgroup_vms>/<generation>`, recomputed from the configuration. `{"kind":"pool","uid":U}`: U equals `vm.sandbox.uid_base + slot`. `{"kind":"pid"}`: development only. The kind must equal the configured backend's kind. | all |
 | `process` | `{"pid": 2..2^31−1, "starttime": 0..2^53−1}`, the T2 identity | required in `launched`. Present in `fenced`, `releasing` and `released` iff T2 happened in this generation. Absent in `reserved`. |
 | `fence` | `{"reason": "recovery"\|"teardown"\|"migration"\|"write_failure", "since_seq": 1..seq}` | `fenced` only |
@@ -203,8 +210,13 @@ States, with `state/slots/` absent counting as **uninitialized**:
 **Fail closed:**
 - `state/slots/` missing while `state/` shows earlier ledger use → refuse to serve;
 - the marker missing, unreadable or inconsistent with the records → refuse to serve. That covers
-  a record for a slot ≥ `slot_count`, a slot < `slot_count` without a record while
-  `initialized`, and an unknown state.
+  a record for a slot ≥ `slot_count` and an unknown state. One exception: an interrupted raise of
+  `slot_count` leaves `fenced` (`migration`) records for the new slots, below the configured
+  `vm.slots`, before the marker. The next start keeps them and completes the raise.
+- a slot < `slot_count` without a record while `initialized` is **fenced with its generation
+  unknown** (§7 step 2, as approved), not a refusal to serve. *(Amended 2026-12-30 in
+  implementation, pending review: this section listed it as a refusal, which contradicted §7 and
+  the approved "a missing record after initialization means fenced".)*
 - A `migrating` marker is never treated as `initialized`. Migration is restartable and
   idempotent: each step writes or re-checks one slot's record and is skipped when the record is
   already durable and valid. A crash at any point resumes at the first slot without one.
