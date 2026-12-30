@@ -241,6 +241,9 @@ int main(int argc, char **argv)
      * §7): if it cannot be established, the runner does not serve. */
     if (hv_priv_ledger_open(&e) != 0) return fail(&e);
     int reaped = 0, aborted = hv_manager_recover(m, &reaped);
+    /* §7 step 6: a VMM on a slot identity outside the ledger that could not
+     * be ended: the runner does not serve. */
+    if (hv_priv_ledger_ok(&e) != 0) return fail(&e);
     if (aborted)
         hv_log("ended runs left by a previous runner; their grants are gone",
                "\"runs\":%d,\"vmms_killed\":%d", aborted, reaped);

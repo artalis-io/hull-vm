@@ -149,6 +149,9 @@ int hv_reap_bounded(pid_t pid, int group, int *status, uint64_t deadline_ms);
  * processes that had the same pid. 0 if the process does not exist. Linux:
  * /proc/<pid>/stat start time; macOS: sysctl KERN_PROC start time. */
 uint64_t hv_proc_starttime(pid_t pid);
+/* Whether any process has uid u (Linux: real, effective or saved, /proc;
+ * macOS: effective or real, sysctl). Errors count as yes. */
+int hv_uid_has_process(uid_t u);
 
 /* ── config / trust / policy ────────────────────────────────────────────── */
 
@@ -495,6 +498,13 @@ typedef struct HvBackend {
      * state only. NULL evidence: always unknown (the slot stays fenced). */
     HvLedgerEvidence (*evidence_kind)(const HvConfig *c);
     int  (*evidence)(const HvConfig *c, const HvSlotRec *r);
+    /* §7 step 5: 1 if slot's identity has no process (its jail or pool
+     * uid), 0 if one does, -1 unknown. NULL: quiet (no separate identity). */
+    int  (*quiet)(const HvConfig *c, int slot);
+    /* §7 step 6: end every per-VM resource that `named` does not claim
+     * (named(ctx, name) != 0: an outstanding generation's). Returns the
+     * ones that could not be ended. NULL: none to check. */
+    int  (*orphans)(const HvConfig *c, int (*named)(void *ctx, const char *name), void *ctx);
     /* At startup, after reap_stale, with nothing live: remove everything this
      * backend could have left (records or not). Returns the VMMs it killed. */
     int  (*sweep)(const HvConfig *c);
@@ -592,6 +602,9 @@ int  hv_cgroup_vm_create(const HvConfig *c, const char *instance, HvErr *e);
 int  hv_cgroup_vm_open(const HvConfig *c, const char *instance);
 pid_t hv_fork_into_cgroup(int cgfd);
 int  hv_cgroup_evidence(const HvConfig *c, const HvSlotRec *r);
+/* Every cgroup under cgroup_vms not claimed by `named`: killed
+ * (cgroup.kill), waited for (bounded) and removed. Returns those left. */
+int  hv_cgroup_orphans(const HvConfig *c, int (*named)(void *ctx, const char *name), void *ctx);
 
 /* ── capped logs ────────────────────────────────────────────────────────── */
 
@@ -745,7 +758,10 @@ int  hv_priv_slot_launched(const HvSlotHold *h, pid_t pid, HvErr *e);           
 void hv_priv_slot_end(HvSlotHold *h, int exit_seen);
 int  hv_priv_slot_held(const HvSlotHold *h);  /* the ledger still names this generation */
 int  hv_priv_slots_used(void);                /* §2 `used`: every slot not durably released */
-int  hv_priv_ledger_reconcile(void);          /* after recovery (§7 step 4); slots left fenced */
+int  hv_priv_ledger_reconcile(void);          /* after recovery (§7 steps 4-6); slots left fenced */
+/* After reconciliation: 0 if the runner may serve; -1 (why in e) if an
+ * orphan could not be ended (§7 step 6). */
+int  hv_priv_ledger_ok(HvErr *e);
 int  hv_ledger_pid_evidence(const HvSlotRec *r);   /* the development evidence (§8) */
 
 typedef struct HvManager HvManager;

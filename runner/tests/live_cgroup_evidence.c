@@ -11,6 +11,7 @@
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
 #include "../src/cgroup.c"
+#include "../src/procs.c"
 
 #include <signal.h>
 #include <stdarg.h>
@@ -27,6 +28,19 @@ void hv_err_set(HvErr *e, HvCode code, const char *reason, const char *fmt, ...)
     fprintf(stderr, "\n");
     va_end(ap);
     (void)e;
+}
+
+void hv_log(const char *msg, const char *fmt, ...)
+{
+    (void)fmt;
+    fprintf(stderr, "  hv_log: %s\n", msg);
+}
+
+static const char *keep_name;
+static int named_fn(void *ctx, const char *name)
+{
+    (void)ctx;
+    return !strcmp(name, keep_name);
 }
 
 static int failures;
@@ -118,6 +132,29 @@ int main(int argc, char **argv)
     c2.vm.jail_uid_base = (int)getuid();
     HvSlotRec mine = rec(&c2, g, 0);
     CHECK(hv_cgroup_evidence(&c2, &mine) == HV_EV_UNKNOWN, "absent, but a process has the slot uid: unknown");
+
+    /* §7 step 6: an unnamed cgroup with a live process is ended and
+     * removed; a named one is left for its generation's evidence. */
+    const char *orphan = "ffeeddccbbaa99887766554433221100", *named_g = "0123456789abcdef0123456789abcdef";
+    CHECK(hv_cgroup_vm_create(&c, orphan, &e) == 0 && hv_cgroup_vm_create(&c, named_g, &e) == 0,
+          "an orphan and a named cgroup");
+    int ofd = hv_cgroup_vm_open(&c, orphan);
+    pid_t op = hv_fork_into_cgroup(ofd);
+    if (op == 0) {
+        for (;;) pause();
+    }
+    close(ofd);
+    keep_name = named_g;
+    int left = hv_cgroup_orphans(&c, named_fn, NULL);
+    int ost = 0;
+    CHECK(left == 0, "every orphan ended (none left)");
+    CHECK(waitpid(op, &ost, 0) == op && WIFSIGNALED(ost), "the orphan's process was killed");
+    char q[800];
+    snprintf(q, sizeof q, "%s/%s", vms, orphan);
+    CHECK(access(q, F_OK) != 0, "the orphan cgroup was removed");
+    snprintf(q, sizeof q, "%s/%s", vms, named_g);
+    CHECK(access(q, F_OK) == 0, "the named cgroup was kept");
+    rmdir(q);
 
     rmdir(vms);
     printf("== %d failed\n", failures);

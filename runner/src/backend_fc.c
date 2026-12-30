@@ -381,6 +381,17 @@ static int fc_evidence(const HvConfig *c, const HvSlotRec *r)
 {
     return r->evidence == HV_LE_CGROUP ? hv_cgroup_evidence(c, r) : hv_ledger_pid_evidence(r);
 }
+/* §7 step 5: no process with the slot's jail uid (without the jailer the
+ * VMM runs as the runner: nothing to check per slot). */
+static int fc_quiet(const HvConfig *c, int slot)
+{
+    if (strcmp(c->vm.isolation, "jailer")) return 1;
+    return !hv_uid_has_process((uid_t)(c->vm.jail_uid_base + slot));
+}
+static int fc_orphans(const HvConfig *c, int (*named)(void *ctx, const char *name), void *ctx)
+{
+    return hv_cgroup_orphans(c, named, ctx);
+}
 
 static const HvBackend FC = {
     .name = "firecracker",
@@ -398,6 +409,8 @@ static const HvBackend FC = {
     .reap_stale = fc_reap_stale,
     .evidence_kind = fc_evidence_kind,
     .evidence = fc_evidence,
+    .quiet = fc_quiet,
+    .orphans = fc_orphans,
     .sweep = fc_sweep,
     .ready = fc_ready,
     .meta_json = fc_meta_json,

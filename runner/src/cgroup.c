@@ -221,34 +221,6 @@ pid_t hv_fork_into_cgroup(int cgfd)
 #endif
 }
 
-#ifdef __linux__
-/* Any process whose real, effective or saved uid is u. /proc unreadable:
- * counted as one (conservative). Defence in depth only (§8). */
-static int uid_has_process(uid_t u)
-{
-    DIR *d = opendir("/proc");
-    if (!d) return 1;
-    int found = 0;
-    struct dirent *de;
-    while (!found && (de = readdir(d))) {
-        if (de->d_name[0] < '1' || de->d_name[0] > '9') continue;
-        char p[64], buf[2048];
-        snprintf(p, sizeof p, "/proc/%s/status", de->d_name);
-        int fd = open(p, O_RDONLY | O_CLOEXEC);
-        if (fd < 0) continue;                       /* exited meanwhile */
-        ssize_t n = read(fd, buf, sizeof buf - 1);
-        close(fd);
-        if (n <= 0) continue;
-        buf[n] = 0;
-        char *l = strstr(buf, "\nUid:");
-        unsigned long r, ef, sv;
-        if (l && sscanf(l + 5, "%lu %lu %lu", &r, &ef, &sv) == 3 && (r == u || ef == u || sv == u)) found = 1;
-    }
-    closedir(d);
-    return found;
-}
-#endif
-
 int hv_cgroup_evidence(const HvConfig *c, const HvSlotRec *r)
 {
 #ifndef __linux__
@@ -299,7 +271,33 @@ int hv_cgroup_evidence(const HvConfig *c, const HvSlotRec *r)
         close(g);
     }
     close(dfd);
-    if (res == HV_EV_GONE && uid_has_process((uid_t)(c->vm.jail_uid_base + r->slot))) res = HV_EV_UNKNOWN;
+    if (res == HV_EV_GONE && hv_uid_has_process((uid_t)(c->vm.jail_uid_base + r->slot))) res = HV_EV_UNKNOWN;
     return res;
 #endif
+}
+
+int hv_cgroup_orphans(const HvConfig *c, int (*named)(void *ctx, const char *name), void *ctx)
+{
+    if (!c->cgroup_vms[0]) return 0;
+    char vms[700];
+    snprintf(vms, sizeof vms, CG_ROOT "/%s", c->cgroup_vms);
+    DIR *d = opendir(vms);
+    if (!d) return errno == ENOENT ? 0 : 1;
+    int left = 0;
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        if (de->d_name[0] == '.' || de->d_type != DT_DIR || named(ctx, de->d_name)) continue;
+        char p[1000], k[1100];
+        snprintf(p, sizeof p, "%s/%s", vms, de->d_name);
+        snprintf(k, sizeof k, "%s/cgroup.kill", p);
+        /* Never mapped to a slot by guesswork: ended, whatever it is. */
+        (void)write_str(k, "1");
+        int gone = 0;
+        for (int i = 0; i < 50 && !(gone = rmdir(p) == 0 || errno == ENOENT); i++) usleep(100000);
+        if (!gone) left++;
+        hv_log(gone ? "slot ledger: an orphan cgroup was ended" : "slot ledger: an orphan cgroup cannot be ended",
+               "\"cgroup\":\"%s\"", de->d_name);
+    }
+    closedir(d);
+    return left;
 }

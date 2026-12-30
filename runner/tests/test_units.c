@@ -649,6 +649,14 @@ UTEST(ledger, launch_gate_child)
     hv_gate_child(&none);                         /* no gate: returns */
 }
 
+/* The slot ledger's quiet check (procs.c): this test's own uid has a
+ * process; a uid nothing uses has none. */
+UTEST(ledger, uid_has_process)
+{
+    ASSERT_EQ(1, hv_uid_has_process(getuid()));
+    ASSERT_EQ(0, hv_uid_has_process((uid_t)63987));
+}
+
 /* hv_check_trusted_path, with the test's own uid as the allowed owner. The
  * positive cases need a checkout whose directories are safe for this uid;
  * when they are not (a group-writable home, say), only the refusals run. */

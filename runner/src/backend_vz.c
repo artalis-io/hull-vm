@@ -290,6 +290,13 @@ static int vz_meta_json(HvVm *vm, ShJsonWriter *w)
  * termination protocol is report-only until system-mode qualification
  * (§12.4): no predicate, so a VZ slot is never released on evidence. */
 static HvLedgerEvidence vz_evidence_kind(const HvConfig *c) { (void)c; return HV_LE_POOL; }
+/* §7 step 5: no process with the slot's pool uid (a complete sysctl table).
+ * A slot that is not quiet is fenced; nothing here releases one. */
+static int vz_quiet(const HvConfig *c, int slot)
+{
+    if (strcmp(c->vm.isolation, "sandbox")) return 1;
+    return !hv_uid_has_process((uid_t)(c->vm.sandbox_uid_base + slot));
+}
 
 static const HvBackend VZ = {
     .name = "vz",
@@ -307,6 +314,7 @@ static const HvBackend VZ = {
     .reap_stale = vz_reap_stale,
     .evidence_kind = vz_evidence_kind,
     .evidence = NULL,
+    .quiet = vz_quiet,
     .sweep = vz_sweep,
     .meta_json = vz_meta_json,
 };

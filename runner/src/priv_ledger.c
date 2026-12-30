@@ -347,23 +347,65 @@ int hv_priv_slot_held(const HvSlotHold *h)
     return ok;
 }
 
-/* §7 step 4: after recovery, every outstanding generation is probed once:
- * gone -> released; otherwise fenced (recovery). The re-probe schedule is
- * the scheduler's (§8). Returns the slots left fenced. */
+/* A per-VM resource name an outstanding generation owns. Under LL. */
+static int named(void *ctx, const char *name)
+{
+    (void)ctx;
+    for (int s = 0; s < G.L.m.slot_count; s++) {
+        const HvLedgerSlot *x = &G.L.slot[s];
+        if (x->known && x->rec.state != HV_LS_RELEASED && !strcmp(x->rec.generation, name)) return 1;
+    }
+    return 0;
+}
+
+static int orphans_left;
+
+/* After recovery, before serving (§7 steps 4-6):
+ *   6. every per-VM resource no outstanding generation names is ended
+ *      (never mapped to a slot); one that cannot be ended refuses service;
+ *   4. every outstanding generation is settled on evidence: gone ->
+ *      released, otherwise fenced (recovery); the re-probe schedule is the
+ *      scheduler's (§8);
+ *   5. every released slot is confirmed quiet (no process with its
+ *      identity, whatever ran during any interval without the ledger): one
+ *      that is not, or cannot be checked, is fenced with a fresh generation
+ *      (REFENCE) and probed.
+ * Returns the slots left fenced. */
 int hv_priv_ledger_reconcile(void)
 {
     pthread_mutex_lock(&LL);
+    orphans_left = G.open && G.be->orphans ? G.be->orphans(G.c, named, NULL) : 0;
     int fenced = 0;
     for (int s = 0; G.open && s < G.L.m.slot_count; s++) {
         HvLedgerSlot *x = &G.L.slot[s];
-        if (!x->known) {
-            fenced++;
-            continue;
+        if (x->known && x->rec.state != HV_LS_RELEASED) settle(s, 0, HV_LF_RECOVERY);
+        if (x->known && x->rec.state == HV_LS_RELEASED && G.be->quiet && s < G.c->vm.slots) {
+            int q = G.be->quiet(G.c, s);
+            if (q != 1) {
+                HvSlotRec n = x->rec;
+                n.state = HV_LS_FENCED;
+                char why[200];
+                if (hv_ledger_commit(&G.L, s, HV_LT_REFENCE, &n, why, sizeof why) != -1) {
+                    hv_log("slot ledger: a released slot is not quiet; fenced", "\"slot\":%d,\"check\":\"%s\"",
+                           s, q == 0 ? "process" : "unknown");
+                    settle(s, 0, HV_LF_RECOVERY);
+                }
+            }
         }
-        if (x->rec.state != HV_LS_RELEASED) settle(s, 0, HV_LF_RECOVERY);
-        if (x->uncertain) (void)hv_ledger_rewrite(&G.L, s, NULL, 0);
-        fenced += !hv_ledger_allocatable(x->rec.state) || x->uncertain;
+        if (x->known && x->uncertain) (void)hv_ledger_rewrite(&G.L, s, NULL, 0);
+        fenced += !x->known || !hv_ledger_allocatable(x->rec.state) || x->uncertain;
     }
     pthread_mutex_unlock(&LL);
     return fenced;
+}
+
+int hv_priv_ledger_ok(HvErr *e)
+{
+    if (orphans_left) {
+        hv_err_set(e, HV_FAILED, "ledger_ambiguous",
+                   "%d per-VM resource(s) outside the ledger could not be ended; resolve them (docs/runbook.md)",
+                   orphans_left);
+        return -1;
+    }
+    return 0;
 }
