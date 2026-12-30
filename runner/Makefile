@@ -187,7 +187,7 @@ asan:
 
 FUZZ_CC    ?= clang
 FUZZ_BUILD := build/$(PLATFORM)-fuzz
-FUZZERS    := sni frames manifest
+FUZZERS    := sni frames manifest hvj
 FUZZ_SECONDS ?= 60
 FUZZ_LIB_SRCS := $(filter-out src/main.c,$(SRCS))
 

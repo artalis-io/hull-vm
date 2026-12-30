@@ -1,0 +1,692 @@
+{
+  "cbmc": {
+    "harness": "harness.c",
+    "sources": {},
+    "flags": [
+      "--bounds-check",
+      "--pointer-check",
+      "--pointer-overflow-check",
+      "--unsigned-overflow-check",
+      "--signed-overflow-check",
+      "--pointer-primitive-check",
+      "--memory-leak-check",
+      "--unwinding-assertions",
+      "--no-standard-checks",
+      "--drop-unused-functions"
+    ],
+    "checks": [
+      {
+        "function": "real_null_and_empty",
+        "length": 0,
+        "unwind": 4100,
+        "flags": [
+          "--max-field-sensitivity-array-size",
+          "4200"
+        ]
+      },
+      {
+        "function": "real_fits_4094",
+        "length": 0,
+        "unwind": 4100,
+        "flags": [
+          "--max-field-sensitivity-array-size",
+          "4200"
+        ]
+      },
+      {
+        "function": "real_fits_4095",
+        "length": 0,
+        "unwind": 4100,
+        "flags": [
+          "--max-field-sensitivity-array-size",
+          "4200"
+        ]
+      },
+      {
+        "function": "real_refused_4096",
+        "length": 0,
+        "unwind": 4100,
+        "flags": [
+          "--max-field-sensitivity-array-size",
+          "4200"
+        ]
+      },
+      {
+        "function": "real_refused_4097",
+        "length": 0,
+        "unwind": 4100,
+        "flags": [
+          "--max-field-sensitivity-array-size",
+          "4200"
+        ]
+      },
+      {
+        "function": "real_env_keys",
+        "length": 0,
+        "unwind": 4100,
+        "flags": [
+          "--max-field-sensitivity-array-size",
+          "4200"
+        ]
+      },
+      {
+        "function": "real_dup_env",
+        "length": 0,
+        "unwind": 4100,
+        "flags": [
+          "--max-field-sensitivity-array-size",
+          "4200"
+        ]
+      },
+      {
+        "function": "check_any_line",
+        "length": 12,
+        "unwind": 14,
+        "defines": [
+          "HVJ_VERIFY",
+          "HVJ_LINE_MAX=66"
+        ],
+        "unwindset": "hvj_spec.0:34,hvj_spec_end.1:34,env_terminated.0:34,env_eq.0:34,put.0:64,put_char_from.0:34,hvj_parse.0:4,hvj_parse.1:7"
+      },
+      {
+        "function": "check_job_value",
+        "length": 6,
+        "unwind": 19,
+        "defines": [
+          "HVJ_VERIFY",
+          "HVJ_LINE_MAX=66"
+        ],
+        "unwindset": "hvj_spec.0:34,hvj_spec_end.1:34,env_terminated.0:34,env_eq.0:34,put.0:64,put_char_from.0:34,hvj_parse.0:4,hvj_parse.1:5"
+      },
+      {
+        "function": "check_env_value",
+        "length": 4,
+        "unwind": 39,
+        "defines": [
+          "HVJ_VERIFY",
+          "HVJ_LINE_MAX=66"
+        ],
+        "unwindset": "hvj_spec.0:34,hvj_spec_end.1:34,env_terminated.0:34,env_eq.0:34,put.0:64,put_char_from.0:34,hvj_parse.0:4,hvj_parse.1:5"
+      },
+      {
+        "function": "check_env_key",
+        "length": 8,
+        "unwind": 37,
+        "defines": [
+          "HVJ_VERIFY",
+          "HVJ_LINE_MAX=66"
+        ],
+        "unwindset": "hvj_spec.0:34,hvj_spec_end.1:34,env_terminated.0:34,env_eq.0:34,put.0:64,put_char_from.0:34,hvj_parse.0:4,hvj_parse.1:7"
+      },
+      {
+        "function": "check_env_dup",
+        "length": 2,
+        "unwind": 55,
+        "defines": [
+          "HVJ_VERIFY",
+          "HVJ_LINE_MAX=66"
+        ],
+        "unwindset": "hvj_spec.0:34,hvj_spec_end.1:34,env_terminated.0:34,env_eq.0:34,put.0:64,put_char_from.0:34,hvj_parse.0:4,hvj_parse.1:6"
+      },
+      {
+        "function": "check_job_dup",
+        "length": 5,
+        "unwind": 35,
+        "defines": [
+          "HVJ_VERIFY",
+          "HVJ_LINE_MAX=66"
+        ],
+        "unwindset": "hvj_spec.0:34,hvj_spec_end.1:34,env_terminated.0:34,env_eq.0:34,put.0:64,put_char_from.0:34,hvj_parse.0:4,hvj_parse.1:7"
+      },
+      {
+        "function": "check_value_max",
+        "length": 33,
+        "unwind": 68,
+        "defines": [
+          "HVJ_VERIFY",
+          "HVJ_LINE_MAX=66"
+        ],
+        "unwindset": "hvj_spec.0:34,hvj_spec_end.1:34,env_terminated.0:34,env_eq.0:34,put.0:64,put_char_from.0:34,hvj_parse.0:4,hvj_parse.1:3"
+      },
+      {
+        "function": "check_boundary",
+        "length": 4,
+        "unwind": 69,
+        "defines": [
+          "HVJ_VERIFY",
+          "HVJ_LINE_MAX=66"
+        ],
+        "unwindset": "hvj_spec.0:34,hvj_spec_end.1:34,env_terminated.0:34,env_eq.0:34,put.0:64,put_char_from.0:34,hvj_parse.0:4,hvj_parse.1:6"
+      },
+      {
+        "function": "check_long",
+        "length": 68,
+        "unwind": 70,
+        "defines": [
+          "HVJ_VERIFY",
+          "HVJ_LINE_MAX=66"
+        ],
+        "unwindset": "env_terminated.0:34,hvj_parse.0:4,hvj_parse.1:1"
+      },
+      {
+        "function": "witness_job_value_build",
+        "length": 6,
+        "unwind": 19,
+        "defines": [
+          "HVJ_VERIFY",
+          "HVJ_LINE_MAX=66"
+        ],
+        "unwindset": "hvj_spec.0:34,hvj_spec_end.1:34,env_terminated.0:34,env_eq.0:34,put.0:64,put_char_from.0:34,hvj_parse.0:4,hvj_parse.1:5",
+        "expect": "reachable"
+      },
+      {
+        "function": "witness_job_value_test",
+        "length": 6,
+        "unwind": 19,
+        "defines": [
+          "HVJ_VERIFY",
+          "HVJ_LINE_MAX=66"
+        ],
+        "unwindset": "hvj_spec.0:34,hvj_spec_end.1:34,env_terminated.0:34,env_eq.0:34,put.0:64,put_char_from.0:34,hvj_parse.0:4,hvj_parse.1:5",
+        "expect": "reachable"
+      },
+      {
+        "function": "witness_env_value_set",
+        "length": 4,
+        "unwind": 39,
+        "defines": [
+          "HVJ_VERIFY",
+          "HVJ_LINE_MAX=66"
+        ],
+        "unwindset": "hvj_spec.0:34,hvj_spec_end.1:34,env_terminated.0:34,env_eq.0:34,put.0:64,put_char_from.0:34,hvj_parse.0:4,hvj_parse.1:5",
+        "expect": "reachable"
+      },
+      {
+        "function": "witness_env_key_set",
+        "length": 8,
+        "unwind": 37,
+        "defines": [
+          "HVJ_VERIFY",
+          "HVJ_LINE_MAX=66"
+        ],
+        "unwindset": "hvj_spec.0:34,hvj_spec_end.1:34,env_terminated.0:34,env_eq.0:34,put.0:64,put_char_from.0:34,hvj_parse.0:4,hvj_parse.1:7",
+        "expect": "reachable"
+      },
+      {
+        "function": "witness_job_dup_last_build",
+        "length": 5,
+        "unwind": 35,
+        "defines": [
+          "HVJ_VERIFY",
+          "HVJ_LINE_MAX=66"
+        ],
+        "unwindset": "hvj_spec.0:34,hvj_spec_end.1:34,env_terminated.0:34,env_eq.0:34,put.0:64,put_char_from.0:34,hvj_parse.0:4,hvj_parse.1:7",
+        "expect": "reachable"
+      },
+      {
+        "function": "witness_job_dup_last_test",
+        "length": 5,
+        "unwind": 35,
+        "defines": [
+          "HVJ_VERIFY",
+          "HVJ_LINE_MAX=66"
+        ],
+        "unwindset": "hvj_spec.0:34,hvj_spec_end.1:34,env_terminated.0:34,env_eq.0:34,put.0:64,put_char_from.0:34,hvj_parse.0:4,hvj_parse.1:7",
+        "expect": "reachable"
+      },
+      {
+        "function": "witness_value_max_32",
+        "length": 33,
+        "unwind": 68,
+        "defines": [
+          "HVJ_VERIFY",
+          "HVJ_LINE_MAX=66"
+        ],
+        "unwindset": "hvj_spec.0:34,hvj_spec_end.1:34,env_terminated.0:34,env_eq.0:34,put.0:64,put_char_from.0:34,hvj_parse.0:4,hvj_parse.1:3",
+        "expect": "reachable"
+      },
+      {
+        "function": "witness_boundary_longest_accepted",
+        "length": 4,
+        "unwind": 69,
+        "defines": [
+          "HVJ_VERIFY",
+          "HVJ_LINE_MAX=66"
+        ],
+        "unwindset": "hvj_spec.0:34,hvj_spec_end.1:34,env_terminated.0:34,env_eq.0:34,put.0:64,put_char_from.0:34,hvj_parse.0:4,hvj_parse.1:6",
+        "expect": "reachable"
+      },
+      {
+        "function": "cover_any_line",
+        "length": 12,
+        "unwind": 14,
+        "defines": [
+          "HVJ_VERIFY",
+          "HVJ_LINE_MAX=66"
+        ],
+        "unwindset": "hvj_spec.0:34,hvj_spec_end.1:34,env_terminated.0:34,env_eq.0:34,put.0:64,put_char_from.0:34,hvj_parse.0:4,hvj_parse.1:7",
+        "expect": "covered",
+        "cover": [
+          "hvj_parse",
+          "hvj_value_ok"
+        ],
+        "uncovered": {
+          "hvj_parse": [
+            "91/4",
+            "91/8",
+            "96/16",
+            "96/17",
+            "97/20",
+            "97/21",
+            "99/23",
+            "105/40",
+            "105/41",
+            "105/44",
+            "107/45"
+          ],
+          "hvj_value_ok": [
+            "74/1",
+            "74/2",
+            "75/3",
+            "76/4",
+            "76/5",
+            "77/6",
+            "77/7",
+            "80/8",
+            "81/9",
+            "81/10",
+            "83/11"
+          ]
+        },
+        "why_uncovered": [
+          "NULL (91/4) is not built by this construction (real_null_and_empty)",
+          "a line of 66 bytes or more (91/8) is not built by this construction (cover_boundary, cover_long)",
+          "12 bytes hold no complete hullvm.job=test or build (15-16 bytes) and no hullvm.env.LANG=<value> (17 or more): no job is taken (96/16-17, 97/20-21) and no value is checked or copied (99/23, 105/40-44, 107/45, hvj_value_ok)"
+        ]
+      },
+      {
+        "function": "cover_job_value",
+        "length": 6,
+        "unwind": 19,
+        "defines": [
+          "HVJ_VERIFY",
+          "HVJ_LINE_MAX=66"
+        ],
+        "unwindset": "hvj_spec.0:34,hvj_spec_end.1:34,env_terminated.0:34,env_eq.0:34,put.0:64,put_char_from.0:34,hvj_parse.0:4,hvj_parse.1:5",
+        "expect": "covered",
+        "cover": [
+          "hvj_parse",
+          "hvj_value_ok"
+        ],
+        "uncovered": {
+          "hvj_parse": [
+            "91/4",
+            "91/8",
+            "99/26",
+            "100/27",
+            "101/28",
+            "102/29",
+            "102/30",
+            "104/31",
+            "104/32",
+            "104/33",
+            "104/34",
+            "104/35",
+            "104/36",
+            "104/37",
+            "105/38",
+            "105/39",
+            "105/40",
+            "105/41",
+            "105/42",
+            "105/43",
+            "105/44",
+            "107/45"
+          ],
+          "hvj_value_ok": [
+            "74/1",
+            "74/2",
+            "75/3",
+            "76/4",
+            "76/5",
+            "77/6",
+            "77/7",
+            "80/8",
+            "81/9",
+            "81/10",
+            "83/11"
+          ]
+        },
+        "why_uncovered": [
+          "NULL (91/4) is not built by this construction (real_null_and_empty)",
+          "a line of 66 bytes or more (91/8) is not built by this construction (cover_boundary, cover_long)",
+          "6 bytes after hullvm.job= hold no hullvm.env. token (11 bytes): the env branch (99-107, hvj_value_ok) is not entered"
+        ]
+      },
+      {
+        "function": "cover_env_value",
+        "length": 4,
+        "unwind": 39,
+        "defines": [
+          "HVJ_VERIFY",
+          "HVJ_LINE_MAX=66"
+        ],
+        "unwindset": "hvj_spec.0:34,hvj_spec_end.1:34,env_terminated.0:34,env_eq.0:34,put.0:64,put_char_from.0:34,hvj_parse.0:4,hvj_parse.1:5",
+        "expect": "covered",
+        "cover": [
+          "hvj_parse",
+          "hvj_value_ok"
+        ],
+        "uncovered": {
+          "hvj_parse": [
+            "91/4",
+            "91/8",
+            "96/16",
+            "96/17",
+            "97/22",
+            "101/28",
+            "104/35",
+            "104/36",
+            "105/39"
+          ]
+        },
+        "why_uncovered": [
+          "NULL (91/4) is not built by this construction (real_null_and_empty)",
+          "a line of 66 bytes or more (91/8) is not built by this construction (cover_boundary, cover_long)",
+          "the job is the fixed hullvm.job=build: neither test (96/16-17) nor an invalid job (97/22)",
+          "the key is the fixed LANG= with its '=': no missing '=' (101/28), no later key in the search (104/35-36), no unknown key (105/39)"
+        ]
+      },
+      {
+        "function": "cover_env_key",
+        "length": 8,
+        "unwind": 37,
+        "defines": [
+          "HVJ_VERIFY",
+          "HVJ_LINE_MAX=66"
+        ],
+        "unwindset": "hvj_spec.0:34,hvj_spec_end.1:34,env_terminated.0:34,env_eq.0:34,put.0:64,put_char_from.0:34,hvj_parse.0:4,hvj_parse.1:7",
+        "expect": "covered",
+        "cover": [
+          "hvj_parse",
+          "hvj_value_ok"
+        ],
+        "uncovered": {
+          "hvj_parse": [
+            "91/4",
+            "91/8",
+            "96/18",
+            "97/19",
+            "97/20",
+            "97/21",
+            "97/22"
+          ]
+        },
+        "why_uncovered": [
+          "NULL (91/4) is not built by this construction (real_null_and_empty)",
+          "a line of 66 bytes or more (91/8) is not built by this construction (cover_boundary, cover_long)",
+          "the job is the fixed hullvm.job=test: neither build (96/18, 97/19-21) nor an invalid job (97/22)"
+        ]
+      },
+      {
+        "function": "cover_env_dup",
+        "length": 2,
+        "unwind": 55,
+        "defines": [
+          "HVJ_VERIFY",
+          "HVJ_LINE_MAX=66"
+        ],
+        "unwindset": "hvj_spec.0:34,hvj_spec_end.1:34,env_terminated.0:34,env_eq.0:34,put.0:64,put_char_from.0:34,hvj_parse.0:4,hvj_parse.1:6",
+        "expect": "covered",
+        "cover": [
+          "hvj_parse",
+          "hvj_value_ok"
+        ],
+        "uncovered": {
+          "hvj_parse": [
+            "91/4",
+            "91/8",
+            "96/18",
+            "97/19",
+            "97/20",
+            "97/21",
+            "97/22",
+            "99/46",
+            "101/28",
+            "104/35",
+            "104/36"
+          ]
+        },
+        "why_uncovered": [
+          "NULL (91/4) is not built by this construction (real_null_and_empty)",
+          "a line of 66 bytes or more (91/8) is not built by this construction (cover_boundary, cover_long)",
+          "the job is the fixed hullvm.job=test (96/18, 97/19-22)",
+          "both keys are the fixed LANG= (101/28, 104/35-36)",
+          "a 2-byte value cannot make a third token before the refusal, so no other token is skipped (99/46)"
+        ]
+      },
+      {
+        "function": "cover_boundary",
+        "length": 4,
+        "unwind": 69,
+        "defines": [
+          "HVJ_VERIFY",
+          "HVJ_LINE_MAX=66"
+        ],
+        "unwindset": "hvj_spec.0:34,hvj_spec_end.1:34,env_terminated.0:34,env_eq.0:34,put.0:64,put_char_from.0:34,hvj_parse.0:4,hvj_parse.1:6",
+        "expect": "covered",
+        "cover": [
+          "hvj_parse",
+          "hvj_value_ok"
+        ],
+        "uncovered": {
+          "hvj_parse": [
+            "91/4",
+            "96/16",
+            "96/17",
+            "97/22",
+            "101/28",
+            "104/35",
+            "104/36",
+            "105/39"
+          ],
+          "hvj_value_ok": [
+            "75/3"
+          ]
+        },
+        "why_uncovered": [
+          "NULL (91/4) is not built by this construction (real_null_and_empty)",
+          "the job is the fixed hullvm.job=build (96/16-17, 97/22)",
+          "the env token is the fixed LANG= (101/28, 104/35-36, 105/39)",
+          "its value is C.UTF-8 and at most 4 more bytes, never empty or over 32 (hvj_value_ok 75/3)"
+        ]
+      },
+      {
+        "function": "cover_long",
+        "length": 68,
+        "unwind": 70,
+        "defines": [
+          "HVJ_VERIFY",
+          "HVJ_LINE_MAX=66"
+        ],
+        "unwindset": "env_terminated.0:34,hvj_parse.0:4,hvj_parse.1:1",
+        "expect": "covered",
+        "cover": [
+          "hvj_parse",
+          "hvj_value_ok"
+        ],
+        "uncovered": {
+          "hvj_parse": [
+            "91/4",
+            "91/9",
+            "93/10",
+            "93/11",
+            "94/12",
+            "94/13",
+            "94/14",
+            "96/15",
+            "96/16",
+            "96/17",
+            "96/18",
+            "97/19",
+            "97/20",
+            "97/21",
+            "97/22",
+            "99/23",
+            "94/24",
+            "99/25",
+            "99/26",
+            "100/27",
+            "101/28",
+            "102/29",
+            "102/30",
+            "104/31",
+            "104/32",
+            "104/33",
+            "104/34",
+            "104/35",
+            "104/36",
+            "104/37",
+            "105/38",
+            "105/39",
+            "105/40",
+            "105/41",
+            "105/42",
+            "105/43",
+            "105/44",
+            "107/45",
+            "99/46",
+            "93/47",
+            "93/48",
+            "108/49",
+            "109/50"
+          ],
+          "hvj_value_ok": [
+            "74/1",
+            "74/2",
+            "75/3",
+            "76/4",
+            "76/5",
+            "77/6",
+            "77/7",
+            "80/8",
+            "81/9",
+            "81/10",
+            "83/11"
+          ]
+        },
+        "why_uncovered": [
+          "NULL (91/4) is not built by this construction (real_null_and_empty)",
+          "every line is refused by the length test (91/8, reached); nothing after it runs"
+        ]
+      }
+    ],
+    "mutants": [
+      {
+        "name": "no-memset",
+        "file": "guest/build/hull-vm-job.c",
+        "from": "    memset(s, 0, sizeof *s);\n    char line[HVJ_LINE_MAX];",
+        "to": "    char line[HVJ_LINE_MAX];",
+        "check": "check_any_line"
+      },
+      {
+        "name": "truncated-accepted",
+        "file": "guest/build/hull-vm-job.c",
+        "from": ">= (int)sizeof line) return -1;",
+        "to": "> (int)sizeof line) return -1;",
+        "check": "check_boundary"
+      },
+      {
+        "name": "truncated-accepted-4096",
+        "file": "guest/build/hull-vm-job.c",
+        "from": ">= (int)sizeof line) return -1;",
+        "to": "> (int)sizeof line) return -1;",
+        "check": "real_refused_4096"
+      },
+      {
+        "name": "copy-one-short",
+        "file": "guest/build/hull-vm-job.c",
+        "from": "snprintf(line, sizeof line, \"%s\", cmdline)",
+        "to": "snprintf(line, sizeof line - 1, \"%s\", cmdline)",
+        "check": "check_boundary"
+      },
+      {
+        "name": "any-job-value",
+        "file": "guest/build/hull-vm-job.c",
+        "from": "            else return -1;\n        } else if",
+        "to": "            else s->sub = \"test\";\n        } else if",
+        "check": "check_job_value"
+      },
+      {
+        "name": "space-only-first-delim",
+        "file": "guest/build/hull-vm-job.c",
+        "from": "strtok_r(line, \" \\n\", &save)",
+        "to": "strtok_r(line, \" \", &save)",
+        "check": "check_job_value"
+      },
+      {
+        "name": "no-job-required",
+        "file": "guest/build/hull-vm-job.c",
+        "from": "return s->sub ? 0 : -1;",
+        "to": "return 0;",
+        "check": "check_any_line"
+      },
+      {
+        "name": "first-job-wins",
+        "file": "guest/build/hull-vm-job.c",
+        "from": "if (!strcmp(v, \"test\")) s->sub = \"test\";",
+        "to": "if (!strcmp(v, \"test\")) s->sub = s->sub ? s->sub : \"test\";",
+        "check": "check_job_dup"
+      },
+      {
+        "name": "dup-env-accepted",
+        "file": "guest/build/hull-vm-job.c",
+        "from": "if (i == 3 || s->env[i][0] || !hvj_value_ok(v)) return -1;",
+        "to": "if (i == 3 || !hvj_value_ok(v)) return -1;",
+        "check": "check_env_dup"
+      },
+      {
+        "name": "no-equals-ignored",
+        "file": "guest/build/hull-vm-job.c",
+        "from": "if (!v) return -1;",
+        "to": "if (!v) continue;",
+        "check": "check_env_key"
+      },
+      {
+        "name": "key-prefix-match",
+        "file": "guest/build/hull-vm-job.c",
+        "from": "while (i < 3 && strcmp(k, HVJ_KEYS[i])) i++;",
+        "to": "while (i < 3 && strncmp(k, HVJ_KEYS[i], 2)) i++;",
+        "check": "check_env_key"
+      },
+      {
+        "name": "value-33-accepted",
+        "file": "guest/build/hull-vm-job.c",
+        "from": "if (n == 0 || n > HVJ_VALUE_MAX) return 0;",
+        "to": "if (n == 0 || n > HVJ_VALUE_MAX + 1) return 0;",
+        "check": "check_value_max"
+      },
+      {
+        "name": "empty-value-accepted",
+        "file": "guest/build/hull-vm-job.c",
+        "from": "if (n == 0 || n > HVJ_VALUE_MAX) return 0;",
+        "to": "if (n > HVJ_VALUE_MAX) return 0;",
+        "check": "check_env_value"
+      },
+      {
+        "name": "no-charset-check",
+        "file": "guest/build/hull-vm-job.c",
+        "from": "    for (size_t i = 0; i < n; i++) {\n        char c = v[i];",
+        "to": "    for (size_t i = 0; i < 0; i++) {\n        char c = v[i];",
+        "check": "check_env_value"
+      },
+      {
+        "name": "value-copy-short",
+        "file": "guest/build/hull-vm-job.c",
+        "from": "snprintf(s->env[i], sizeof s->env[i], \"%s\", v);",
+        "to": "snprintf(s->env[i], sizeof s->env[i] - 1, \"%s\", v);",
+        "check": "check_value_max"
+      }
+    ]
+  }
+}

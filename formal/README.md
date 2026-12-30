@@ -9,8 +9,10 @@ The layout is the same as in the sibling projects. There is one directory per ar
 | File | What it is |
 |---|---|
 | `harness.c` | Includes the production `.c` file **unchanged**. One entry function per check. The header comment states each property, every stub's contract and the bounds. The libc models come from the shared library in `models/` ("Assumptions: models"). |
-| `checks.json` | CBMC flags, the checks (entry, string length `length`, optional `unwind`, `flags`) and **mutants**: one-line edits to a copy of the sources, each of which must make its named check fail. A check that no mutant fails proves less than it seems to. |
+| `checks.json` | CBMC flags, the checks (entry, string length `length`, optional `unwind`, `unwindset`, `flags`, `defines` for the check's own build of the harness, and `expect`: `reachable` for a witness, `covered` for a coverage check) and **mutants**: one-line edits to a copy of the sources, each of which must make its named check fail. A check that no mutant fails proves less than it seems to. |
 | `source-map.json` | The reviewed SHA-256 of each source file the area stands for, which includes every repository file the harness is built from (headers too), and the list of review entries that accepted those pins. Any change to those files fails CI and the run until someone reconciles the harness and runs `tools/formal_pins.py review` ("Pins" below). |
+
+`known-defects/` holds reproductions of known defects of the pinned CBMC, each classified in `defects.json` with the verdicts it gives today. `tools/formal.py` runs them before any area and fails if a verdict changes or the pin moves ("Known tool issues").
 
 `tools.json` pins each tool by version and SHA-256. Only CBMC is pinned today. Lean or TLA+
 areas, if added, belong in this tree and get pinned here.
@@ -25,6 +27,7 @@ areas, if added, belong in this tree and get pinned here.
 | `admission` | `runner/src/admission.c` | The runner's admission accounting:<br>• runs check the owner's limit first, then the host's;<br>• builds check the host's limit first, then the owner's build limit;<br>• `hv_inflight_add` changes exactly one entry, and a refused add (a full table) changes nothing;<br>• across any lifecycle, each owner's count equals its outstanding acquisitions, and everything is free once each is released once;<br>• `hv_limit_enforcement` is exactly its table for any host facts;<br>• `hv_admit_limits` (hull-vm-jobs/1 A1): a mandatory limit the host does not enforce is refused as `limit_not_enforceable` before any ceiling is looked at, naming the lowest such limit, with `eff` untouched; else a requested value outside 1..max is refused as `limit_over_ceiling`, naming the lowest; else every valued limit is the requested value or the table's default.<br>Memory safety throughout. | Any ints for the decisions; any int64 values, any table and any facts for the limits. The whole 64-entry table for single steps. 3 owners and 6 operations for the lifecycle. 16 mutants. |
 | `slots` | `runner/src/slots.c` | The VM slot table and the production release decisions:<br>• exact allocation and release;<br>• no two holders share a slot;<br>• **a slot held by a live VMM is never free or held by another run**;<br>• **no leak at any quiescent state**;<br>• both orders (finalize then exit, exit then finalize) reach reuse of the released slot (witnesses).<br>Memory safety throughout. | 4-entry table for single steps. 1–2 slots, 3 runs and 8 events for the lifecycle. 8 mutants. |
 | `ledger` | `formal/ledger/model.c`: **an abstract model of the slot-ledger protocol, not production code** (docs/proposals/2026-12-30-slot-ledger.md §11) | A protocol proof, with every provider adversarial (durable writes with unknown durability, fork, kill, the parse worker, each evidence step, the quiet and quiescence checks), crashes anywhere, migration, rollback, a pre-ledger runner, reboots and records deleted or corrupted while the runner is down:<br>• P1 authorization only with a durable launched record, never during reclamation;<br>• P2 one live process per slot;<br>• P3 a slot with a live process is never allocatable;<br>• P4 an allocatable slot has a durable released record of its generation;<br>• P5 stale completions discarded;<br>• P6 recovery idempotent;<br>• P7 admission only under `max_runs` and `vm.slots`, not draining, marker initialized;<br>• P8 release only after the ordered evidence steps succeeded;<br>• P9 initialized implies a record for every slot;<br>• P10 no forged parse-worker answer accepted;<br>• P11 rollback only stopped, all released and quiet;<br>• both a crash-reclaim-reuse and a migration-release path reachable (witnesses).<br>It does **not** prove filesystem durability, launchd or Virtualization.framework behaviour, or the C implementation: the implementation-level proofs come with the runtime PR. | 2 slots, 2 processes per slot, 8 events (safety), 6 then two recoveries (idempotence); scripted witnesses. 21 mutants. |
+| `hvj-parse` | `guest/build/hull-vm-job.c` (`hvj_parse`, `hvj_value_ok`) | How the job guest reads `hullvm.job` and `hullvm.env.*` (F3). **Not fully verified.** Each property below holds only at the bound it names. Beyond those bounds there is an argument, not a proof (`docs/audits/2026-12-30-hvj-parse.md`).<br>**At the production copy (4096 bytes), on fixed lines:**<br>• NULL and `""` are refused;<br>• lines of 4094 and 4095 bytes are accepted with their values;<br>• lines of 4096 and 4097 bytes are refused, even when their first 4095 bytes are valid;<br>• all three keys are taken;<br>• a repeated `LC_ALL` or `TZ` is refused.<br>**At a 66-byte copy (`HVJ_VERIFY`), over all inputs of the constructions:**<br>• the result, the job and every value are those of an independent specification (`spec.h`): accepted exactly when it accepts;<br>• `*s` is defined on every return;<br>• an accepted value is valid;<br>• a repeated `LANG` is refused;<br>• with two `hullvm.job`, the last valid one wins (current behaviour);<br>• 32 bytes is the longest value;<br>• every line of 66 bytes or more is refused;<br>• the boundary at 65/66 bytes.<br>Memory safety throughout. **CBMC fault: the symbolic checks exclude `LC_ALL` and `TZ`** ("Known tool issues"). | 4096: 7 fixed lines. 66: any 12 bytes, and structured lines with 2–8 arbitrary bytes (33 from the value set), 68 for `check_long`. 8 witnesses, 6 coverage checks, 15 mutants. |
 
 Target 5 (admission and slot accounting) checks the production functions. Each was extracted from
 `manager.c` in its own reviewed and qualified refactor: #1, #3, #4 and #5.
@@ -41,6 +44,7 @@ Each proof holds only within these bounds.
 | `admission` | — (any ints) | the whole 64-entry table (single steps); 3 owners, 6 operations (lifecycle) | unwind 2 (decisions), 66 (table) |
 | `slots` | — | 4 entries (single steps); 1–2 slots, 3 holders, 8 operations; 3 runs, 8 events (release lifecycle) | unwind 6 to 10 |
 | `ledger` | — | 2 slots, 2 process entries per slot; any 8 events (`check_safety`), any 6 then two recoveries (`check_recovery_idempotent`); witnesses scripted | unwind 10 (safety), 8 (idempotence), 6 (witnesses) |
+| `hvj-parse` | Copy of 4096 bytes: 7 fixed lines (NULL, `""`, 4094–4097 bytes, every key, repeated keys). Copy of 66 bytes: any 12 bytes; `hullvm.job=` + any 6; `hullvm.job=build hullvm.env.LANG=` + any 4; `hullvm.job=test hullvm.env.` + any 8; two `LANG` values of 2 bytes each; two job values of 5 bytes each; values of 31–33 bytes from a 16-byte set; a 63-byte valid line + any 4; any 68 bytes with no NUL in the first 66. **No line with an `LC_ALL=` or `TZ=` token** in the 66-byte checks. | ≤ 6 tokens per line (`hvj_parse.1`, proven enough) | unwind 14 to 70 (line length + 2); 4100 at 4096 |
 
 `admission` runs with `--sat-solver cadical` (CaDiCaL, built into the pinned CBMC 6.11.0). It is the same formula and the same verdicts; only the SAT back end differs. With the default MiniSat, `check_inflight_add` took 27 minutes to prove on the x86_64 qualification host, and one mutant (`add-matches-free-entry`) did not finish within the one-hour limit. With CaDiCaL, the proof takes about 4 minutes and the mutant is refuted in seconds.
 
@@ -53,6 +57,8 @@ These are covered by tests instead:
 | `read_cmdline` (open `/proc/cmdline`, one read of ≤ 4095 bytes, the terminator, then `parse_cmdline`) | Its 4 KiB buffer exhausts CBMC (103 GB) even on a fixed line | Every boot in the KVM acceptance suite |
 | Duplicate-label refusal (`find_label` with two or more devices: `EEXIST`) | CBMC 6.11.0 is unsound there (see below) | The KVM regression test `DUP_LABEL=1` (`runner/tests/e2e_kvm.sh`): a run with two drives labelled `data` must be refused with `EEXIST` |
 | The ledger's duplicate-generation fence (two records with one generation: both fenced) | The model draws generations from a counter (the assumption that `getentropy` never repeats one), so a duplicate never arises and no check can depend on the fence | The runtime PR's unit tests, and the implementation-level proof of reconstruction |
+| `hvj_parse` on symbolic lines with the production 4096-byte copy | Out of memory beyond 4 bytes of input (`docs/audits/2026-12-30-hvj-parse.md`) | The 66-byte proofs, the generalization argument (the audit), and the native test `runner/tests/test_hvj.c` and fuzzer `runner/fuzz/fuzz_hvj.c` at 4096 bytes, against the same specification |
+| `hvj_parse` with `LC_ALL` or `TZ` on symbolic lines | CBMC 6.11.0 drops the value's write ([diffblue/cbmc#9925](https://github.com/diffblue/cbmc/issues/9925), see below) | The fixed lines `real_env_keys` and `real_dup_env` at 4096; the native test and fuzzer |
 
 ## Lifecycle assumptions (target 5)
 
@@ -157,6 +163,7 @@ inputs, so it raises confidence and is not a proof of equivalence.
 | `admission` | `hv_err_set` | `strcmp` (`check_admit_limits`'s harness) |
 | `parse-worker` | `sh_json_type`, `sh_json_write_kv_string`, `sh_json_write_kv_null` | `strlen` (`plain()`: `check_plain`, `check_names_ok`, `check_kv_scalar`) |
 | `slots` | none | none |
+| `hvj-parse` | `strtok_r`, `snprintf` `"%s"` | `strncmp`, `strcmp`, `strchr`, `strlen`, `memset` |
 
 A function with no model at all fails its check, because CBMC reports `no-body`. So a missing
 model cannot pass unnoticed. CBMC 6.11.0's own `snprintf` is unconstrained (its output and
@@ -176,8 +183,8 @@ about a function glibc does not have.
 |---|---|---|---|---|
 | `HVM_MODEL_STRTOL10`, as `__isoc23_strtol` (glibc 2.38 and later name `strtol` so under `_GNU_SOURCE`, and CBMC does not model it) | `s` is a string. `end` may be NULL. Base 10. | C locale: leading `isspace` (`' '`, `'\t'`–`'\r'`), one optional sign, decimal digits. With no digits: 0, `*end = s`, `errno` unchanged. On overflow: `LONG_MAX` or `LONG_MIN`, `errno = ERANGE`, `*end` after the last digit. Otherwise the value, `*end` after the last digit, `errno` unchanged. | Any base but 10 (asserted). Locales other than C (the init never calls `setlocale`). A glibc older than 2.38 calls `strtol`, which this model does not replace. | `guest-args`: all of `check_num`; the domain of every numeric key (`check_key_port`, `_ingress`, `_egress`, `_control`, `_input`, `_test_exit_s`, `check_parse_cmdline_bytes`); the values in `check_parse_cmdline_values` (port 7, input 1, `x9` refused). Mutants `num-no-end-check`, `num-no-lower-bound`, `port-lower-bound`, `input-range`. |
 | `HVM_MODEL_STRTOK` | The first call passes a string. | glibc's: `strtok` is `strtok_r` on a hidden saveptr. Skips leading delimiters, ends the token at the next one (writing a NUL), and continues after it. Once the string is used up, the state is its terminating NUL, so every later call returns NULL. | `strtok(NULL, d)` before any `strtok(s, d)` (asserted; glibc dereferences NULL). | `guest-args`: every `parse_cmdline` check (`check_parse_cmdline_bytes`, the eight `check_key_*`, `check_parse_cmdline_values`): which tokens are seen, and the scan's memory safety. Mutant `port-ignored`. |
-| `HVM_MODEL_STRTOK_R` (for `hvj_parse`, F3; no harness uses it yet) | The first call passes a string. | glibc 2.39's `strtok_r`, saveptr included: a non-NULL `s` ignores `*save`. With no token left, `*save` is the terminating NUL and the result NULL. After a token, `*save` is the byte after its NUL, or the terminating NUL at the end of the string. | `strtok_r(NULL, d, save)` with `*save == NULL` (asserted; glibc dereferences NULL). | None yet. |
-| `HVM_MODEL_SNPRINTF_S` | The format is `"%s"`. The argument is a string. `size` is at most the destination's writable room (asserted: `__CPROVER_w_ok`). | Copies at most `size - 1` bytes and terminates. With `size` 0, `dst` is not touched and may be NULL. Returns the string's length. | Any other format (asserted). A NULL argument: the model faults, and glibc prints `(null)` (C leaves it undefined). Outputs longer than `INT_MAX` bytes (not tested; the init's strings are at most 4095 bytes). | `guest-args`: `g_mode` NUL-terminated within its 16 bytes (`check_key_mode` and every `domains()`), and `mode=build` taken (`check_parse_cmdline_values`). |
+| `HVM_MODEL_STRTOK_R` | The first call passes a string. | glibc 2.39's `strtok_r`, saveptr included: a non-NULL `s` ignores `*save`. With no token left, `*save` is the terminating NUL and the result NULL. After a token, `*save` is the byte after its NUL, or the terminating NUL at the end of the string. | `strtok_r(NULL, d, save)` with `*save == NULL` (asserted; glibc dereferences NULL). | `hvj-parse`: every check: which tokens `hvj_parse` sees, and the scan's memory safety. Mutant `space-only-first-delim`. |
+| `HVM_MODEL_SNPRINTF_S` | The format is `"%s"`. The argument is a string. `size` is at most the destination's writable room (asserted: `__CPROVER_w_ok`). | Copies at most `size - 1` bytes and terminates. With `size` 0, `dst` is not touched and may be NULL. Returns the string's length. | Any other format (asserted). A NULL argument: the model faults, and glibc prints `(null)` (C leaves it undefined). Outputs longer than `INT_MAX` bytes (not tested; the init's strings are at most 4095 bytes). | `guest-args`: `g_mode` NUL-terminated within its 16 bytes (`check_key_mode` and every `domains()`), and `mode=build` taken (`check_parse_cmdline_values`). `hvj-parse`: the truncation refusal, which reads the return value (every check; mutants `truncated-accepted`, `truncated-accepted-4096`, `copy-one-short`), and each value's copy into `env[i]` (`check_value_max`, mutant `value-copy-short`). |
 | `HVM_MODEL_SNPRINTF_LIT_S` | The format is literal text and exactly one `%s`. The argument is a string. `size` is at most the destination's writable room (asserted). | Writes at most `size - 1` bytes of the output and terminates. With `size` 0, nothing is written. Returns the full output length. | Any other conversion, `%%`, no `%s`, or two (asserted). A NULL argument, and outputs longer than `INT_MAX` bytes, as above. | `drive-label`: `dev` is exactly `/dev/<name>` (`check_find_label_1`); the bounds of `p` and `dev`. |
 | `HVM_MODEL_STRNCMP` (chosen because CBMC 6.11.0's own once gave an impossible result here; at the current checks it no longer does, see "CBMC's own library models", B4) | `a` and `b` are readable up to `n` bytes or their first NUL. | Compares at most `n` bytes as `unsigned char` and stops after the first NUL. Returns -1, 0 or 1. glibc returns other values with the same sign, which is all the C standard gives. | None. | `drive-label`: `.*`, `loop*` and `ram*` are skipped (`check_find_label_1`). Mutant `label-no-skip-loop`. |
 
@@ -295,6 +302,55 @@ The same CBMC fault blocks `drive-label` for two or more devices:
 a CBMC release checks them soundly. Uniqueness is therefore not proven. The `DUP_LABEL=1` KVM test
 covers it instead.
 
+**A lost write through a row pointer: [diffblue/cbmc#9925](https://github.com/diffblue/cbmc/issues/9925)
+(`hvj-parse`).** CBMC 6.11.0 is unsound for one construct: a write through a pointer to a row of
+a two-dimensional `char` array that is a struct member at a nonzero offset, with a symbolic row
+index. The write is lost for every row but row 0, on the stack and on the heap. The SSA lowers
+it to updates of row 0, guarded by `i * stride == j`. So the fault is not only a false alarm: a
+false assertion can verify. In `hvj-parse`, this is `hvj_parse`'s `snprintf(s->env[i], ...)` for
+`LC_ALL` (row 1) and `TZ` (row 2).
+
+Every option tried keeps the fault: `--no-simplify`, field sensitivity, `--arrays-uf-*`,
+`--refine` and CaDiCaL. These forms are handled correctly:
+- a direct `s.rows[i][0] = ...`;
+- a constant row;
+- the array at offset 0;
+- a one-dimensional member;
+- a plain two-dimensional global.
+
+- **Workaround.** `hvj-parse`'s symbolic checks assume that the line has no `LC_ALL=` or `TZ=`
+  token (`run()` in its harness), so only row 0 (`LANG`) is ever written through such a pointer.
+  `LC_ALL` and `TZ` are covered by:
+  - its fixed 4096-byte lines (`real_env_keys`, `real_dup_env`), where the row is a constant,
+    which CBMC handles;
+  - the native test and the fuzzer.
+- **Regression.** The reproduction filed upstream is kept as `formal/known-defects/cbmc-9925.c`
+  and classified in `formal/known-defects/defects.json`. Before any area, `tools/formal.py` runs
+  it and requires today's verdicts:
+  - `false_success` verifies (the defect);
+  - `row_pointer_write` fails;
+  - the three controls verify.
+
+  A different verdict fails the run, and so does a pinned CBMC other than 6.11.0. When an
+  upstream fix flips the first two, flip their expectations and revisit the `LC_ALL`/`TZ`
+  exclusion.
+- **Where the construct occurs.** I audited 2026-12-30, by `tools/formal_pins.py`'s include
+  closure, the files compiled into each harness:
+  - `HvJobSpec.env` (`guest/build/hull-vm-job.c`) is the only array of this shape that code
+    compiled into a harness writes through a row pointer.
+  - `hvj-parse`'s own `spec.h` has one too, but writes it only by direct index.
+  - The declarations `hv.h` `drive_paths[4][512]` and `hv_cgroup_jailer_args(..., char
+    store[4][96], ...)`, and Keel's `http_cors.h` `allowed_origins`, are included in the
+    `admission`, `parse-worker` and `slots` harnesses. No code compiled into those harnesses
+    writes them; the writers, `backend_proc.c` and `cgroup.c`, are not compiled into any harness.
+  - `backend_fc.c`, `backend_vz.c` and `jobs.c` have two-dimensional `char` arrays. They are
+    pinned only for assumption review, not compiled into any harness.
+
+  A harness that adds such a write needs the same treatment.
+
+This is one known defect. It does not make the rest of the toolchain free of soundness defects:
+see the other faults in this section.
+
 ### Reported upstream
 
 Each fault was reduced to a standalone program. Each still occurs on CBMC 6.11.0 and on `develop`
@@ -305,6 +361,7 @@ at `df49d430` (2026-12-14). Each report gives the command, the versions and the 
 | A wrong verdict under the default simplifier: a recursive walk of a tagged union reads a NULL child | [diffblue/cbmc#9776](https://github.com/diffblue/cbmc/issues/9776) |
 | A wrong verdict under `--no-simplify`: `strncmp` on a struct's `char[256]` member | [diffblue/cbmc#9777](https://github.com/diffblue/cbmc/issues/9777) |
 | `--no-simplify` aborts in `lower_byte_update` ("constant size-of should imply fixed bit width") | an existing issue, [diffblue/cbmc#7893](https://github.com/diffblue/cbmc/issues/7893); reproducer added |
+| A wrong verdict under any options: a write through a pointer to a row of a two-dimensional `char` struct member at a nonzero offset, symbolic row, is lost (`hvj-parse`) | [diffblue/cbmc#9925](https://github.com/diffblue/cbmc/issues/9925); kept as the regression `formal/known-defects/cbmc-9925.c` |
 
 **A caveat on the workaround.** The `count_nodes` checks rely on `--no-simplify`. In #7893, a
 maintainer notes that parts of CBMC assume the simplifier's normal form, so `--no-simplify` is not
