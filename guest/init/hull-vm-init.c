@@ -163,15 +163,24 @@ static void parse_cmdline(char *line)
  * read hullvm.job and hullvm.env.* from it themselves (hvj_parse). */
 static char g_cmdline[4096];
 
+/* One decision for the boot arguments: both parse_cmdline and g_cmdline get
+ * the whole line, or neither does. A line that cannot be opened or read to
+ * its end, or is longer than 4095 bytes, leaves the defaults (run mode) and
+ * an empty g_cmdline, so a job guest never runs a partial spec: it has no
+ * pkg drive, and an empty line is no job spec either. */
 static void read_cmdline(void)
 {
-    char buf[4096];
+    char buf[sizeof g_cmdline];
     int fd = open("/proc/cmdline", O_RDONLY | O_CLOEXEC);
     if (fd < 0) return;
-    ssize_t n = read(fd, buf, sizeof buf - 1);
+    ssize_t n = hvj_read_all(fd, buf, sizeof buf);
+    int err = errno;
     close(fd);
-    if (n <= 0) return;
-    buf[n] = 0;
+    if (n < 0) {
+        logf_("boot arguments ignored: %s", err == E2BIG ? "longer than 4095 bytes" : strerror(err));
+        return;
+    }
+    if (n == 0) return;
     memcpy(g_cmdline, buf, (size_t)n + 1);
     parse_cmdline(buf);
 }

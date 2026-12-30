@@ -231,6 +231,31 @@ program there, so two jobs on one input never share anything writable. The guest
 `guest/build/hull-vm-job.c`. The process backend runs them as `hull-vm-job`, built beside the
 runner.
 
+**The guest's command line.** The runner writes the job's part of it, `hullvm.mode=job`,
+`hullvm.job=test|build` and one `hullvm.env.<KEY>=<value>` per key set (`jobs.c`,
+`job_prep_done`). The guest validates it regardless, without relying on any length limit
+upstream of it:
+- the init reads `/proc/cmdline` to its end (a short read is not the end; an interrupted read
+  is retried). A line it cannot read, or one longer than 4095 bytes, is not used at all:
+  neither the init's own settings nor the job steps get any of it. The guest then keeps its
+  defaults (run mode), finds no `pkg` drive in a job VM and powers off without a `result.json`
+  (`no_result`). An empty line is no job spec either;
+- the job steps (`hvj_parse`) refuse, with step `spec`, a line they cannot copy whole (over
+  4095 bytes), a second `hullvm.job` (the last one used to win), a repeated or unknown
+  `hullvm.env` key, and a value outside `A-Za-z0-9._-+/@:` or over 32 characters. A refusal
+  takes nothing from the line.
+
+Neither length limit can be reached through the runner today. `guest_args` is 256 bytes
+(`HvVmSpec`), and `job_prep_done` refuses a job whose settings do not fit (`guest_args`); the
+longest a job can produce, `build` with all three keys at 32 characters, is 203 bytes. The
+drivers add their own console, root device and `hullvm.exit` (under 130 bytes) into a
+1024-byte buffer, and a VMM may append its own device arguments. The kernel keeps at most
+`COMMAND_LINE_SIZE - 1` bytes of a boot command line, and `COMMAND_LINE_SIZE` is 2048 on both
+guest architectures in the pinned kernel, Linux 7.2.15 (`arch/x86/include/asm/setup.h:7`,
+`arch/arm64/include/uapi/asm/setup.h:25`). `/proc/cmdline` is that line and a newline
+(`fs/proc/cmdline.c`). A bootconfig could add to it (`init/main.c`, `setup_command_line`);
+the drivers pass no initrd. The guest's checks do not depend on any of this.
+
 **Outcomes** (the terminal `state`):
 - `exited`, with `exit_code`;
 - `signalled`, with `signal`;
@@ -526,7 +551,9 @@ name two jobs.
     the end in its events.
 - `runner/tests/test_units.c` (`jobs.*`, `spool.*`, `evlog.*`): the canonical form, limit
   names, enforcement by host facts, admission's refusals, the guest's reading of its command
-  line, the spool's cap (exactly the cap, one byte over, far over, a writer still connected, an
+  line (every line the runner writes for a job, after each driver's arguments; duplicates;
+  exactly 4095 bytes and one more; the read to the end in short pieces, interrupted by a
+  signal, and failing), the spool's cap (exactly the cap, one byte over, far over, a writer still connected, an
   existing file refused), and the event log (dense seqs, a torn tail dropped, nothing after the
   end, an existing file refused on create).
 - `runner/tests/e2e_kvm.sh`, section "guest jobs", the same steps in a real job guest on

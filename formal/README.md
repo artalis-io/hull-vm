@@ -54,7 +54,7 @@ These are covered by tests instead:
 
 | What | Why it is outside | Covered by |
 |---|---|---|
-| `read_cmdline` (open `/proc/cmdline`, one read of ≤ 4095 bytes, the terminator, then `parse_cmdline`) | Its 4 KiB buffer exhausts CBMC (103 GB) even on a fixed line | Every boot in the KVM acceptance suite |
+| `read_cmdline` (open `/proc/cmdline`, `hvj_read_all` to the end, then `parse_cmdline` only on a whole line of ≤ 4095 bytes) | Its 4 KiB buffer exhausts CBMC (103 GB) even on a fixed line | Unit tests of `hvj_read_all` (exact fit, one byte over, short reads, a signal, read errors) and every boot in the KVM acceptance suite |
 | Duplicate-label refusal (`find_label` with two or more devices: `EEXIST`) | CBMC 6.11.0 is unsound there (see below) | The KVM regression test `DUP_LABEL=1` (`runner/tests/e2e_kvm.sh`): a run with two drives labelled `data` must be refused with `EEXIST` |
 | The ledger's duplicate-generation fence (two records with one generation: both fenced) | The model draws generations from a counter (the assumption that `getentropy` never repeats one), so a duplicate never arises and no check can depend on the fence | The runtime PR's unit tests, and the implementation-level proof of reconstruction |
 | `hvj_parse` on symbolic lines with the production 4096-byte copy | Out of memory beyond 4 bytes of input (`docs/audits/2026-12-30-hvj-parse.md`) | The 66-byte proofs, the generalization argument (the audit), and the native test `runner/tests/test_hvj.c` and fuzzer `runner/fuzz/fuzz_hvj.c` at 4096 bytes, against the same specification |

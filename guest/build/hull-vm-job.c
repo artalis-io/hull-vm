@@ -82,31 +82,79 @@ static int hvj_value_ok(const char *v)
     return 1;
 }
 
+/* An snprintf result that is the whole output: neither an error (< 0) nor
+ * truncated (>= size). */
+static int hvj_fits(int r, size_t size)
+{
+    return r >= 0 && (size_t)r < size;
+}
+
 /* The hullvm.job settings in a command line (copied; the original is not
- * modified). 0 on a complete, valid spec; -1 otherwise. */
+ * modified). 0 on a complete, valid spec; -1 otherwise, with *s cleared: a
+ * line too long to copy, a second hullvm.job, a repeated or unknown
+ * hullvm.env key, or a bad value is refused, never resolved. */
 static int hvj_parse(const char *cmdline, HvJobSpec *s)
 {
     memset(s, 0, sizeof *s);
     char line[HVJ_LINE_MAX];
-    if (!cmdline || snprintf(line, sizeof line, "%s", cmdline) >= (int)sizeof line) return -1;
+    if (!cmdline || !hvj_fits(snprintf(line, sizeof line, "%s", cmdline), sizeof line)) return -1;
     char *save = NULL;
     for (char *tok = strtok_r(line, " \n", &save); tok; tok = strtok_r(NULL, " \n", &save)) {
         if (!strncmp(tok, "hullvm.job=", 11)) {
             const char *v = tok + 11;
+            if (s->sub) goto bad;                      /* one program, never the last one wins */
             if (!strcmp(v, "test")) s->sub = "test";
             else if (!strcmp(v, "build")) s->sub = "build";
-            else return -1;
+            else goto bad;
         } else if (!strncmp(tok, "hullvm.env.", 11)) {
             char *k = tok + 11, *v = strchr(k, '=');
-            if (!v) return -1;
+            if (!v) goto bad;
             *v++ = 0;
             int i = 0;
             while (i < 3 && strcmp(k, HVJ_KEYS[i])) i++;
-            if (i == 3 || s->env[i][0] || !hvj_value_ok(v)) return -1;
-            snprintf(s->env[i], sizeof s->env[i], "%s", v);
+            if (i == 3 || s->env[i][0] || !hvj_value_ok(v)) goto bad;
+            if (!hvj_fits(snprintf(s->env[i], sizeof s->env[i], "%s", v), sizeof s->env[i])) goto bad;
         }
     }
-    return s->sub ? 0 : -1;
+    if (s->sub) return 0;
+bad:
+    memset(s, 0, sizeof *s);
+    return -1;
+}
+
+/* Reads fd to its end into buf (size bytes) and terminates it: the guest
+ * init's read of /proc/cmdline (here so that the unit tests reach it). The
+ * whole input or nothing. Only read() returning 0 is the end: a short read
+ * is not. EINTR is retried. An input of exactly size - 1 bytes fits; one
+ * byte more is refused. Returns the length, or -1 with buf "" and errno
+ * E2BIG (too long), EINVAL (no room) or the failed read's. */
+static ssize_t hvj_read_all(int fd, char *buf, size_t size)
+{
+    if (!buf || size == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    size_t n = 0;
+    for (;;) {
+        char probe;                                    /* full: is there more? */
+        int full = n == size - 1;
+        ssize_t r = read(fd, full ? &probe : buf + n, full ? 1 : size - 1 - n);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (r == 0) {
+            buf[n] = 0;
+            return (ssize_t)n;
+        }
+        if (full) {
+            errno = E2BIG;
+            break;
+        }
+        n += (size_t)r;
+    }
+    buf[0] = 0;
+    return -1;
 }
 
 /* result.json, written to a temporary name, synced, then renamed: either the
@@ -291,6 +339,7 @@ static int hvj_dial(int port)
 int main(void)
 {
     (void)hv_build_steps;              /* compiled in with the shared helpers */
+    (void)hvj_read_all;                /* the init's; here the line is HV_JOB_ARGS */
     g_streams_dir = getenv("HV_JOB_STREAMS");
     HvjStream o = hvj_open(hvj_dial, HVJ_STDOUT_PORT), e = hvj_open(hvj_dial, HVJ_STDERR_PORT);
     return hv_job_steps(getenv("HV_JOB_ARGS"), o, e);

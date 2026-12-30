@@ -6,7 +6,10 @@
  */
 #include "hv.h"
 
+#include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -818,6 +821,300 @@ UTEST(jobs, guest_spec_parses_only_the_profile_table)
     EXPECT_EQ(-1, hvj_parse("hullvm.job=test hullvm.env.LANG=C hullvm.env.LANG=D", &s));
     EXPECT_EQ(-1, hvj_parse("hullvm.job=test hullvm.env.TZ=0123456789012345678901234567890123", &s));
     EXPECT_EQ(-1, hvj_parse(NULL, &s));
+}
+
+/* A refusal leaves nothing a caller could take for a spec. */
+static int spec_cleared(const HvJobSpec *s)
+{
+    return s->sub == NULL && !s->env[0][0] && !s->env[1][0] && !s->env[2][0];
+}
+
+/* One program: a second hullvm.job is refused, never resolved (the last one
+ * used to win), and so is a repeated hullvm.env key. */
+UTEST(jobs, guest_spec_refuses_duplicates)
+{
+    HvJobSpec s;
+    EXPECT_EQ(-1, hvj_parse("hullvm.job=test hullvm.job=build", &s));
+    EXPECT_TRUE(spec_cleared(&s));
+    EXPECT_EQ(-1, hvj_parse("hullvm.job=build hullvm.job=build", &s));
+    EXPECT_TRUE(spec_cleared(&s));
+    EXPECT_EQ(-1, hvj_parse("hullvm.job=test hullvm.env.LANG=C hullvm.job=test", &s));
+    EXPECT_TRUE(spec_cleared(&s));
+    EXPECT_EQ(-1, hvj_parse("hullvm.job=test hullvm.job=sh", &s));
+    EXPECT_TRUE(spec_cleared(&s));
+    EXPECT_EQ(-1, hvj_parse("hullvm.job=test hullvm.env.LANG=C hullvm.env.LANG=D", &s));
+    EXPECT_TRUE(spec_cleared(&s));
+    EXPECT_EQ(-1, hvj_parse("hullvm.env.TZ=UTC hullvm.job=test hullvm.env.TZ=UTC", &s));
+    EXPECT_TRUE(spec_cleared(&s));
+    /* Every other refusal clears what was taken before it, too. */
+    EXPECT_EQ(-1, hvj_parse("hullvm.job=test hullvm.env.LANG=C hullvm.env.TZ=a;b", &s));
+    EXPECT_TRUE(spec_cleared(&s));
+    EXPECT_EQ(-1, hvj_parse("hullvm.job=build hullvm.env.LANG=C hullvm.env.HOME=/", &s));
+    EXPECT_TRUE(spec_cleared(&s));
+    EXPECT_EQ(-1, hvj_parse("hullvm.job=build hullvm.env.LANG", &s));
+    EXPECT_TRUE(spec_cleared(&s));
+    EXPECT_EQ(-1, hvj_parse("hullvm.env.LANG=C", &s));                       /* no program */
+    EXPECT_TRUE(spec_cleared(&s));
+}
+
+/* The acceptance decision on an snprintf result: an encoding or overflow
+ * error (negative) and a truncation are both refused. A negative result is
+ * not reachable natively here (it needs an output over INT_MAX bytes), so
+ * the decision is tested on its own. */
+UTEST(jobs, guest_snprintf_result_must_fit)
+{
+    EXPECT_EQ(0, hvj_fits(-1, 4096));
+    EXPECT_EQ(0, hvj_fits(INT_MIN, 4096));
+    EXPECT_EQ(0, hvj_fits(-1, (size_t)-1));       /* never compared as a huge size_t */
+    EXPECT_EQ(1, hvj_fits(0, 1));
+    EXPECT_EQ(1, hvj_fits(4095, 4096));
+    EXPECT_EQ(0, hvj_fits(4096, 4096));
+    EXPECT_EQ(0, hvj_fits(INT_MAX, 4096));
+    EXPECT_EQ(0, hvj_fits(0, 0));
+}
+
+/* The copy of the line: exactly 4095 bytes are parsed, one more is refused. */
+UTEST(jobs, guest_spec_line_exact_fit_and_overlong)
+{
+    static char line[4097];
+    const char *job = "hullvm.job=test hullvm.env.TZ=UTC";
+    size_t n = strlen(job);
+    memset(line, ' ', sizeof line);
+    memcpy(line, job, n);
+    line[4095] = 0;                               /* 4095 bytes: fits */
+    HvJobSpec s;
+    EXPECT_EQ(0, hvj_parse(line, &s));
+    EXPECT_STREQ("test", s.sub);
+    EXPECT_STREQ("UTC", s.env[2]);
+    line[4095] = ' ';
+    line[4096] = 0;                               /* 4096 bytes: refused */
+    EXPECT_EQ(-1, hvj_parse(line, &s));
+    EXPECT_TRUE(spec_cleared(&s));
+}
+
+/* Every line the runner writes for a job (jobs.c, job_prep_done: the same
+ * format, every program in the profile and every subset of its env keys,
+ * with values up to the longest the runner allows), as each backend
+ * delivers it, parses to exactly the job the runner asked for. The
+ * preambles are copied from backend_fc.c (BOOT_ARGS, both architectures)
+ * and backend_vz.c (VZ_BOOT_ARGS); the kernel ends /proc/cmdline with a
+ * newline. The process backend passes guest_args unchanged (HV_JOB_ARGS). */
+UTEST(jobs, guest_spec_parses_every_runner_line)
+{
+    static const char *const progs[2] = {"test", "build"};
+    static const char *const keys[3] = {"LANG", "LC_ALL", "TZ"};
+    static const char *const vals[3] = {"C.UTF-8", "abcdefghijklmnopqrstuvwxyz012345",
+                                        "America/Argentina/Buenos_Aires"};
+    static const char fc_x86[] = "console=ttyS0 reboot=k panic=1 pci=off quiet loglevel=3 root=/dev/vda ro "
+                                 "rootfstype=ext4 random.trust_cpu=on hullvm.exit=reboot ";
+    static const char *const pre[4] = {
+        "",
+        fc_x86,
+        "console=ttyS0 panic=1 quiet loglevel=3 root=/dev/vda ro rootfstype=ext4 hullvm.exit=poweroff ",
+        "console=hvc0 panic=1 quiet loglevel=3 root=/dev/vda ro rootfstype=ext4 hullvm.exit=poweroff ",
+    };
+    static const char *const post[2] = {"", "\n"};
+    int lines = 0;
+    for (int p = 0; p < 2; p++)
+        for (int mask = 0; mask < 8; mask++) {
+            HvJobSpec spec;
+            char args[256];                       /* HvVmSpec.guest_args */
+            int k = snprintf(args, sizeof args, "init=/sbin/hull-vm-init hullvm.mode=job hullvm.job=%s", progs[p]);
+            for (int i = 0; i < 3; i++)
+                if (mask & (1 << i))
+                    k += snprintf(args + k, sizeof args - (size_t)k, " hullvm.env.%s=%s", keys[i], vals[i]);
+            ASSERT_TRUE(k > 0 && (size_t)k < sizeof args);   /* the runner's fits check */
+            for (int b = 0; b < 4; b++)
+                for (int e = 0; e < 2; e++) {
+                    char cmd[1024];
+                    ASSERT_TRUE(hvj_fits(snprintf(cmd, sizeof cmd, "%s%s%s", pre[b], args, post[e]), sizeof cmd));
+                    ASSERT_EQ(0, hvj_parse(cmd, &spec));
+                    EXPECT_STREQ(progs[p], spec.sub);
+                    for (int i = 0; i < 3; i++) EXPECT_STREQ(mask & (1 << i) ? vals[i] : "", spec.env[i]);
+                    lines++;
+                }
+        }
+    EXPECT_EQ(2 * 8 * 4 * 2, lines);
+}
+
+/* A pipe whose writer (a child) sends `data` in pieces of `piece` bytes,
+ * pausing between them, so that reads come back short; then, after a pause,
+ * `extra` more bytes; the writer closes last. */
+static int slow_pipe(const char *data, size_t len, size_t piece, size_t extra, pid_t *pid)
+{
+    int p[2];
+    if (pipe(p) != 0) return -1;
+    *pid = fork();
+    if (*pid < 0) return -1;
+    if (*pid == 0) {
+        close(p[0]);
+        for (size_t off = 0; off < len;) {
+            size_t m = len - off < piece ? len - off : piece;
+            if (write(p[1], data + off, m) != (ssize_t)m) _exit(1);
+            off += m;
+            usleep(2000);
+        }
+        usleep(20000);                            /* the reader is full or waiting */
+        for (size_t i = 0; i < extra; i++)
+            if (write(p[1], "x", 1) != 1) _exit(1);
+        usleep(20000);
+        _exit(0);
+    }
+    close(p[1]);
+    return p[0];
+}
+
+static int reap(pid_t pid)
+{
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0)
+        if (errno != EINTR) return -1;
+    return WIFEXITED(st) ? WEXITSTATUS(st) : -1;
+}
+
+/* read_cmdline's read: to the end, never a short read taken as the end. */
+UTEST(jobs, guest_read_all_exact_fit_overlong_short_reads)
+{
+    static char data[4097], buf[4096];
+    for (size_t i = 0; i < sizeof data; i++) data[i] = (char)('a' + i % 26);
+    pid_t pid;
+
+    /* Exactly 4095 bytes in pieces of 100: all of them, complete. */
+    int fd = slow_pipe(data, 4095, 100, 0, &pid);
+    ASSERT_TRUE(fd >= 0);
+    EXPECT_EQ(4095, (int)hvj_read_all(fd, buf, sizeof buf));
+    EXPECT_EQ(0, memcmp(buf, data, 4095));
+    EXPECT_EQ(0, buf[4095]);
+    close(fd);
+    EXPECT_EQ(0, reap(pid));
+
+    /* 4095 bytes, then one more in a later write: refused, nothing kept. */
+    fd = slow_pipe(data, 4095, 1000, 1, &pid);
+    ASSERT_TRUE(fd >= 0);
+    errno = 0;
+    EXPECT_EQ(-1, (int)hvj_read_all(fd, buf, sizeof buf));
+    EXPECT_EQ(E2BIG, errno);
+    EXPECT_STREQ("", buf);
+    close(fd);
+    EXPECT_EQ(0, reap(pid));
+
+    /* 4096 bytes in one write: refused. */
+    fd = slow_pipe(data, 4096, 4096, 0, &pid);
+    ASSERT_TRUE(fd >= 0);
+    errno = 0;
+    EXPECT_EQ(-1, (int)hvj_read_all(fd, buf, sizeof buf));
+    EXPECT_EQ(E2BIG, errno);
+    EXPECT_STREQ("", buf);
+    close(fd);
+    EXPECT_EQ(0, reap(pid));
+
+    /* Short reads of one byte at a time: the whole line. */
+    fd = slow_pipe("hullvm.job=test hullvm.env.TZ=UTC\n", 34, 1, 0, &pid);
+    ASSERT_TRUE(fd >= 0);
+    EXPECT_EQ(34, (int)hvj_read_all(fd, buf, sizeof buf));
+    EXPECT_STREQ("hullvm.job=test hullvm.env.TZ=UTC\n", buf);
+    close(fd);
+    EXPECT_EQ(0, reap(pid));
+    HvJobSpec s;
+    EXPECT_EQ(0, hvj_parse(buf, &s));
+    EXPECT_STREQ("UTC", s.env[2]);
+
+    /* A small buffer: exact fit and one over, the same way. */
+    char small[8];
+    fd = slow_pipe("1234567", 7, 3, 0, &pid);
+    ASSERT_TRUE(fd >= 0);
+    EXPECT_EQ(7, (int)hvj_read_all(fd, small, sizeof small));
+    EXPECT_STREQ("1234567", small);
+    close(fd);
+    EXPECT_EQ(0, reap(pid));
+    fd = slow_pipe("12345678", 8, 3, 0, &pid);
+    ASSERT_TRUE(fd >= 0);
+    errno = 0;
+    EXPECT_EQ(-1, (int)hvj_read_all(fd, small, sizeof small));
+    EXPECT_EQ(E2BIG, errno);
+    EXPECT_STREQ("", small);
+    close(fd);
+    EXPECT_EQ(0, reap(pid));
+
+    /* Empty: a line of 0 bytes. */
+    fd = slow_pipe("", 0, 1, 0, &pid);
+    ASSERT_TRUE(fd >= 0);
+    EXPECT_EQ(0, (int)hvj_read_all(fd, buf, sizeof buf));
+    EXPECT_STREQ("", buf);
+    close(fd);
+    EXPECT_EQ(0, reap(pid));
+}
+
+/* A read that fails is a failure, with nothing kept and the read's errno. */
+UTEST(jobs, guest_read_all_read_errors)
+{
+    char buf[64];
+    memcpy(buf, "stale", 6);
+    int fd = open("/dev/null", O_WRONLY | O_CLOEXEC);  /* not open for reading */
+    ASSERT_TRUE(fd >= 0);
+    errno = 0;
+    EXPECT_EQ(-1, (int)hvj_read_all(fd, buf, sizeof buf));
+    EXPECT_EQ(EBADF, errno);
+    EXPECT_STREQ("", buf);
+    close(fd);
+    fd = open("/", O_RDONLY | O_CLOEXEC);               /* a directory */
+    ASSERT_TRUE(fd >= 0);
+    memcpy(buf, "stale", 6);
+    errno = 0;
+    EXPECT_EQ(-1, (int)hvj_read_all(fd, buf, sizeof buf));
+    EXPECT_EQ(EISDIR, errno);
+    EXPECT_STREQ("", buf);
+    close(fd);
+    errno = 0;
+    EXPECT_EQ(-1, (int)hvj_read_all(-1, buf, sizeof buf));
+    EXPECT_EQ(EBADF, errno);
+    errno = 0;
+    EXPECT_EQ(-1, (int)hvj_read_all(0, buf, 0));
+    EXPECT_EQ(EINVAL, errno);
+}
+
+static volatile sig_atomic_t g_usr1;
+static void on_usr1(int sig)
+{
+    (void)sig;
+    g_usr1++;
+}
+
+/* A signal during the read (no SA_RESTART, as in PID 1) is retried, not
+ * taken as a failure or the end. The writer signals the reader while it
+ * waits on an empty pipe, and again mid-line; the handler must have run
+ * twice and the whole line must come back. */
+UTEST(jobs, guest_read_all_retries_eintr)
+{
+    struct sigaction sa, old;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_handler = on_usr1;                      /* sa_flags 0: no SA_RESTART */
+    ASSERT_EQ(0, sigaction(SIGUSR1, &sa, &old));
+    g_usr1 = 0;
+    int p[2];
+    ASSERT_EQ(0, pipe(p));
+    pid_t parent = getpid(), pid = fork();
+    ASSERT_TRUE(pid >= 0);
+    if (pid == 0) {
+        close(p[0]);
+        usleep(100000);                           /* the reader is blocked in read */
+        kill(parent, SIGUSR1);
+        usleep(50000);
+        if (write(p[1], "hullvm.job=build", 16) != 16) _exit(1);
+        usleep(50000);
+        kill(parent, SIGUSR1);                    /* again, mid-line */
+        usleep(50000);
+        if (write(p[1], " hullvm.env.LANG=C\n", 19) != 19) _exit(1);
+        _exit(0);
+    }
+    close(p[1]);
+    char buf[128];
+    EXPECT_EQ(35, (int)hvj_read_all(p[0], buf, sizeof buf));
+    EXPECT_STREQ("hullvm.job=build hullvm.env.LANG=C\n", buf);
+    EXPECT_EQ(2, (int)g_usr1);
+    close(p[0]);
+    EXPECT_EQ(0, reap(pid));
+    sigaction(SIGUSR1, &old, NULL);
 }
 
 static int dial_refused(int port) { (void)port; errno = ECONNREFUSED; return -1; }
