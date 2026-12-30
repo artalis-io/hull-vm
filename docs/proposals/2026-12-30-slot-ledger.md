@@ -1,9 +1,8 @@
 # Proposal: one durable slot ledger for VM ownership and capacity
 
-**Status:** the architecture was approved on 2026-12-30 (§14): the ledger, the gated launch,
-option A for macOS, the per-slot JSON format in principle, the rollback policy, and the 30 s
-backoff cap. The final persistence format (§3) is presented for review before any production
-code commits to it. macOS automatic reclamation stays disabled until its system-mode
+**Status:** approved on 2026-12-30 (§14): the architecture, the persistence format with its final
+requirements (§3, §5), the parse-worker boundary, the marker, operator recovery, rollback and the
+formal plan. Ready for final review. macOS automatic reclamation stays disabled until its system-mode
 qualification (§12.4) passes and its evidence has been reviewed.
 **Scope:** F1, F2, F2b, B3, R1 and R2 (`docs/audits/2026-12-29-formal-reconciliation.md`, and
 the investigation reported on 2026-12-29/30).
@@ -34,15 +33,16 @@ exists**, so recovery has to infer it.
 
 ## 2. Model
 
-There is one authoritative **slot ledger**, `state/slots/`, shared by runs, builds and jobs. Each
-slot `s` in `0 .. N-1` has at most one ledger record `state/slots/<s>.json`. In memory the slot
-table is a cache of the ledger, never the other way round.
+There is one authoritative **slot ledger**, `state/slots/`, shared by runs, builds and jobs. Once
+the ledger is initialized (§3.4), **every** slot `s` in `0 .. slot_count-1` has exactly one
+record `state/slots/<s>.json`, including free slots: a free slot has a `released` record. In
+memory the slot table is a cache of the ledger, never the other way round.
 
 A slot is in exactly one state:
 
 | State | Meaning | Counts against `max_runs` | Can be allocated |
 |---|---|---|---|
-| `free` | no record, or a durable `released` record | no | yes |
+| `free` | a durable `released` record (and nothing else: a missing record is `fenced`, §7) | no | yes |
 | `reserved` | owned by generation `g`; no process may exist yet, or one is being created | yes | no |
 | `launched` | owned by `g`; a process is or was authorized to run the VMM | yes | no |
 | `fenced` | `g` may still have a live process: termination not yet established | yes | no |
@@ -61,53 +61,157 @@ parallel accounting.
 record names its slot and `g`. Ownership is decided by the ledger. Owner records only supply
 context, such as the outcome to report, and never free a slot.
 
-## 3. Persistent schema (v1), for review
+## 3. Persistent format (approved)
 
-One file per slot, `state/slots/<s>.json`, plus the marker `state/slots/LEDGER`. Both are
-JSON. No database is used: §5 gives the crash consistency needed with one atomic rename per
-transition, and a database would be adopted only if that proved insufficient.
+No database is used: §5 gives the needed crash consistency with one atomic rename per
+transition. A database would be adopted only if that proved insufficient.
 
-```json
-{"schema": "hull-vm-slot/1",
- "slot": 7, "generation": "3f2a…(32 lowercase hex)", "state": "launched",
- "owner": {"kind": "job", "id": "j-…"},
- "boot_id": "Linux /proc/sys/kernel/random/boot_id; macOS kern.bootsessionuuid",
- "evidence": {"kind": "cgroup", "path": "/sys/fs/cgroup/system.slice/hull-vm-runner.service/vms/<g>"},
- "process": {"pid": 1234, "starttime": 1798…},
- "created_at": 1798…, "updated_at": 1798…, "seq": 3}
-```
+### 3.1 Layout
 
-For macOS, `evidence` is `{"kind": "pool", "uid": 7102}` (§12). `uid` must equal the configured
-`vm.sandbox.uid_base + slot`, and is cross-checked against the pool configuration on every read.
+| Path | Type | Owner | Mode | Notes |
+|---|---|---|---|---|
+| `state/slots/` | directory | root:root (wheel) | 0700 | every ancestor root-owned, not group- or world-writable (the existing trusted-path check) |
+| `state/slots/LEDGER` | regular file, 1 link | root | 0600 | the marker (§3.4) |
+| `state/slots/LEDGER.lock` | regular file, 1 link | root | 0600 | `flock` held exclusively by the running runner and by every `ledger` admin command (§9, §10) |
+| `state/slots/<s>.json` | regular file, 1 link | root | 0600 | `<s>` is the canonical decimal slot number: `0`, or `[1-9][0-9]{0,3}`, value < 4096 |
+| `state/slots/ADMIN.log` | regular file, 1 link | root | 0600 | append-only operator audit (§10) |
+| `state/slots/quarantine/` | directory | root | 0700 | unreadable records moved aside by operator recovery only (§10); never read for decisions |
 
-**Validation is strict.** Records are parsed in the parse worker, never by root.
-- The file is a regular file, owned by root, mode 0600, `st_nlink == 1`, opened with
-  `O_NOFOLLOW`, and at most **4096 bytes**. Larger files are refused unread.
-- `schema` must be exactly `hull-vm-slot/1`.
-- Every key listed above is required for its state, and **unknown keys are refused**.
-- Each value is type- and range-checked: `slot` < 4096 and equal to the file name; `generation`
-  exactly 32 lowercase hex; `state` one of the five; `owner.kind` one of three; `owner.id` in the
-  owner's id syntax; `pid` > 1; `seq` ≥ 1.
-- `process` is present iff the state is `launched`, `fenced` after a launch, or `releasing`
-  after a launch.
-- Any failure makes the record **unreadable**, with the conservative handling of §7.
+Any other entry in `state/slots/` is refused at startup, and the runner does not serve. That
+includes a leftover `*.tmp`, which is removed only by the write path that owns it (§5) and is
+otherwise reported.
 
-**Generations are unique.** A generation is 128 bits from `getentropy`. A record whose `g`
-equals another live record's `g` makes both slots fenced and ambiguous (§7).
+### 3.2 Record `hull-vm-slot/1`
 
-**`seq`** increases with every transition. A record whose `seq` goes backwards against the
-in-memory cache is refused, which catches a stale file.
+**Canonical encoding.** The runner writes every record in exactly one byte form:
+- one JSON object;
+- keys in the order listed below, with only the keys the state allows;
+- no whitespace;
+- integers in decimal, with no sign, leading zero, fraction or exponent;
+- strings from the restricted alphabets below, so no escaping occurs;
+- one trailing `\n`.
 
-**Released slots.** A released slot keeps a `released` record (with its `g`) until the next
-startup completes reconstruction, then the record is removed. A missing file and a `released`
-record mean the same thing, but only while the marker says `active` (§9).
+The record is at most **4096 bytes**. A file of more than 4096 bytes is refused before it is
+read further.
 
-**The marker.** `LEDGER` is `{"schema": "hull-vm-ledger/1", "state": "migrating" | "active",
-"created_at": …, "from": "pre-ledger" | "fresh"}`. It records the migration state explicitly.
+| Key | Type and bounds | States |
+|---|---|---|
+| `schema` | exactly `"hull-vm-slot/1"`. Any other value, including a later version, is refused, never interpreted. | all |
+| `slot` | integer 0..4095, equal to the file name's number and < the marker's `slot_count` | all |
+| `generation` | 32 chars `[0-9a-f]`, not all `0`. 128 bits from `getentropy`, never reused. | all |
+| `state` | `"reserved"`, `"launched"`, `"fenced"`, `"releasing"` or `"released"` | all |
+| `seq` | integer 1..2^53−1. +1 on every write of this slot's record. | all |
+| `boot_id` | 36 chars, a lowercase canonical UUID (8-4-4-4-12): Linux `/proc/sys/kernel/random/boot_id`, macOS `kern.bootsessionuuid` lowercased, at the write | all |
+| `owner` | object `{"kind": "run"\|"build"\|"job", "id": ID}`. ID is 1..64 chars `[A-Za-z0-9_-]`, in the owner's own id syntax. | all but `released`, where it names the last owner |
+| `evidence` | `{"kind":"cgroup","path":P}`: P equals `<vm.cgroup_vms>/<generation>`, recomputed from the configuration. `{"kind":"pool","uid":U}`: U equals `vm.sandbox.uid_base + slot`. `{"kind":"pid"}`: development only. The kind must equal the configured backend's kind. | all |
+| `process` | `{"pid": 2..2^31−1, "starttime": 0..2^53−1}`, the T2 identity | required in `launched`. Present in `fenced`, `releasing` and `released` iff T2 happened in this generation. Absent in `reserved`. |
+| `fence` | `{"reason": "recovery"\|"teardown"\|"migration"\|"write_failure", "since_seq": 1..seq}` | `fenced` only |
+| `created_at`, `updated_at` | integers 0..2^53−1, wall-clock seconds | all. **Informational only:** no decision reads them. |
 
-**Ownership.** `state/slots/` is mode 0700 and root-owned. Files are 0600 and root-owned. Like
-`state/`, both sit under the runner's trusted-path checks: every ancestor is root-owned and not
-group- or world-writable.
+`released` with generation `g` means that generation `g` ended with evidence. The next T1
+replaces it with a new generation. Released records are kept: releasing capacity is a write,
+never a deletion.
+
+**Validation.** All of it applies to the record, and to the marker as well.
+- **Open:** `openat(dirfd, name, O_RDONLY|O_NOFOLLOW|O_CLOEXEC|O_NONBLOCK)`, relative to the
+  already-validated `state/slots/` descriptor.
+- **Check the descriptor:** `fstat` on that descriptor gives a regular file, uid 0, mode exactly
+  0600, `st_nlink == 1`, and size ≤ 4096.
+- **Read the same descriptor:** read it to EOF, refusing it if more than 4096 bytes arrive.
+  Then `fstat` again, and refuse the file if size, inode, mtime or ctime changed. The bytes
+  validated are the bytes parsed. No pathname is reopened.
+- **Parse** in the parse worker (§3.3):
+  - exactly one JSON object;
+  - **duplicate keys rejected explicitly** (a member-name scan, not relying on the parser's
+    lookup);
+  - unknown keys rejected;
+  - every listed key present iff its state allows it;
+  - every value type- and range-checked as above; integers must be exact (no fraction, at most
+    2^53−1).
+- **Accept** only if the canonical re-encoding matches the bytes (§3.3).
+- **Any failure** makes the record **unreadable**, with §7's handling. The file is never
+  rewritten or removed automatically.
+
+### 3.3 The parse worker trust boundary
+
+The parse worker (an unprivileged uid, sealed as today) turns bytes into fields. **The root
+runner stays the ownership authority**, and accepts nothing from the worker on trust:
+1. **Binding.** The runner sends `(request id, slot, the bytes)` and expects back
+   `(request id, slot, sha256(bytes), fields)`. A response for another request, slot or digest is
+   dropped and counted, and the record counts as unreadable. The generation in the fields must
+   be the generation the caller expects, when the caller has one (probes, reclamation).
+2. **Canonical round trip.** The runner re-encodes the returned fields with its own writer
+   (§3.2's canonical form) and compares the result byte for byte with the bytes it read. Every
+   ledger file is written by that writer. So a faithful parse round-trips exactly, and any lie
+   by the worker makes the comparison fail. A non-canonical file fails the same way: a hand
+   edit, a duplicate key, whitespace, reordering. Root runs no JSON parser; it runs its own
+   writer and a `memcmp`.
+3. **Independent root checks** on the accepted fields:
+   - the value bounds of §3.2;
+   - `slot` equal to the file name and to the requested slot;
+   - `evidence` equal to what the runner computes from its own configuration for that slot and
+     generation;
+   - the state-transition precondition of the operation that asked (§4).
+
+   The cgroup path and the pool uid the runner acts on are always the ones it computes. The
+   record's copies are only compared with them.
+4. **Unavailability.** If the worker is unavailable, times out (bounded) or crashes, the records
+   count as unreadable. At startup the runner refuses to serve. At runtime a slot read only
+   happens at startup or for admin commands, which fail.
+
+So no worker response can:
+- authorize a launch: T2 and the authorization byte come only from the runner's own in-memory
+  T1 state, never from a parsed record;
+- fabricate termination evidence: evidence is computed by root from configuration and kernel or
+  launchd state;
+- select a pool uid or cgroup;
+- release a reservation.
+
+Negative tests in the runtime PR feed the runner forged worker responses:
+- wrong request id, slot, digest or generation;
+- a different state;
+- extra or missing fields;
+- out-of-range values;
+- a response for a stale `seq`;
+- truncated, oversized and garbage frames.
+
+### 3.4 Marker `hull-vm-ledger/1` and its state machine
+
+The marker has the same canonical encoding and validation as a record:
+
+| Key | Type and bounds |
+|---|---|
+| `schema` | exactly `"hull-vm-ledger/1"` |
+| `state` | `"migrating"`, `"initialized"` or `"rolled_back"` |
+| `origin` | `"fresh"`, `"pre-ledger"` or `"after-rollback"` |
+| `slot_count` | integer 1..4096: the slot records this ledger has established, the highest configured `vm.slots` ever seen. It never decreases. |
+| `seq` | integer 1..2^53−1, +1 per marker write |
+| `boot_id` | as in records, at the last marker write |
+| `created_at`, `updated_at` | informational |
+
+States, with `state/slots/` absent counting as **uninitialized**:
+
+| From | To | When | Durable before |
+|---|---|---|---|
+| uninitialized | migrating(origin) | first start of a ledger runner. `origin` is `fresh` if `state/` holds no run, build, job or VM record and no per-VM cgroup or pool-uid process exists; otherwise `pre-ledger`. | any record |
+| migrating | migrating | each established record (restart resumes) | — |
+| migrating | initialized | **every** slot `0..slot_count-1` has a durable, valid record (`released`, or `fenced` with reason `migration`) | admission |
+| initialized | initialized (`slot_count` raised) | `vm.slots` raised: first a durable `fenced` (reason `migration`) record for each new slot, then the marker. The new slots are then probed like any migration slot (they may have been used by a pre-ledger runner, §9). | allocation of a new slot |
+| initialized | rolled_back | the rollback procedure, after `--require-empty` (§9) | the old runtime's installation |
+| rolled_back | migrating(after-rollback) | the next ledger runner start | admission |
+
+**Fail closed:**
+- `state/slots/` missing while `state/` shows earlier ledger use → refuse to serve;
+- the marker missing, unreadable or inconsistent with the records → refuse to serve. That covers
+  a record for a slot ≥ `slot_count`, a slot < `slot_count` without a record while
+  `initialized`, and an unknown state.
+- A `migrating` marker is never treated as `initialized`. Migration is restartable and
+  idempotent: each step writes or re-checks one slot's record and is skipped when the record is
+  already durable and valid. A crash at any point resumes at the first slot without one.
+
+**Capacity reduction.** `slot_count` never shrinks. Slots ≥ the configured `vm.slots` keep their
+records and are counted in `used` while not `released`. A `released` one is not allocated. §7
+applies.
 
 ## 4. Transitions
 
@@ -116,13 +220,13 @@ it:
 
 | # | From | To | Trigger | Durable before |
 |---|---|---|---|---|
-| T1 | free | reserved(g) | admission picks slot `s` | any cgroup, VM root or fork for `g` |
+| T1 | released(g0) | reserved(g), g ≠ every earlier g | admission picks slot `s` | any cgroup, VM root or fork for `g` |
 | T2 | reserved(g) | launched(g, pid, starttime) | child created, gated | the authorization byte (§6) |
 | T3 | reserved(g) | releasing(g) | launch abandoned before any fork, or fork failed | release |
 | T4 | launched(g) | releasing(g) | the owner saw the VMM exit (SIGCHLD, reaped) **and** evidence(g) = gone | release |
 | T5 | launched(g) | fenced(g) | recovery or teardown without evidence(g) = gone | (state change only) |
 | T6 | fenced(g) | releasing(g) | a probe for `g` returns gone | release |
-| T7 | releasing(g) | free | — | the slot is allocatable only after `released` is durable |
+| T7 | releasing(g) | released(g) = free | — | the slot is allocatable only after `released` is durable |
 | T8 | reserved(g) | fenced(g) | recovery finds `reserved` and evidence(g) ≠ gone | — |
 
 Nothing else. In particular:
@@ -134,24 +238,70 @@ Nothing else. In particular:
 kill and a re-probe. `unknown` (errors, unavailable facility, inconsistent hierarchy) stays
 fenced.
 
-## 5. Atomic persistence
+## 5. Atomic persistence and durability
 
-Each record write:
-1. Write `<s>.json.tmp` with `O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC`, 0600.
-2. `fsync`, then `close`.
-3. `rename` it to `<s>.json`.
-4. `fsync` the directory `state/slots/`.
+**Write protocol** for `<name>`, which is a record or the marker. All of it is relative to the
+validated directory descriptor `dfd`:
+1. `openat(dfd, "<name>.tmp", O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC, 0600)`. If
+   `EEXIST`, the stale tmp is checked first (regular, root, 1 link), then unlinked, and the
+   unlink is logged and repeated. The single runner holds `LEDGER.lock`, so no other writer
+   exists.
+2. Write the whole canonical encoding, looping over short writes and EINTR. Any other error →
+   unlink the tmp, and the write fails.
+3. Flush the file's data:
+   - **Linux:** `fsync(fd)`;
+   - **macOS:** `fcntl(fd, F_FULLFSYNC)`. Plain `fsync` on macOS does not flush the drive's
+     cache. If `F_FULLFSYNC` returns an error, the write fails; there is no fallback to `fsync`.
+4. `close(fd)`, checked.
+5. `renameat(dfd, "<name>.tmp", dfd, "<name>")`.
+6. Flush the directory: `fsync(dfd)` on Linux, `fcntl(dfd, F_FULLFSYNC)` on macOS.
 
-A transition takes effect only after step 4 returns success.
+A transition takes effect, in memory and for any decision, only after step 6 succeeds. The bytes
+written are kept in memory as the cache entry's canonical form for the next §3.3 comparison.
 
-**On any failure:**
-- The in-memory state stays at its **more conservative** value: the old state for T1 and T2,
-  in which case the launch is abandoned; or `fenced` for T4 and T6.
-- The write is retried with backoff, and logged with a counter.
-- A slot is never allocatable on the strength of a write that did not complete.
+**Failures.** Any failure at any step means the transition did not happen:
+- **T1 or T2 fails:** the launch is abandoned. For T2, the authorizer closes the gate without
+  the byte (§6). The slot stays at its last durable state plus the more conservative in-memory
+  state: `fenced` if a process may exist.
+- **releasing or released fails:** the slot stays `fenced` or `releasing` in memory, and **is
+  never allocatable**. The write is retried with the §8 backoff. `write_failure` is shown in
+  health.
+- **Unknown durability.** A failure after the rename (step 6, directory sync) leaves the new
+  name possibly durable, possibly not. The in-memory state takes the more conservative of the
+  old and new states. The next attempt rewrites the same content with `seq + 1`. On restart,
+  either file content is valid, and either one leads to the same conservative handling, because
+  each step is idempotent.
 
-A leftover `*.tmp` at startup is removed and logged. The previous `<s>.json`, if any, is
-authoritative.
+**Durability assumptions** (trusted OS semantics, §11; not proved):
+- **Linux, ext4** (the qualification hosts: core-1 on LVM `/dev/mapper/data-root`, spark on
+  NVMe; default `data=ordered`, barriers on):
+  - after `fsync(file)` returns, the file's data and inode are on stable storage;
+  - `rename` replaces the name atomically;
+  - after `fsync(dir)` returns, the rename is durable;
+  - the device honours flush/FUA, and device-mapper passes flushes through.
+
+  Other filesystems are not qualified. The runner logs the filesystem type of `state/` at
+  startup (`statfs`), and refuses system mode on a filesystem other than ext4, xfs or btrfs
+  unless configured to accept it.
+- **macOS, APFS** (the Data volume):
+  - `F_FULLFSYNC` makes the file's data, and then the directory, durable on the drive,
+    including through its cache;
+  - `rename` within a volume is atomic;
+  - APFS copy-on-write metadata never exposes a partially renamed state.
+- **Both:** a crash can lose any write whose step 6 had not returned. The protocol only depends
+  on "what was acknowledged is durable" and on atomic rename.
+
+The formal model (§11) treats persistence abstractly: a write either took effect or not, and a
+failure is unknown. It does **not** prove filesystem crash durability. Qualification checks the
+assumptions with fault injection, not power cuts:
+- a test-only hook fails each step (2 to 6);
+- partial writes and a kill -9 between steps;
+- a leftover tmp, and a full filesystem.
+
+**Today's `hv_write_file_sync`** (used by the job journal, `jobs.c:218` and `:1225`) renames
+before it fsyncs the data, and uses `fsync` on macOS. A crash can therefore leave a
+renamed-but-unflushed file, and macOS does not flush the drive cache. This is a pre-existing
+defect. The runtime PR replaces it with the protocol above for both the ledger and the journal.
 
 ## 6. Launch authorization
 
@@ -190,7 +340,7 @@ exec does. The second is why the worker rule above is mandatory.
 
 | Crash after | On disk | At recovery |
 |---|---|---|
-| before T1 | nothing | slot free: no cgroup, no process possible |
+| before T1 | `released(g0)`, unchanged | slot free: no cgroup for a new g, no process possible |
 | T1, before mkdir (Linux) | reserved(g) | `vms/<g>` absent in an accessible hierarchy, and no process can exist without it (clone3 needs the fd): gone → T3 |
 | mkdir, before clone | reserved(g), empty `vms/<g>` | populated 0, `rmdir` ok: gone → T3 |
 | clone, before T2 | reserved(g), child in `vms/<g>` waiting | the authorizer is dead, so the child got EOF and exited 120 or is about to. Evidence: populated 0 → gone. Until then, alive → re-probe. It can never exec. |
@@ -210,34 +360,45 @@ ledger, or an external actor. Recovery kills and removes each one:
 ## 7. Startup reconstruction
 
 Before serving, and before the existing purge and sweep, in this order:
-1. Open `state/slots/` as a trusted path:
-   - missing while other runner state exists → the pre-ledger upgrade (§9);
-   - missing on a host whose state says a ledger existed, or present without a valid marker →
-     refuse to serve;
-   - unreadable → refuse to serve;
-   - marker `migrating` → resume the migration (§9).
-2. For each `<s>.json`:
-   - **parse it in the parse worker**: records are runner-written, but a corrupted file must not
-     reach root parsing;
-   - an unknown schema, a parse failure, or a slot outside 0..N'-1 for the recorded N' → **slot
-     `s` fenced, generation unknown**, which only an operator can clear (§10);
-   - a valid record becomes the cache entry;
-   - two records with the same generation → both slots fenced and `ledger_ambiguous`.
-3. A slot number at or above the configured `vm.slots` keeps its record and its capacity. It is
-   never allocated again until it reaches `free`. `used` counts it.
-4. Each `reserved`, `launched` or `fenced` record → a probe for its `g` (§8). `releasing` → T7.
-5. Orphan cgroups (§6).
-6. Only then serve. Admission uses `used`, which already includes every outstanding record.
+1. **The ledger directory.**
+   - Take `LEDGER.lock`. If it is held, another runner or an admin command is active: refuse.
+   - Open `state/slots/` with `O_DIRECTORY|O_NOFOLLOW` under the trusted-path walk, and
+     validate the descriptor (`fstat`: a directory, uid 0, mode 0700).
+   - Absent → the marker state machine (§3.4).
+   - Present → read the marker (§3.2's validation): `migrating` resumes migration (§9);
+     `rolled_back` starts `after-rollback` migration (§9); `initialized` continues here.
+2. **The records.** Enumerate the directory once. Any entry not in §3.1 → refuse to serve.
+   Then for each `s` in `0..slot_count-1`:
+   - **valid** → the cache entry;
+   - **missing** → **fenced, generation unknown** (`ledger_ambiguous` in health). A missing
+     record is never availability.
+   - **unreadable**: any §3.2 or §3.3 failure, an unsupported schema, or a mismatch with the file
+     name, the configuration or `slot_count` → **fenced, generation unknown**. The file is kept
+     as it is.
+   - two records with the same generation → both fenced, generation unknown.
+
+   A slot that is fenced with its generation unknown is released only by operator recovery
+   (§10).
+3. **Capacity.** Slots ≥ the configured `vm.slots` keep their records and are counted while not
+   `released`. They are never allocated. The in-memory table has `slot_count` entries.
+4. **Probes.** Each `reserved`, `launched` or `fenced` record (generation known) gets a probe
+   for its `g` (§8). `releasing` → write `released` (T7).
+5. **Released slots: confirm quiet.** Every start re-checks the released slots too (§9). That
+   covers any interval in which a runner that does not keep the ledger may have run:
+   - **Linux:** the orphan check below, and no process with the slot's uid;
+   - **macOS:** no process with the pool uid.
+
+   A slot that fails is moved durably to `fenced` (reason `recovery`) with a fresh generation,
+   and probed.
+6. **Orphan cgroups** (§6).
+7. Only then serve. Admission uses `used`, which already includes every outstanding record.
 
 **Reduced `max_runs`.** Records stay accounted. If `used ≥ max_runs`, every new admission is
 refused (`no_slots`) until releases bring `used` below the limit. Nothing is evicted.
 
-**Reduced `vm.slots`.** As in step 3. The in-memory table is sized max(`vm.slots`,
-highest recorded slot + 1). Slots beyond `vm.slots` are never allocated.
-
-**Idempotence.** Reconstruction reads the ledger and only ever moves a slot forward
-(`fenced → releasing → free`) on evidence. Running it twice, or crashing during it, gives the
-same result.
+**Idempotence.** Reconstruction only moves a slot forward on evidence (`fenced → releasing →
+released`), or toward more caution (`released → fenced`). Running it twice, or crashing during
+it, gives the same result.
 
 ## 8. Termination evidence and probes
 
@@ -299,58 +460,67 @@ start time, and is documented as **weaker**:
 
 ## 9. Upgrade, rollback, migration
 
-**Upgrade from a pre-ledger runner (d70b959).** No ledger yet must **not** mean "all free". On
-the first start of a ledger runner with no `state/slots/`:
-1. Create `state/slots/` and write the marker with `state: "migrating", from: "pre-ledger"`.
-   It becomes `active` only after the steps below complete, and a crash in between resumes
-   migration.
-2. Treat every slot as `fenced, generation unknown, pre-ledger`.
-3. Run the pre-ledger recovery as today:
-   - records give pids to kill and drives to keep;
-   - **Linux:** every cgroup under `vms/` is an orphan (§6). Kill and remove each, then verify
-     `vms/` is empty. All slots are then gone in one step, because every pre-ledger VMM ran in a
-     per-VM cgroup under the same `vms/`. This holds when cgroups were on; with cgroups off,
-     migration refuses and the operator must restart with cgroups on.
-   - **macOS:** the §12 rule for a helper that is not the runner's child, applied to each pool
-     uid: the recorded helper is gone, the pool domain is torn down or proven absent, and the uid
-     snapshot is complete and empty. A pool uid that fails stays fenced. Until §12's
-     qualification passes, automatic reclamation is off. Pre-ledger slots stay fenced and need
-     an operator (§10).
-4. A fenced job record from d70b959 (`fenced: true`) is honoured: its slot stays fenced until
-   evidence says gone.
+**Upgrade from a pre-ledger runner (d70b959).** An absent ledger must **not** mean "all free".
+The marker state machine (§3.4) drives the migration:
+1. Write the marker `migrating(pre-ledger)` with `slot_count = vm.slots`.
+2. For each slot `s` without a durable record, write `fenced(g_s, reason migration)`, with a
+   fresh generation and **no** `process`. Each write is idempotent, and a restart resumes.
+3. Write the marker `initialized`. This is durable only after every record of step 2 is.
+4. Run the pre-ledger recovery as today (records give pids to kill and drives to keep), then
+   probe every migration slot:
+   - **Linux:**
+     - every cgroup under `vms/` is an orphan (§6). Kill and remove each, then verify `vms/` is
+       empty;
+     - with `vms/` empty in the accessible delegated hierarchy, and no process with any slot
+       uid, the migration slots are gone, because every pre-ledger VMM ran in a per-VM cgroup
+       under that `vms/`;
+     - with cgroups off before the upgrade, migration refuses, and the slots stay fenced until
+       the operator restarts with cgroups on (they are mandatory in system mode).
+   - **macOS:** the §12.3 rule per pool uid, for a helper that is not the runner's child. Until
+     §12.4 passes, macOS migration slots are released only by operator recovery (§10).
+5. A fenced job record from d70b959 (`fenced: true`) is honoured: its slot keeps its
+   migration fence until the evidence says gone.
 
-Afterwards, a missing `state/slots/` with the marker present is fatal (§7).
+Admission opens after step 3. It counts every migration slot as `used`, so it admits nothing
+until releases happen.
 
-**Rollback to a pre-ledger runner (approved policy).** d70b959 ignores `state/slots/` and cannot
-be made to honour it. Rollback is therefore allowed only once no reservation remains for it to
-bypass. The supported procedure (`docs/runbook.md`, in the runtime PR):
-1. **Stop admission.** `hull-vm-runner ledger drain` makes the running runner refuse every new
-   run, build and job (`draining` in `/v1/health`). Existing VMs run to completion or are
-   stopped by their owners.
-2. **Quiesce.** Wait until every record is `released` or absent, with every fence resolved by the
-   approved evidence (§8, §12). Nothing is forced.
-3. **Verify.** `hull-vm-runner ledger status --require-empty` exits 0 only if:
-   - no record is outstanding;
-   - the marker is `active`;
-   - no orphan cgroup exists (Linux), or no pool uid has a process (macOS).
+**Rollback to a pre-ledger runner (approved).** d70b959 ignores `state/slots/` and cannot be
+made to honour it, so rollback is allowed only when no reservation remains for it to bypass. The
+procedure, which goes into `docs/runbook.md` in the runtime PR:
+1. **Stop admission.** `hull-vm-runner ledger drain`, through the admin API, sets the runner's
+   `draining` flag on the event loop. T1 also runs only on the event loop and checks the flag
+   first. So once the call returns, no T1 can follow, and launches already past T1 complete or
+   fail normally. `draining` shows in `/v1/health`.
+2. **Quiesce.** Wait until every record is `released`, with every fence resolved by the approved
+   evidence (§8, §12). Nothing is forced. Then stop the runner.
+3. **Verify, without a race.** `hull-vm-runner ledger status --require-empty`:
+   - it takes `LEDGER.lock` exclusively, so a running runner, which holds it, makes the command
+     fail, and no runner can start while the command holds it;
+   - it then validates every record and requires all of them `released`, the marker
+     `initialized`, no orphan cgroup or slot-uid process (Linux), and no pool-uid process
+     (macOS);
+   - it then writes the marker `rolled_back`, durably, still under the lock.
 
-   The older runtime can then meet no incompatible state. d70b959 reads none of the ledger, and
-   the run, build and job records it does read carry no ledger-only fields that would change its
-   behaviour. The runtime PR checks this by test.
-4. **Preserve.** `state/slots/` and `ADMIN.log` are left in place, not deleted or downgraded.
-   They are evidence, and a later upgrade resumes from them.
-5. **Authorize.** The rollback command requires an explicit `--operator-confirmed` flag, which
-   is recorded in `ADMIN.log` with the status output.
+   The older runtime can then meet no incompatible state. d70b959 reads none of
+   `state/slots/`, and the run, build and job records it does read have no ledger-only fields
+   that change its behaviour, which the runtime PR checks by test.
+4. **Preserve.** `state/slots/`, `ADMIN.log` and the recovery evidence stay where they are.
+   Nothing is deleted, downgraded or reinterpreted.
+5. **Authorize.** `--require-empty` requires `--operator-confirmed`. The invocation and its
+   output go to `ADMIN.log`.
 
-If step 2 or 3 cannot be completed, **rollback is refused**. No record is ever discarded,
-downgraded or reinterpreted to make it possible. The ledger runner's installer prints this
-procedure when it detects a downgrade. The old installer cannot be changed, so the runbook is the
-control.
+If step 2 or 3 cannot be completed, **rollback is refused**.
 
-On re-upgrade after a rollback, the marker is `active` but the pre-ledger runner may have run VMs
-the ledger never saw. So when the run, build or job records show activity newer than the
-ledger's last write, the upgrade re-enters `migrating` (§9 upgrade), and every slot is treated
-as fenced until proven gone.
+**After any interval in which a pre-ledger runner may have run**, ownership is re-established
+conservatively:
+- **After the procedure** (marker `rolled_back`), the next ledger runner start migrates again
+  (`after-rollback`). Every slot is re-fenced with a fresh generation, as in the upgrade above,
+  and released only on evidence.
+- **Without the procedure**, for example the old runtime installed by hand, the marker says
+  `initialized`, but slots may be in use. Step 5 of §7 runs at every start and fences any slot
+  whose identity is not quiet. The Linux orphan check finds a pre-ledger VMM's cgroup, which is
+  named by run id, not by generation. This is evidence, not a guess: the slot stays fenced until
+  it is gone.
 
 ## 10. Administrative recovery
 
@@ -360,23 +530,42 @@ attempts and last evidence result.
 `hull-vm-runner ledger probe SLOT` asks the running runner for an immediate probe (§8).
 
 `hull-vm-runner ledger release SLOT --generation G` is root-only and requires the runner to be
-stopped. It:
+stopped (it takes `LEDGER.lock`). It:
 - re-runs the platform's evidence predicate for `(SLOT, G)` itself, through the same code as the
   runner;
 - refuses unless the result is `gone`;
 - then performs the same durable `releasing → released` sequence.
 
-**Operator recovery never bypasses the termination requirements.** Where evidence is
-insufficient, the slot stays fenced unless `--host-quiescent` is given. That flag does not trust
-the operator's word: the tool independently establishes a host-wide quiescence condition, and
-refuses if any part fails. Either:
-- **the boot changed:** the boot id or boot session uuid differs from every outstanding record's
-  `boot_id`; or
-- **the host is quiet**, with the runner stopped:
-  - Linux: no process in the runner's delegated subtree, no populated `vms/*` cgroup, and no
-    process with any slot uid;
-  - macOS: a complete snapshot shows no process with any pool uid, and no
-    `com.apple.Virtualization.VirtualMachine` process owned by a pool uid.
+**Operator recovery never bypasses the termination requirements.** Where the slot's own evidence
+is insufficient, the slot stays fenced unless `--host-quiescent` is given. That flag does not
+take the operator's word. The tool, holding `LEDGER.lock` with the runner stopped, establishes
+one of two conditions itself, and refuses if any part fails or cannot be determined:
+- **A reboot since the generation.** The current boot identity differs from the record's
+  `boot_id`.
+  - **Linux:** `/proc/sys/kernel/random/boot_id` is regenerated by the kernel each boot. Trusted
+    OS semantics.
+  - **macOS:** `kern.bootsessionuuid`. That it is regenerated on every boot and nothing else
+    changes it is **not yet established**; §12.4 checks it across a reboot. Until then this
+    condition is unavailable on macOS, and the fence stays.
+  - A record whose generation is unknown (missing or unreadable) has no `boot_id` to compare, so
+    this condition cannot apply to it.
+  - Wall-clock time and uptime are never used.
+- **A quiet host**, all of the following, checked by the tool. A stopped runner alone is not
+  quiescence.
+  - no process runs the runner's executable other than the tool itself. That covers gated
+    children, which are runner forks and may still be root before authorization, and a second
+    runner instance;
+  - no process with the pid and start time of any outstanding T2 record. That covers a child
+    that received the authorization byte and has not yet dropped privileges;
+  - **Linux:** the delegated subtree's `vms/` has no populated cgroup, and no process has any
+    slot uid. The jailer and Firecracker are covered by the cgroup and the uid.
+  - **macOS:**
+    - no process with any pool uid;
+    - no `com.apple.Virtualization.VirtualMachine` process whose uid is a pool uid, from a
+      complete `proc_listpids` snapshot;
+    - and each pool domain torn down or proven absent (§12.2).
+
+There is no `--force`, and no other release path.
 
 Every use appends to `state/slots/ADMIN.log`: who, when, the command, the evidence and the
 result. Nothing repairs ambiguous state automatically.
@@ -392,7 +581,14 @@ result. Nothing repairs ambiguous state automatically.
   - **crash** at any point (volatile state lost, durable kept, the authorizer dead so gated
     children see EOF);
   - recovery;
-  - write failure at any write.
+  - write failure at any write, including the unknown-durability case (§5: a failed write may
+    or may not have taken effect);
+  - migration steps and the marker transitions (§3.4), with crashes between any two;
+  - a raised and a reduced `vm.slots` and `max_runs`;
+  - a pre-ledger interval: an environment actor that may start VMs on released slots;
+  - **the parse worker and every platform evidence provider as adversaries**: each response is
+    nondeterministic, which covers correct, malformed, stale (another request, slot, seq or
+    generation), unsuccessful, or a forged value of any field.
 - **Properties (safety):**
   1. A process can execute only for a generation whose `launched` record is durable
      (reservation before authorization; durable ownership before execution).
@@ -411,6 +607,14 @@ result. Nothing repairs ambiguous state automatically.
      is helper termination, then pool-domain teardown or proven absence, then a complete empty
      snapshot, then the durable `released` write. No launch occurs in a generation under
      reclamation, and no two reclamations of one `(s, g)` overlap.
+  9. **Migration:** admission never opens before the marker is `initialized`, and `initialized`
+     implies a durable record for every slot `< slot_count`. A missing or unreadable record never
+     makes a slot allocatable.
+  10. **Parse-worker boundary:** no worker response authorizes a launch, changes a slot's
+      evidence result, selects a uid or cgroup, or makes a slot allocatable, unless the response
+      equals the true file content (the canonical round trip, modelled as an injective encoding).
+  11. **Rollback:** `rolled_back` is written only with the lock held and every record `released`,
+      and no T1 follows `drain`.
 - **Conditional liveness:** *if* termination evidence eventually becomes available and writes
   eventually succeed, every fenced slot is eventually released. This is checked as a bounded witness, not
   claimed unconditionally. The environment may withhold evidence forever.
@@ -434,7 +638,13 @@ result. Nothing repairs ambiguous state automatically.
   - make the slot reusable before `released` is durable;
   - launch during reclamation;
   - start a second reclamation of the same `(s, g)`;
-  - apply a stale reclamation completion.
+  - apply a stale reclamation completion;
+  - open admission while the marker is `migrating`;
+  - treat a missing record as released;
+  - accept a worker response without the round-trip comparison;
+  - take the pool uid or cgroup path from the record;
+  - write `rolled_back` without the lock, or accept a T1 after `drain`;
+  - let a failed `released` write make the slot allocatable.
 
 **Implementation-level (CBMC, production code included unchanged):**
 - the pure transition function (`ledger_step(state, event) → state'`, refusing everything
@@ -444,7 +654,9 @@ result. Nothing repairs ambiguous state automatically.
 - the teardown result classifier (§12.2) and the snapshot completeness check (§12.3), as pure
   functions of the command result and the `proc_listpids` return values;
 - the reconstruction from parsed records;
-- the record validator (§3, over bounded inputs);
+- the record and marker validators, and the response binding and canonical comparison (§3.3),
+  over bounded inputs;
+- the marker state machine (§3.4);
 - the capacity computation.
 
 The persistence, the probe scheduling and the platform calls are reviewed and tested, not proved.
@@ -457,10 +669,10 @@ library (the libc-model remediation PR), and the results are stated as condition
 |---|---|
 | Proved, abstract | the protocol model above, including ordered reclamation |
 | Proved, implementation (C) | the pure functions above, conditional on the validated libc models |
-| Trusted OS semantics | `fsync` and `rename` durability; `pipe` EOF on the last writer's close; O_CLOEXEC; cgroup v2 `populated` and rmdir/EBUSY; `clone3(CLONE_INTO_CGROUP)` placement; boot_id |
+| Trusted OS semantics | `fsync` (Linux) and `F_FULLFSYNC` (macOS) and `rename` durability on ext4 and APFS (§5), never proved by the abstract persistence model; Linux `boot_id` per boot; `pipe` EOF on the last writer's close; O_CLOEXEC; cgroup v2 `populated` and rmdir/EBUSY; `clone3(CLONE_INTO_CGROUP)` placement; boot_id |
 | Trusted platform behaviour, undocumented (macOS) | §12.1's four assumptions about launchd and Virtualization.framework |
 | Experimentally validated | the Linux spike (kernel 7.2.15 and 7.0.0, jailer v1.18.0); the macOS VZ spike (26.6.2, unprivileged and privileged, §12) |
-| Remaining unverified | §12.4's items until the macOS-system qualification passes; any platform version not qualified |
+| Remaining unverified | §12.4's items until the macOS-system qualification passes; macOS `kern.bootsessionuuid` per boot; filesystems other than ext4 and APFS; any platform version not qualified |
 | Tested | crash injection at every row of §6, write failures, stale probes, dirty startup slots, repeated recovery, migration, rollback |
 
 The Linux spike validates the platform. It does not prove the implementation.
@@ -594,7 +806,10 @@ To establish, each recorded with its evidence:
 5. whether pool-domain teardown covers the service lifecycle, and the exact result codes for
    `bootout` of a live domain, of an absent domain, and of a domain that is tearing down (the
    `absent` pin for §12.2);
-6. whether any process or VM resource survives the protocol: processes with uid U, VM services,
+6. that `kern.bootsessionuuid` changes across a reboot and is otherwise stable. This needs a
+   reboot of the Mac, which is in the window only if you approve it, and §10's reboot condition
+   stays unavailable on macOS until then;
+7. whether any process or VM resource survives the protocol: processes with uid U, VM services,
    vsock sockets, open files under the VM root, and launchd domains.
 
 Cases:
@@ -673,9 +888,7 @@ against the approved protocol, and stays report-only until §12.4 passes.
 | 8 | Re-probe backoff: exponential, **30 s cap** (an operational default), and observable (§8). |
 | 9 | Formal: extend to ordered reclamation, prove the runner's enforcement and not Apple's behaviour, and keep the five kinds of evidence apart (§11). |
 
-**Open for review now:** the final §3 format. Specifically:
-- the 4096-byte record bound;
-- refusing unknown keys;
-- `released` retention until the next startup;
-- the marker's `migrating`/`active` states;
-- the macOS `evidence` shape `{"kind": "pool", "uid": U}`.
+| 10 | Final persistence requirements (2026-12-30, second round): **approved and incorporated**. They cover:<br>- the exact schema with bounds, and the marker state machine (§3);<br>- duplicate keys rejected, and descriptor-bound validation (§3.2);<br>- the parse-worker binding and canonical round trip (§3.3);<br>- per-platform durability (§5);<br>- missing record = fenced, and released records kept (§2, §7);<br>- boot-identity and quiescence rules (§10);<br>- race-free rollback, and re-establishing ownership after any pre-ledger interval (§9);<br>- the extended formal model (§11). |
+
+No further general architectural iteration is planned. A concrete correctness problem or an
+unsupported platform assumption found during implementation or qualification is escalated.
