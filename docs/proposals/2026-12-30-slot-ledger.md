@@ -390,7 +390,13 @@ Before serving, and before the existing purge and sweep, in this order:
 
    A slot that fails is moved durably to `fenced` (reason `recovery`) with a fresh generation,
    and probed.
-6. **Orphan cgroups** (§6).
+6. **Orphans, on every slot identity the host has, not only those below `slot_count`.**
+   - **Linux:** every cgroup under `vms/`, whatever it is named.
+   - **macOS:** every `_hullvm*` pool account, including accounts beyond the configured range.
+
+   A pre-ledger runner may have used a larger `vm.slots`. A VMM found on a slot identity outside
+   the ledger is killed. If it cannot be ended, the runner refuses to serve (the formal model's
+   `recovery-skips-orphans` mutant).
 7. Only then serve. Admission uses `used`, which already includes every outstanding record.
 
 **Reduced `max_runs`.** Records stay accounted. If `used ≥ max_runs`, every new admission is
