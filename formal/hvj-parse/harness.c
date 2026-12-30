@@ -29,6 +29,7 @@
  *   - *s is fully defined: each env[i] terminated within its 33 bytes, and
  *     sub NULL or one of the two literals (it starts uninitialized, which
  *     CBMC makes arbitrary);
+ *   - on every refusal *s is cleared: sub NULL and every env byte 0 (#72);
  *   - an accepted value is empty or passes hvj_value_ok;
  *   - memory safety (checks.json flags).
  *
@@ -58,8 +59,15 @@
  *   check_env_dup       "hullvm.job=test hullvm.env.LANG=" + 2 any bytes +
  *                       " hullvm.env.LANG=" + 2 any bytes: refused whenever
  *                       the second token is on the line.
- *   check_job_dup       "hullvm.job=" + any + " hullvm.job=" + any: the
- *                       last valid value wins (current behaviour).
+ *   check_job_dup       "hullvm.job=" + any + " hullvm.job=" + any: refused
+ *                       whenever the second token is on the line (#72).
+ *   check_fits          hvj_fits(r, size) for any int r and any size: true
+ *                       exactly when 0 <= r < size. hvj_parse's own call can
+ *                       never pass a negative r here: the snprintf model
+ *                       returns the string's length, and glibc returns -1
+ *                       only for an output over INT_MAX bytes, which no
+ *                       bound reaches and the model does not represent. So
+ *                       the negative branch is proved on hvj_fits alone.
  *   check_value_max     "hullvm.job=test hullvm.env.LANG=" + 31, 32 or 33
  *                       bytes of the value set: 32 is the longest taken.
  *   check_boundary      a fixed valid 63-byte line + any HV_CBMC_LEN bytes:
@@ -67,6 +75,8 @@
  *                       an env value, so whether the line fits, and whether
  *                       a token cut at the boundary is read, are both decided
  *                       against the spec.
+ *   check_value_ok      hvj_value_ok alone: 32 bytes of the value set pass,
+ *                       33 do not.
  *   check_long          any line of at least 66 bytes (no NUL in the first
  *                       66): refused, *s defined.
  *
@@ -76,9 +86,9 @@
  *                       the longest that fits): accepted, with its value.
  *   real_refused_4096/4097
  *                       lines of 4096 / 4097 bytes whose first 4095 bytes
- *                       alone are a valid line: refused.
+ *                       alone are a valid line: refused, *s cleared.
  *   real_env_keys       all three keys set: each value taken.
- *   real_dup_env        LC_ALL and TZ repeated: refused.
+ *   real_dup_env        LC_ALL and TZ repeated: refused, *s cleared.
  * A symbolic line at 4096 does not fit: any 4096 bytes without a NUL ran out
  * of memory in symbolic execution, even with field sensitivity. So "every
  * line of 4096 bytes or more is refused" is proved at 66 (check_long) and
@@ -110,6 +120,7 @@
 char nondet_char(void);
 int nondet_int(void);
 const char *nondet_ptr(void);
+size_t nondet_size(void);
 
 #define HVM_MODEL_STRTOK_R
 #define HVM_MODEL_SNPRINTF_S
@@ -155,6 +166,15 @@ static int env_terminated(const char *e)
     return z;
 }
 
+/* Every byte of every env value is 0. */
+static int cleared(const HvJobSpec *p)
+{
+    int z = 1;
+    for (int i = 0; i < 3; i++)
+        for (int j = 0; j < HVJ_VALUE_MAX + 1; j++) z &= p->env[i][j] == 0;
+    return z;
+}
+
 static int env_eq(const char *a, const char *b)
 {
     for (int j = 0; j < HVJ_VALUE_MAX + 1; j++) {
@@ -180,6 +200,8 @@ static int run(void)
     for (int i = 0; i < 3; i++) assert(env_terminated(s.env[i]));
     /* Soundness and completeness against the spec. */
     assert((r == 0) == (w.accept == 1));
+    /* Every refusal leaves *s cleared (#72): no program, no value. */
+    if (r != 0) assert(s.sub == NULL && cleared(&s));
     int o = 0;
     if (r == 0) {
         assert(s.sub != NULL);
@@ -233,35 +255,38 @@ static int env_dup(void)
 void check_env_dup(void) { (void)env_dup(); }
 void cover_env_dup(void) { (void)env_dup(); }
 
+/* The first value is exactly "test" or "build", then the separating space:
+ * the first token alone is a valid job. */
+static int first_job_valid(void)
+{
+    return (in[11] == 't' && in[12] == 'e' && in[13] == 's' && in[14] == 't' && in[15] == ' ') ||
+           (in[11] == 'b' && in[12] == 'u' && in[13] == 'i' && in[14] == 'l' && in[15] == 'd');
+}
+
 static int job_dup(void)
 {
     put("hullvm.job=");
     put_any(HV_CBMC_LEN);
-    size_t second = in_n + 12;
+    size_t second = in_n + 1;
     put(" hullvm.job=");
     put_any(HV_CBMC_LEN);
     end();
     int o = run();
-    /* Current behaviour (not endorsed; a later change makes a repeat a
-     * refusal): the last valid value wins. Asserted when the second token
-     * is on the line (the first value may hold a NUL). */
-    if ((o & O_ACCEPT) && strlen(in) > second) {
-        const char *v = in + second;
-        assert((o & O_TEST) ? (v[0] == 't') : (v[0] == 'b'));
-    }
+    /* A second hullvm.job refuses the line, whatever either value is (#72),
+     * whenever the second token is on the line (the first value may hold a
+     * NUL, which ends the line). */
+    if (strlen(in) > second) assert(!(o & O_ACCEPT));
     return o;
 }
 void check_job_dup(void) { (void)job_dup(); }
-/* Two different values in either order are reached, and the second taken. */
-void witness_job_dup_last_build(void)
+void cover_job_dup(void) { (void)job_dup(); }
+/* The refusal is reached with a valid first job, so it is the repeat that
+ * refuses (with HV_CBMC_LEN 5, "build" fills the first value and the
+ * separating space is the concrete one). */
+void witness_job_dup_refused_after_valid(void)
 {
     int o = job_dup();
-    assert(!((o & O_BUILD) && in[11] == 't'));
-}
-void witness_job_dup_last_test(void)
-{
-    int o = job_dup();
-    assert(!((o & O_TEST) && in[11] == 'b'));
+    assert(!(!(o & O_ACCEPT) && first_job_valid() && strlen(in) > 16));
 }
 
 #define VALUE_SET "abcXYZ019._-+/@:"
@@ -282,6 +307,20 @@ static int value_max(void)
     return n == HVJ_VALUE_MAX ? o : 0;
 }
 void check_value_max(void) { (void)value_max(); }
+/* hvj_value_ok on its own: a value of 32 bytes from the set passes, one of
+ * 33 does not. (Through hvj_parse, a 33-byte value would also be refused by
+ * the copy's own hvj_fits test since #72, so check_value_max alone cannot
+ * tell which test refused it.) */
+void check_value_ok(void)
+{
+    int n = nondet_int();
+    __CPROVER_assume(n == HVJ_VALUE_MAX || n == HVJ_VALUE_MAX + 1);
+    in_n = 0;
+    put_char_from(VALUE_SET, HVJ_VALUE_MAX + 1);
+    end();
+    if (n == HVJ_VALUE_MAX) in[HVJ_VALUE_MAX] = 0;
+    assert(hvj_value_ok(in) == (n <= HVJ_VALUE_MAX));
+}
 /* A 32-byte value is taken. */
 void witness_value_max_32(void) { assert(!(value_max() & O_ENV)); }
 
@@ -316,6 +355,14 @@ static int long_line(void)
 void check_long(void) { (void)long_line(); }
 void cover_long(void) { (void)long_line(); }
 
+/* hvj_fits for any snprintf result and any size. */
+void check_fits(void)
+{
+    int r = nondet_int();
+    size_t size = nondet_size();
+    assert(hvj_fits(r, size) == (r >= 0 && (size_t)r < size));
+}
+
 /* ---- real checks (HVJ_LINE_MAX 4096, the production copy) ---------------- */
 
 /* "hullvm.job=build hullvm.env.TZ=UTC " then one token of 'x' (ignored) to
@@ -349,6 +396,7 @@ static void real_refused(size_t n)
     HvJobSpec s;
     int r = hvj_parse(in, &s);
     assert(r == -1);
+    assert(s.sub == NULL && cleared(&s));
 }
 void real_refused_4096(void) { real_refused(HVJ_LINE_MAX); }
 void real_refused_4097(void) { real_refused(HVJ_LINE_MAX + 1); }
@@ -390,8 +438,10 @@ void real_dup_env(void)
     put("hullvm.job=test hullvm.env.LC_ALL=C hullvm.env.LC_ALL=C");
     end();
     assert(hvj_parse(in, &s) == -1);
+    assert(s.sub == NULL && cleared(&s));       /* "test" and LC_ALL were taken first */
     in_n = 0;
     put("hullvm.env.TZ=UTC hullvm.job=build hullvm.env.TZ=CET");
     end();
     assert(hvj_parse(in, &s) == -1);
+    assert(s.sub == NULL && cleared(&s));
 }
