@@ -48,6 +48,18 @@
 #define HVJ_STDOUT_PORT 1101               /* guest contract: docs/architecture.md */
 #define HVJ_STDERR_PORT 1102
 
+/* hvj_parse's copy of the command line: 4096 bytes in every build. Only the
+ * bounded proofs (formal/hvj-parse) may make it smaller, because CBMC cannot
+ * hold a 4096-byte copy. They define HVJ_VERIFY and build unoptimized and
+ * unfortified. Any other build that changes it fails here. */
+#ifndef HVJ_LINE_MAX
+#define HVJ_LINE_MAX 4096
+#endif
+#if HVJ_LINE_MAX != 4096 && \
+    (!defined(HVJ_VERIFY) || defined(__OPTIMIZE__) || (defined(_FORTIFY_SOURCE) && _FORTIFY_SOURCE > 0))
+#error "HVJ_LINE_MAX is 4096 except in the formal proofs' build (HVJ_VERIFY)"
+#endif
+
 typedef struct {
     const char *sub;                       /* "test" | "build" */
     char env[3][HVJ_VALUE_MAX + 1];        /* LANG, LC_ALL, TZ; "" if unset */
@@ -75,7 +87,7 @@ static int hvj_value_ok(const char *v)
 static int hvj_parse(const char *cmdline, HvJobSpec *s)
 {
     memset(s, 0, sizeof *s);
-    char line[4096];
+    char line[HVJ_LINE_MAX];
     if (!cmdline || snprintf(line, sizeof line, "%s", cmdline) >= (int)sizeof line) return -1;
     char *save = NULL;
     for (char *tok = strtok_r(line, " \n", &save); tok; tok = strtok_r(NULL, " \n", &save)) {

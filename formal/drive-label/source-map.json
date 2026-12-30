@@ -4,7 +4,7 @@
     "formal/models/libc_models.c": "60e8a419bdca8cde4701e255f952ddec69f55b55172cc4bbc7d03b829287c6b2",
     "formal/models/libc_models.h": "357cbe47b32926a4a2c789e010fcd7e7580413cb45b2284faeba2d0f71f8c71e",
     "guest/build/hull-vm-build.c": "5e31acb175d08b3496ec06efdbfb1f6e72cca063785d69f9dedf89ec15fb60bb",
-    "guest/build/hull-vm-job.c": "d6658369759412ce6b2c45f0c016a258ea0952a1f21ebfd246bce3a73df3ba1c",
+    "guest/build/hull-vm-job.c": "053174345e4304dcc9a68a8d9913ad4caed35216c7fb759b64656bc0dfdb46f9",
     "guest/init/hull-vm-init.c": "df83a17226468eab99ff43eb89f761de67024e3ead0a2d330dc5e3859433bc0a"
   },
   "reviews": [
@@ -38,6 +38,17 @@
         "guest/init/hull-vm-init.c": "df83a17226468eab99ff43eb89f761de67024e3ead0a2d330dc5e3859433bc0a"
       },
       "note": "Model fix found by the differential test against glibc 2.39 (docs/audits/2026-12-30-libc-models.md M2), in formal/models/libc_models.c: snprintf (text plus one %s) asserts size is at most the destination's writable room. Both snprintf calls in find_label pass the destination's sizeof; find_label in hull-vm-init.c is unchanged."
+    },
+    {
+      "date": "2026-12-30",
+      "files": {
+        "formal/models/libc_models.c": "60e8a419bdca8cde4701e255f952ddec69f55b55172cc4bbc7d03b829287c6b2",
+        "formal/models/libc_models.h": "357cbe47b32926a4a2c789e010fcd7e7580413cb45b2284faeba2d0f71f8c71e",
+        "guest/build/hull-vm-build.c": "5e31acb175d08b3496ec06efdbfb1f6e72cca063785d69f9dedf89ec15fb60bb",
+        "guest/build/hull-vm-job.c": "053174345e4304dcc9a68a8d9913ad4caed35216c7fb759b64656bc0dfdb46f9",
+        "guest/init/hull-vm-init.c": "df83a17226468eab99ff43eb89f761de67024e3ead0a2d330dc5e3859433bc0a"
+      },
+      "note": "hull-vm-job.c: hvj_parse's line buffer is now HVJ_LINE_MAX, 4096 unless HVJ_VERIFY is defined in an unoptimized, unfortified build (F3, option C). This area defines neither, so its build is unchanged, and no checked entry reaches hvj_parse. The default init binary is byte-identical (x86_64 and aarch64)."
     }
   ]
 }
