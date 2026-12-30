@@ -11,6 +11,17 @@
 #include <limits.h>
 #include <stdarg.h>
 #include <stddef.h>
+#include <stdint.h>
+
+/* dst has size writable bytes. A CBMC harness (no HVM_RENAME) checks exactly
+ * that. A native build (difftest.c) can check only that dst + size does not
+ * wrap around the address space, where glibc 2.39 writes a truncated output
+ * (difftest.c, "rejected"). */
+#ifdef HVM_RENAME
+#define HVM_WRITABLE(p, n) ((uintptr_t)(p) <= UINTPTR_MAX - (n))
+#else
+#define HVM_WRITABLE(p, n) __CPROVER_w_ok((p), (n))
+#endif
 
 #ifdef HVM_MODEL_STRTOL10
 /* strtol for base 10 (asserted), as the C standard and glibc define it in
@@ -65,14 +76,19 @@ static int hvm_is_delim(char c, const char *delims)
 static char *hvm_tok_next;
 
 /* strtok: skip leading delimiters, end the token at the next one (writing a
- * NUL there), remember the rest; NULL at the end. */
+ * NUL there), remember the rest; NULL at the end. glibc's strtok is its
+ * strtok_r on a hidden saveptr, and the model keeps the same state:
+ * hvm_tok_next is the byte after the token's NUL, or the string's
+ * terminating NUL once the string is used up (so continuing after the end
+ * keeps returning NULL). strtok(NULL, d) before any strtok(s, d) is
+ * undefined; glibc dereferences NULL, and the model asserts. */
 char *HVM_FN(strtok, strtok)(char *s, const char *delims)
 {
     if (!s) s = hvm_tok_next;
-    if (!s) return NULL;
+    assert(s != NULL);   /* continuing with no string: glibc dereferences NULL */
     while (*s && hvm_is_delim(*s, delims)) s++;
     if (!*s) {
-        hvm_tok_next = NULL;
+        hvm_tok_next = s;
         return NULL;
     }
     char *t = s;
@@ -81,7 +97,7 @@ char *HVM_FN(strtok, strtok)(char *s, const char *delims)
         *s = 0;
         hvm_tok_next = s + 1;
     } else {
-        hvm_tok_next = NULL;
+        hvm_tok_next = s;
     }
     return t;
 }
@@ -119,10 +135,12 @@ char *HVM_FN(strtok_r, strtok_r)(char *s, const char *delims, char **save)
 #ifdef HVM_MODEL_SNPRINTF_S
 /* snprintf for the format "%s" only (asserted): copies at most size - 1
  * bytes of the string and always terminates (size > 0; dst is not touched
- * for size 0); returns the string's length. */
+ * for size 0); returns the string's length. size is at most dst's writable
+ * room (asserted). */
 int HVM_FN(snprintf, snprintf_s)(char *dst, size_t size, const char *fmt, ...)
 {
     assert(fmt[0] == '%' && fmt[1] == 's' && fmt[2] == 0);
+    assert(size == 0 || HVM_WRITABLE(dst, size));
     va_list ap;
     va_start(ap, fmt);
     const char *src = va_arg(ap, const char *);
@@ -142,9 +160,11 @@ int HVM_FN(snprintf, snprintf_s)(char *dst, size_t size, const char *fmt, ...)
 /* snprintf for a format of literal text and exactly one "%s" (asserted; no
  * other conversion, no "%%"): writes at most size - 1 bytes of the output
  * and always terminates (size > 0; dst is not touched for size 0); returns
- * the output's full length. */
+ * the output's full length. size is at most dst's writable room
+ * (asserted). */
 int HVM_FN(snprintf, snprintf_lit_s)(char *dst, size_t size, const char *fmt, ...)
 {
+    assert(size == 0 || HVM_WRITABLE(dst, size));
     va_list ap;
     va_start(ap, fmt);
     const char *arg = va_arg(ap, const char *);

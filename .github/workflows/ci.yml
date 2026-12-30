@@ -77,6 +77,17 @@ jobs:
         if: github.event_name == 'pull_request'
         run: python3 -I tools/formal_pins.py check --base "origin/${{ github.base_ref }}"
 
+  libc-models:
+    # The CBMC proofs' hand-written libc models against glibc 2.39, the
+    # guest's C library (formal/README.md, "Assumptions: models"): built
+    # plain, with the guest init's flags, and against the guest's own
+    # libc6-dev (guest/images/debs.lock, SHA-256 checked). Seconds.
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: models against glibc (exhaustive, boundary, seeded random, adversarial, rejected)
+        run: formal/models/difftest.sh --guest-libc "$RUNNER_TEMP/guest-libc"
+
   guest-init:
     strategy:
       fail-fast: false

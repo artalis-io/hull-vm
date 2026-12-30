@@ -42,7 +42,8 @@
  *   snprintf             HVM_MODEL_SNPRINTF_LIT_S (formal/models), the C
  *                        standard's snprintf for a format made of literal
  *                        text and one "%s" (asserted): copies at most
- *                        size - 1 bytes and always terminates (size > 0).
+ *                        size - 1 bytes and always terminates (size > 0);
+ *                        size is at most dst's writable room (asserted).
  *                        CBMC's vsnprintf model makes the formula too large.
  *   strncmp              HVM_MODEL_STRNCMP (formal/models), the C standard's
  *                        strncmp. With CBMC 6.11.0's own, the check reports

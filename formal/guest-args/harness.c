@@ -47,17 +47,18 @@
  *                        digits; on overflow LONG_MAX/LONG_MIN and errno
  *                        ERANGE; *end is the first byte not used (s when no
  *                        digits).
- *   strtok               HVM_MODEL_STRTOK, the C standard's strtok: skip
- *                        leading delimiters, end the token at the next one
- *                        (writing a NUL there), remember the rest; NULL at
- *                        the end. CBMC's own model makes the formula too
- *                        large.
+ *   strtok               HVM_MODEL_STRTOK, glibc's strtok: skip leading
+ *                        delimiters, end the token at the next one (writing
+ *                        a NUL there), remember the rest; NULL at the end.
+ *                        The first call passes a string (asserted). CBMC's
+ *                        own model makes the formula too large.
  *   snprintf             HVM_MODEL_SNPRINTF_S, the C standard's snprintf for
  *                        the one format parse_cmdline uses, "%s" (asserted):
  *                        copies at most size - 1 bytes of the string and
  *                        always terminates (size > 0); returns the string's
- *                        length. CBMC's vsnprintf model makes the formula
- *                        too large.
+ *                        length; size is at most dst's writable room
+ *                        (asserted). CBMC's vsnprintf model makes the
+ *                        formula too large.
  *   strchr, strcmp, strncmp: CBMC's library models.
  * Bounds: lines of HV_CBMC_LEN bytes (checks.json "length"). The kernel's
  * limit is 4095 bytes (read_cmdline reads at most that), so this is a bounded
