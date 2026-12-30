@@ -81,7 +81,9 @@ jobs:
     # The CBMC proofs' hand-written libc models against glibc 2.39, the
     # guest's C library (formal/README.md, "Assumptions: models"): built
     # plain, with the guest init's flags, and against the guest's own
-    # libc6-dev (guest/images/debs.lock, SHA-256 checked). Seconds.
+    # libc6-dev (guest/images/debs.lock, SHA-256 checked); and the properties
+    # the proofs need from CBMC's own string models, tested of the same glibc
+    # (formal/models/builtins/props.c). Under a minute.
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
