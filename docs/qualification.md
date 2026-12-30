@@ -2030,3 +2030,90 @@ models and assumptions below are faithful.
 
 Evidence is kept outside the repository: the run's log, `report.json` and the input archives,
 with their SHA-256 sums.
+
+## The libc models checked against glibc; `guest-args` and `drive-label` proved again (#68, `de669b7`)
+
+These are formal results and a differential test, run manually on core-1 and kept separate from
+the KVM runs. #68 changes only `formal/`, `tools/`, CI and docs. No runtime, guest or image file
+changes. The review is in `docs/audits/2026-12-30-libc-models.md`.
+
+- **Tree:** `de669b7`, the head of #68, from a fresh clone of the pushed branch with Keel at
+  `f3dc96c`. The clone was still clean after the run. Every harness and pinned source in
+  `report.json` has the SHA-256 of that commit's file.
+- **Host:** core-1, 2026-12-30, 09:00–10:28 UTC. Linux 7.2.15 x86-64, glibc
+  `2.39-0ubuntu8.12`, gcc 13.3.0, Python 3.12.3.
+- **Tools:** CBMC 6.11.0, pinned in `formal/tools.json`. For the guest-libc build: `libc6-dev`
+  `2.39-0ubuntu8.13`, from `guest/images/debs.lock` and SHA-256 checked. `mke2fs` 1.47.0.
+- **Before the run:** `formal_pins.py check` passed (5 areas), and `test_formal_pins.py` passed
+  22 tests.
+
+### Differential test (`formal/models/difftest.sh --guest-libc`)
+
+The test ran three builds: plain (unfortified and dynamic, as CBMC sees the code); with the
+guest init's flags (static PIE, `_FORTIFY_SOURCE=3`); and against the guest's own `libc.a`. In
+every build, every model agrees with glibc. The table gives the plain build's counts. The
+fortified builds skip the 18 + 30 boundary calls that pass a size larger than their buffer,
+because fortified glibc aborts there by design.
+
+| Model | Exhaustive | Boundary | Random | Adversarial | Rejected | Mismatches |
+|---|---|---|---|---|---|---|
+| `strtol` (base 10) | 11,176,392 | 7,101 | 200,000 | 118 | 10 | 0 |
+| `strtok` | 4,044,554 sequences | 21 | 200,000 | 168 | 1 | 0 |
+| `strtok_r` | 4,044,554 sequences | 21 | 200,000 | 168 | 1 | 0 |
+| `snprintf "%s"` | 502,184 | 105 | 200,000 | 144 | 15 | 0 |
+| `snprintf` text`%s`text | 264,000 | 475 | 200,000 | 520 | 14 | 0 |
+| `strncmp` | 2,734,375 | 2,916 | 200,000 | 70 | not applicable | 0 |
+
+- **Seed and inputs.** The seed was `0x68756c6c2d766d31`. The bounds are in `formal/README.md`
+  ("Assumptions: models").
+- **What glibc does outside the models' contract**, as the test observed it:
+  - `strtok_r(NULL, .., &save)` with `save` NULL faults (SIGSEGV).
+  - Unfortified `snprintf` with `dst + size` past the end of memory returns 3 for `"qqq"` and
+    writes `"qq"`; fortified, it aborts.
+
+  The models reject both.
+- **The ext4 superblock layout** that `drive-label`'s `pread` stub assumes matches
+  `mkfs.ext4 -L` images labelled `data`, `pkg`, empty, and 16 bytes (`abcdefghijklmnop`).
+- **The same test against the models as first moved** (`01ade27`, which are the models the #63
+  record proved): M1 and M2 (the audit), and nothing else. For M1, the model's `strtok` returned
+  NULL for `strtok(NULL, ..)` with no earlier string, and its state was NULL where glibc's is the
+  terminating NUL. For M2, neither `snprintf` model rejected a size past the end of memory.
+
+### Proofs
+
+| Area | Checks | Properties | Mutants | At `7a8c8a4` (#63) |
+|---|---|---|---|---|
+| `drive-label` | 2 hold (396, 398) | 794 | 4 of 4 rejected | 2 / 784 / 4 |
+| `guest-args` | 11 hold (149, 411, 8 × 441, 394) | 4482 | 5 of 5 rejected | 11 / 4422 / 5 |
+
+Every check and mutant verdict is the same as at `7a8c8a4`. Each mutant is rejected by the same
+assertion as before. Only line numbers changed, because the models left the harnesses.
+
+**Why the property counts changed.** They changed only through the two model fixes:
+- **`drive-label`, + 5 per check.** The new `snprintf` assertion, plus four pointer-primitive
+  checks that CBMC derives for `__CPROVER_w_ok(dst, size)`. That is the whole difference between
+  the property lists at `01ade27` and `de669b7`.
+- **`guest-args`, + 6 per check that calls `parse_cmdline`.** The same 5 for `snprintf "%s"`,
+  plus the new `strtok` assertion. `check_num` calls neither model, and keeps 149.
+
+**The move itself changes no proof.** The same areas were run at `01ade27`, where the models had
+moved unchanged, from a fresh clone, on 2026-12-30 between 10:30 and 11:54 UTC. They give the #63
+counts exactly, and every mutant is rejected by the same assertion:
+- `drive-label`: 391 and 393;
+- `guest-args`: 149, 405, 8 × 435 and 388.
+
+At `01ade27`, the property lists differ from `de669b7` only by the five or six properties named
+above. The two slow mutants (`port-lower-bound` and `input-range`, about 30 minutes each) take
+the same time at both commits.
+
+### What these results depend on
+
+These results are conditional on model fidelity, as in `formal/README.md`. The libc models are
+now checked against glibc 2.39, over bounded inputs, which is not a proof of equivalence. CBMC's
+own string models (`strchr`, `strcmp`, `strncmp` in `guest-args`, `strlen`, `memcpy`) and the
+environment models are not covered by that test. `admission`, `parse-worker` and `slots` do not
+include the library and were not run again. Their #63 results stand.
+
+Evidence is kept outside the repository, with a `MANIFEST.sha256`: the run's logs, each
+`report.json`, the difftest output (including the run against the models as first moved), the
+run scripts, and the `01ade27` run.
