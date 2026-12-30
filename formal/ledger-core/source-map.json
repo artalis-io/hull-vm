@@ -1,0 +1,17 @@
+{
+  "scope": "runner/src/ledger.c and ledger.h: the slot ledger's pure core (implementation-level proofs of the transition table and the record validator). The encoder and hv_ledger_accept are not covered until the snprintf model is validated.",
+  "files": {
+    "runner/src/ledger.c": "7961b37b4a49d7854df66875a2bc30a6268c0c695b22c9c691d0887e80c5e6b7",
+    "runner/src/ledger.h": "9d4c8b189c78841b4274f284e3c7d0d7449461eced7cae65422aae87ada9d71f"
+  },
+  "reviews": [
+    {
+      "date": "2026-12-30",
+      "files": {
+        "runner/src/ledger.c": "7961b37b4a49d7854df66875a2bc30a6268c0c695b22c9c691d0887e80c5e6b7",
+        "runner/src/ledger.h": "9d4c8b189c78841b4274f284e3c7d0d7449461eced7cae65422aae87ada9d71f"
+      },
+      "note": "first review: runner/src/ledger.c and runner/src/ledger.h (the pure core), harness formal/ledger-core/harness.c"
+    }
+  ]
+}

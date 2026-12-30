@@ -1,0 +1,133 @@
+{
+  "cbmc": {
+    "harness": "harness.c",
+    "sources": {},
+    "flags": [
+      "--bounds-check",
+      "--pointer-check",
+      "--pointer-overflow-check",
+      "--unsigned-overflow-check",
+      "--signed-overflow-check",
+      "--pointer-primitive-check",
+      "--memory-leak-check",
+      "--unwinding-assertions",
+      "--no-standard-checks",
+      "--drop-unused-functions"
+    ],
+    "checks": [
+      {
+        "function": "check_step",
+        "length": 1,
+        "unwind": 12
+      },
+      {
+        "function": "check_valid_sound",
+        "length": 4,
+        "unwind": 515
+      },
+      {
+        "function": "check_valid_complete",
+        "length": 4,
+        "unwind": 515
+      },
+      {
+        "function": "check_path_bound",
+        "length": 1,
+        "unwind": 515
+      }
+    ],
+    "mutants": [
+      {
+        "name": "reserve-from-fenced",
+        "file": "runner/src/ledger.c",
+        "from": "    case HV_LT_RESERVE:       if (from != HV_LS_RELEASED) return -1; next = HV_LS_RESERVED; break;\n",
+        "to": "    case HV_LT_RESERVE:       if (from != HV_LS_RELEASED && from != HV_LS_FENCED) return -1; next = HV_LS_RESERVED; break;\n",
+        "check": "check_step"
+      },
+      {
+        "name": "evidence-straight-to-released",
+        "file": "runner/src/ledger.c",
+        "from": "    case HV_LT_EVIDENCE_GONE: if (from != HV_LS_FENCED) return -1; next = HV_LS_RELEASING; break;\n",
+        "to": "    case HV_LT_EVIDENCE_GONE: if (from != HV_LS_FENCED) return -1; next = HV_LS_RELEASED; break;\n",
+        "check": "check_step"
+      },
+      {
+        "name": "fenced-allocatable",
+        "file": "runner/src/ledger.c",
+        "from": "int hv_ledger_allocatable(HvLedgerState s) { return s == HV_LS_RELEASED; }\n",
+        "to": "int hv_ledger_allocatable(HvLedgerState s) { return s == HV_LS_RELEASED || s == HV_LS_FENCED; }\n",
+        "check": "check_step"
+      },
+      {
+        "name": "seq-zero",
+        "file": "runner/src/ledger.c",
+        "from": "    if (r->seq < 1 || r->seq > HV_LEDGER_INT_MAX) return fail(why, n, \"seq out of range\");\n",
+        "to": "    if (r->seq > HV_LEDGER_INT_MAX) return fail(why, n, \"seq out of range\");\n",
+        "check": "check_valid_sound"
+      },
+      {
+        "name": "generation-all-zero",
+        "file": "runner/src/ledger.c",
+        "from": "    return g[HV_LEDGER_GEN_LEN] == 0 && nonzero;\n",
+        "to": "    return g[HV_LEDGER_GEN_LEN] == 0;\n",
+        "check": "check_valid_sound"
+      },
+      {
+        "name": "uppercase-hex",
+        "file": "runner/src/ledger.c",
+        "from": "static int is_hex_lower(char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); }\n",
+        "to": "static int is_hex_lower(char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F'); }\n",
+        "check": "check_valid_sound"
+      },
+      {
+        "name": "launched-without-process",
+        "file": "runner/src/ledger.c",
+        "from": "    if (r->state == HV_LS_LAUNCHED && !r->has_process) return fail(why, n, \"launched needs its process\");\n",
+        "to": "\n",
+        "check": "check_valid_sound"
+      },
+      {
+        "name": "path-dot-components",
+        "file": "runner/src/ledger.c",
+        "from": "            if (comp == 0 || (comp == dots && comp <= 2)) return 0;   /* empty, \".\" or \"..\" */\n",
+        "to": "            if (comp == 0) return 0;\n",
+        "check": "check_valid_sound"
+      },
+      {
+        "name": "path-length-off-by-one",
+        "file": "runner/src/ledger.c",
+        "from": "    if (n == 0 || n > HV_LEDGER_PATH_MAX || p[0] != '/' || p[n - 1] == '/') return 0;\n",
+        "to": "    if (n == 0 || n >= HV_LEDGER_PATH_MAX || p[0] != '/' || p[n - 1] == '/') return 0;\n",
+        "check": "check_path_bound"
+      },
+      {
+        "name": "fence-on-other-states",
+        "file": "runner/src/ledger.c",
+        "from": "    } else if (r->fence != 0 || r->fence_since != 0) {\n",
+        "to": "    } else if (0) {\n",
+        "check": "check_valid_sound"
+      },
+      {
+        "name": "pool-uid-zero",
+        "file": "runner/src/ledger.c",
+        "from": "        if (r->cgroup[0] || r->uid == 0) return fail(why, n, \"pool evidence needs a nonzero uid only\");\n",
+        "to": "        if (r->cgroup[0]) return fail(why, n, \"pool evidence needs a nonzero uid only\");\n",
+        "check": "check_valid_sound"
+      },
+      {
+        "name": "pid-one",
+        "file": "runner/src/ledger.c",
+        "from": "        if (r->pid < 2 || r->pid > HV_LEDGER_PID_MAX || r->starttime > HV_LEDGER_INT_MAX)\n",
+        "to": "        if (r->pid < 1 || r->pid > HV_LEDGER_PID_MAX || r->starttime > HV_LEDGER_INT_MAX)\n",
+        "check": "check_valid_sound"
+      },
+      {
+        "name": "owner-id-empty",
+        "file": "runner/src/ledger.c",
+        "from": "    return i > 0;\n",
+        "to": "    return 1;\n",
+        "check": "check_valid_sound"
+      }
+    ]
+  }
+}

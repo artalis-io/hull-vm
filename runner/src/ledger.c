@@ -70,17 +70,19 @@ static int path_ok(const char *p)
     size_t n = 0;
     while (n <= HV_LEDGER_PATH_MAX && p[n]) n++;
     if (n == 0 || n > HV_LEDGER_PATH_MAX || p[0] != '/' || p[n - 1] == '/') return 0;
-    for (size_t i = 0; i < n; i++) {
-        char c = p[i];
+    size_t comp = 0, dots = 0;                 /* the current component's length and its dots */
+    for (size_t i = 1; i <= n; i++) {
+        char c = i < n ? p[i] : '/';
         if (c == '/') {
-            const char *q = p + i + 1;
-            size_t len = strcspn(q, "/");
-            if (len == 0 || (len == 1 && q[0] == '.') || (len == 2 && q[0] == '.' && q[1] == '.')) return 0;
+            if (comp == 0 || (comp == dots && comp <= 2)) return 0;   /* empty, "." or ".." */
+            comp = dots = 0;
             continue;
         }
         if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' ||
               c == '_' || c == '@' || c == ':' || c == '+' || c == '-'))
             return 0;
+        comp++;
+        dots += c == '.';
     }
     return 1;
 }
