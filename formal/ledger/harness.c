@@ -59,8 +59,10 @@
  *                   released, no process: deeper steady-state paths in the
  *                   same bound.
  *   check_recovery_idempotent  after any LM_PREFIX events and a crash, two
- *     recoveries with every provider succeeding give the same durable
- *     records, marker and cache states as one (P6).
+ *     recoveries with every provider succeeding and the same configuration
+ *     give the same durable records, marker and cache states as one (P6).
+ *     (A restart with a changed vm.slots or max_runs is a different start,
+ *     covered by the safety checks.)
  *   witness_reclaim_reuse      reachable: a VMM ran, the runner crashed,
  *     recovery fenced the slot, reclamation released it, and a new
  *     admission took it. CBMC must refute the witness assertion.
@@ -254,6 +256,9 @@ void check_recovery_idempotent(void)
     }
     ev_crash(&l);
     l.det = 1;
+    l.cfg_fixed = 1;                           /* the same configuration for both recoveries */
+    l.max_runs = lm_choose(LM_SLOTS + 1);
+    l.cfg_slots = 1 + lm_choose(LM_SLOTS);
     ev_start(&l);
     __CPROVER_assume(l.serving);
     L once = l;

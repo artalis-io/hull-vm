@@ -61,6 +61,7 @@ typedef struct {
     int next_id;                /* reclamation attempt ids, never repeated */
     int ghost_ok[LM_SLOTS];     /* ghost: evidence steps that truly succeeded, this attempt */
     int det;                    /* every provider succeeds and the worker is faithful */
+    int cfg_fixed;              /* the next starts keep max_runs and cfg_slots (same configuration) */
 } L;
 
 static int ok(L *l) { return l->det ? 1 : lm_choose(2); }
@@ -161,8 +162,10 @@ static void ev_start(L *l)
     l->serving = 0;
     l->draining = 0;
     l->foreign_ok = 0;                         /* the ledger runner replaced any old one */
-    l->max_runs = lm_choose(LM_SLOTS + 1);
-    l->cfg_slots = 1 + lm_choose(LM_SLOTS);
+    if (!l->cfg_fixed) {                       /* the operator may change the configuration */
+        l->max_runs = lm_choose(LM_SLOTS + 1);
+        l->cfg_slots = 1 + lm_choose(LM_SLOTS);
+    }
     for (int s = 0; s < LM_SLOTS; s++) {
         l->c[s].st = C_UNKNOWN;
         l->c[s].gen = 0;
