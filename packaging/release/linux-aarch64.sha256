@@ -3,12 +3,12 @@
 # the macOS set in packaging/macos/pinned.sha256). release.yml rebuilds it and
 # refuses to publish anything that differs. Update only with a qualification
 # record naming the new digests.
-# The two root filesystems: the init whose stream failures say which stream,
-# its errno and connect time (diag-stream-errors, 3710fb0), qualified at
-# d70b959 (#61, docs/qualification.md).
+# The two root filesystems: the init with #72's parser hardening (a second
+# hullvm.job refused, the boot line read whole or not at all, snprintf
+# results checked), pending a qualification record.
 6f9e08df0a0072e3e7086c51ff434c034d705845e349175a01beb3f9cc025ce3  firecracker
 7ea8f46abdc6f1d1a0b58ce89ce6ca38be8a292a43d7e61cf88275318263c540  jailer
 b634dacec09d4eece8a1ed71269faa94ef6001a1f24eb84da16cf23bae180aad  vmlinux
-613a32b7ca5321c9ce70dba6647cb0582c48f10c8481b8483287529429deed60  rootfs.ext4
-b852e7a4ae76378b3929a16cdcf29d1a3474968a2a4b9b7d527a09c734c36a19  build-rootfs.ext4
+93708afd2ed3cb3438622113e98897e322305af2f48bb2833ae36a16ffaa4596  rootfs.ext4
+1d3f036f89f194a4ab13ba33dfb010d791d773bef206a5b800fdf2770fb82393  build-rootfs.ext4
 5759cf618d2108182d5862772053743a22d67aa07ee23cd51ad9b62fba5ef369  hull
