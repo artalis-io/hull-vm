@@ -2233,3 +2233,57 @@ Together, the reduced constructions reach every block apart from NULL (`91/4`). 
 Evidence is kept outside the repository, with a `MANIFEST.sha256`: the run's log and
 `report.json`, every CBMC log, the cost pass, the native test and fuzz logs, the run scripts, and
 the CBMC fault's reductions.
+
+## `hvj_parse` checked again after the rebase onto #69 and #71 (#73, `cbc31b7`)
+
+The `a6543e9` record above covers that tree only. #73 was rebased onto `main` after #69 (the
+ledger area) and #71 (`HVJ_LINE_MAX`, merged as `a7cff52`). The rebase changed `tools/formal.py`:
+#69 builds harnesses and mutants from the mutant's own copy of the area, so the copy now includes
+`formal/models` as well. It also added the classified CBMC regression
+`formal/known-defects/cbmc-9925.c`. So the area was run again in full, at the exact head.
+
+- **Tree:** `cbc31b7`, from a fresh clone of the pushed branch, with Keel at `f3dc96c`. The clone
+  was still clean after the run. `report.json` records the harness's SHA-256 (`a47f68d6…`),
+  which differs from `a6543e9`'s by comment lines only, and every pinned source's.
+- **Host and tools:** as for `a6543e9`. The pinned CBMC 6.11.0 ran with MiniSat, and each check
+  ran under `nice 10` with a 32 GiB address-space limit. Hull `v0.30.3`.
+- **Before the run:** `formal_pins.py check` passed (7 areas), and `test_formal_pins.py` passed
+  22 tests.
+- **Known defect, first:** `cbmc-9925` reproduced as classified. `false_success` verifies (the
+  defect), `row_pointer_write` fails, and the three controls verify.
+- **Proofs:** `tools/formal.py --area hvj-parse`, 17:21–18:28 UTC on 2026-12-30: 1 h 07 min, peak
+  8.5 GB.
+
+**Results: the same as `a6543e9`, check for check.**
+- 16 of 16 checks hold, with the same property counts and 9934 properties in all. The `real_*`
+  checks have 364, 373, 373, 375, 375, 375 and 370 properties. The reduced checks have 853, 867,
+  867, 867, 869, 874, 883, 867 and 382.
+- 8 of 8 witnesses are reachable.
+- 7 of 7 coverage checks pass, reaching 40, 29, 53, 55, 51, 53 and 8 goals, with the same
+  allowed unreached blocks.
+- 15 of 15 mutants are rejected, each by the same check and the same assertions. Only line
+  numbers moved, by the comment.
+
+The formula sizes in the `a6543e9` table were not measured again: the harness differs only in
+comments. The wall times per check were within 15 % of `a6543e9`'s (`report.json`).
+
+**Native tests and fuzzing at 4096** (a second fresh clone of `cbc31b7`):
+- `make -C runner test` passes every suite, `test_hvj` included (7 tests).
+- `fuzz_hvj` ran 600 s with `-seed=1`: 32,829,730 executions, 5,761 new units, no crash and no
+  divergence from `spec.h`. Its peak was 480 MB.
+
+**`tools/formal.py` still drives the other areas (a smoke run, not a record).** I ran a copy of
+the same tree with trimmed `checks.json` for `ledger` and `guest-args`; `checks.json` is not
+pinned:
+- `ledger`: `check_safety` (1896 properties) and `check_recovery_idempotent` (1746) hold, the
+  same counts as #69's record. Both witnesses are reachable. Mutant `overlapping-reclamation` is
+  rejected by `step.assertion.3` (line 182), as in #69's record.
+- `guest-args`: `check_num` and `check_parse_cmdline_values` (394) hold. Mutants
+  `num-no-end-check` and `port-ignored` are rejected. Without the `formal/models` copy, those
+  mutants would not have built from #69's mutant tree.
+
+This is not a new record for `ledger` or `guest-args`. Their own records stand for their trees.
+
+Evidence is kept outside the repository, with a `MANIFEST.sha256` (the `a6543e9` evidence is
+kept as history): the run's log and `report.json`, every CBMC log, the known-defect logs, the
+native test and fuzz logs, the smoke run, and the scripts.
