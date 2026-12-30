@@ -148,8 +148,18 @@ static int spec_valid(const HvSlotRec *r)
     if ((int)r->state < 1 || (int)r->state > 5) return 0;
     if (r->seq < 1 || r->seq > MAX) return 0;
     if (!spec_boot(r->boot_id)) return 0;
-    if ((int)r->owner < 1 || (int)r->owner > 3) return 0;
-    if (!spec_owner_id(r->owner_id)) return 0;
+    /* Owner: none (0) only for an unowned generation (migration, REFENCE),
+     * which is never reserved or launched, has no process, and is fenced only
+     * for recovery or migration; a migration fence is never owned. */
+    if ((int)r->owner == 0) {
+        if (r->owner_id[0] != 0) return 0;
+        if (r->state == HV_LS_RESERVED || r->state == HV_LS_LAUNCHED || r->has_process != 0) return 0;
+        if (r->state == HV_LS_FENCED && r->fence != HV_LF_RECOVERY && r->fence != HV_LF_MIGRATION) return 0;
+    } else {
+        if ((int)r->owner < 1 || (int)r->owner > 3) return 0;
+        if (!spec_owner_id(r->owner_id)) return 0;
+        if (r->state == HV_LS_FENCED && r->fence == HV_LF_MIGRATION) return 0;
+    }
     if (r->evidence == HV_LE_CGROUP) {
         if (!spec_path(r->cgroup) || r->uid != 0) return 0;
     } else if (r->evidence == HV_LE_POOL) {

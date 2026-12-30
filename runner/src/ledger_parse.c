@@ -100,8 +100,8 @@ int hv_ledger_parse_rec(const ShJsonValue *doc, HvSlotRec *r, char *why, size_t 
     if (u64(doc, "seq", &r->seq) != 0) return fail(why, n, "seq");
     if (str(doc, "boot_id", r->boot_id, sizeof r->boot_id) != 0) return fail(why, n, "boot_id");
     const ShJsonValue *o = member(doc, "owner");
-    if (keys_ok(o, OWN, why, n) != 0 || str(o, "kind", s, sizeof s) != 0 ||
-        !(r->owner = (HvLedgerOwner)lookup(OWNER, 4, s)) || str(o, "id", r->owner_id, sizeof r->owner_id) != 0)
+    if (o && (keys_ok(o, OWN, why, n) != 0 || str(o, "kind", s, sizeof s) != 0 ||
+              !(r->owner = (HvLedgerOwner)lookup(OWNER, 4, s)) || str(o, "id", r->owner_id, sizeof r->owner_id) != 0))
         return fail(why, n, "owner");
     o = member(doc, "evidence");
     if (keys_ok(o, EVK, why, n) != 0 || str(o, "kind", s, sizeof s) != 0 ||

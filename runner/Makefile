@@ -174,6 +174,12 @@ test: $(TEST_BINS) $(BUILD)/hull-vm-runner
 $(BUILD)/test_ledger_io: tests/test_ledger_io.c src/ledger_io.c src/ledger.c src/ledger_io.h src/ledger.h
 	$(CC) $(CFLAGS) -DHV_FAULT_HOOKS -Itests -Ithird_party/utest -o $@ tests/test_ledger_io.c src/ledger_io.c src/ledger.c $(SANFLAGS)
 
+# The store, with the same hooks: ledger_io.c and ledger_store.c from source,
+# everything else (the parser, sha256) from the runner's objects.
+LEDGER_HOOKED := $(BUILD)/ledger_io.o $(BUILD)/ledger_store.o
+$(BUILD)/test_ledger_store: tests/test_ledger_store.c src/ledger_store.c src/ledger_io.c src/ledger_store.h src/ledger_io.h $(LIB_OBJS) $(GLUE) $(LIBHULL) $(LIBKEEL)
+	$(CC) $(CFLAGS) -DHV_FAULT_HOOKS -Itests -Ithird_party/utest -o $@ tests/test_ledger_store.c src/ledger_store.c src/ledger_io.c $(filter-out $(LEDGER_HOOKED),$(LIB_OBJS)) $(LIBHULL) $(LIBKEEL) $(GLUE) $(LIBHULL) $(LDLIBS) $(SANFLAGS)
+
 $(BUILD)/test_%: tests/test_%.c $(LIB_OBJS) $(GLUE) $(LIBHULL) $(LIBKEEL)
 	$(CC) $(CFLAGS) -Itests -Ithird_party/utest -o $@ $< $(LIB_OBJS) $(LIBHULL) $(LIBKEEL) $(GLUE) $(LIBHULL) $(LDLIBS) $(SANFLAGS)
 

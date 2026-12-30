@@ -145,6 +145,26 @@ int hv_ledger_read(int dfd, const char *name, uid_t owner, char *buf, size_t cap
     return 0;
 }
 
+int hv_ledger_flush(int fd) { return flush_fd(fd); }
+
+int hv_ledger_remove_stale_tmp(int dfd, const char *name, uid_t owner, char *why, size_t n)
+{
+    int slot;
+    if (!hv_ledger_name_ok(name, &slot)) return fail(why, n, "not a ledger file name", 0);
+    char tmp[32];
+    if (snprintf(tmp, sizeof tmp, "%s.tmp", name) >= (int)sizeof tmp) return fail(why, n, "name too long", 0);
+    /* A stale tmp (a crash during an earlier write): only ours is removed. */
+    struct stat st;
+    if (fstatat(dfd, tmp, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+        if (errno == ENOENT) return 0;
+        return fail(why, n, "cannot check for a leftover tmp", errno);
+    }
+    if (!S_ISREG(st.st_mode) || st.st_uid != owner || st.st_nlink != 1)
+        return fail(why, n, "a leftover tmp that is not the runner's", 0);
+    if (unlinkat(dfd, tmp, 0) != 0) return fail(why, n, "cannot remove a leftover tmp", errno);
+    return 1;
+}
+
 int hv_ledger_write(int dfd, const char *name, const char *bytes, size_t len, uid_t owner,
                     char *why, size_t n)
 {
@@ -153,15 +173,7 @@ int hv_ledger_write(int dfd, const char *name, const char *bytes, size_t len, ui
     if (len > HV_LEDGER_BYTES_MAX) return fail(why, n, "over 4096 bytes", 0);
     char tmp[32];
     if (snprintf(tmp, sizeof tmp, "%s.tmp", name) >= (int)sizeof tmp) return fail(why, n, "name too long", 0);
-    /* A stale tmp (a crash during an earlier write): only ours is removed. */
-    struct stat st;
-    if (fstatat(dfd, tmp, &st, AT_SYMLINK_NOFOLLOW) == 0) {
-        if (!S_ISREG(st.st_mode) || st.st_uid != owner || st.st_nlink != 1)
-            return fail(why, n, "a leftover tmp that is not the runner's", 0);
-        if (unlinkat(dfd, tmp, 0) != 0) return fail(why, n, "cannot remove a leftover tmp", errno);
-    } else if (errno != ENOENT) {
-        return fail(why, n, "cannot check for a leftover tmp", errno);
-    }
+    if (hv_ledger_remove_stale_tmp(dfd, name, owner, why, n) < 0) return -1;
     if (FAULT(1)) return fail(why, n, "create (fault hook)", 0);
     int fd = openat(dfd, tmp, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) return fail(why, n, "cannot create the tmp", errno);

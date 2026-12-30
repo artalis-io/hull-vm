@@ -127,6 +127,20 @@
         "from": "    return i > 0;\n",
         "to": "    return 1;\n",
         "check": "check_valid_sound"
+      },
+      {
+        "name": "unowned-process-accepted",
+        "file": "runner/src/ledger.c",
+        "from": "        if (r->has_process) return fail(why, n, \"a process without an owner\");\n",
+        "to": "",
+        "check": "check_valid_sound"
+      },
+      {
+        "name": "owned-migration-fence-accepted",
+        "file": "runner/src/ledger.c",
+        "from": "        if (r->state == HV_LS_FENCED && r->fence == HV_LF_MIGRATION) return fail(why, n, \"a migration fence with an owner\");\n",
+        "to": "",
+        "check": "check_valid_sound"
       }
     ]
   }

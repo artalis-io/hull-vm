@@ -94,8 +94,19 @@ int hv_ledger_rec_valid(const HvSlotRec *r, char *why, size_t n)
     if (r->state < HV_LS_RESERVED || r->state > HV_LS_RELEASED) return fail(why, n, "unknown state");
     if (r->seq < 1 || r->seq > HV_LEDGER_INT_MAX) return fail(why, n, "seq out of range");
     if (!boot_ok(r->boot_id)) return fail(why, n, "boot_id is not a lowercase canonical UUID");
-    if (r->owner < HV_LO_RUN || r->owner > HV_LO_JOB) return fail(why, n, "unknown owner kind");
-    if (!owner_id_ok(r->owner_id)) return fail(why, n, "owner id is not 1..64 [A-Za-z0-9_-]");
+    /* No owner: a generation that T1 did not create (migration, REFENCE).
+     * Those begin fenced (migration or recovery) and never reserve or launch. */
+    if (r->owner == HV_LO_NONE) {
+        if (r->owner_id[0]) return fail(why, n, "an owner id without an owner");
+        if (r->state == HV_LS_RESERVED || r->state == HV_LS_LAUNCHED) return fail(why, n, "an owned state without an owner");
+        if (r->has_process) return fail(why, n, "a process without an owner");
+        if (r->state == HV_LS_FENCED && r->fence != HV_LF_RECOVERY && r->fence != HV_LF_MIGRATION)
+            return fail(why, n, "a teardown or write-failure fence without an owner");
+    } else {
+        if (r->owner < HV_LO_RUN || r->owner > HV_LO_JOB) return fail(why, n, "unknown owner kind");
+        if (!owner_id_ok(r->owner_id)) return fail(why, n, "owner id is not 1..64 [A-Za-z0-9_-]");
+        if (r->state == HV_LS_FENCED && r->fence == HV_LF_MIGRATION) return fail(why, n, "a migration fence with an owner");
+    }
     switch (r->evidence) {
     case HV_LE_CGROUP:
         if (!path_ok(r->cgroup) || r->uid != 0) return fail(why, n, "cgroup evidence needs a plain absolute path only");
@@ -181,9 +192,9 @@ int hv_ledger_rec_encode(const HvSlotRec *r, char *out, size_t n)
     }
     Out o = {out, n, 0, 0};
     put(&o, "{\"schema\":\"" HV_LEDGER_SCHEMA "\",\"slot\":%d,\"generation\":\"%s\",\"state\":\"%s\",\"seq\":%llu,"
-            "\"boot_id\":\"%s\",\"owner\":{\"kind\":\"%s\",\"id\":\"%s\"},",
-        r->slot, r->generation, STATE[r->state], (unsigned long long)r->seq, r->boot_id, OWNER[r->owner],
-        r->owner_id);
+            "\"boot_id\":\"%s\",",
+        r->slot, r->generation, STATE[r->state], (unsigned long long)r->seq, r->boot_id);
+    if (r->owner != HV_LO_NONE) put(&o, "\"owner\":{\"kind\":\"%s\",\"id\":\"%s\"},", OWNER[r->owner], r->owner_id);
     if (r->evidence == HV_LE_CGROUP) put(&o, "\"evidence\":{\"kind\":\"cgroup\",\"path\":\"%s\"},", r->cgroup);
     else if (r->evidence == HV_LE_POOL) put(&o, "\"evidence\":{\"kind\":\"pool\",\"uid\":%u},", (unsigned)r->uid);
     else put(&o, "\"evidence\":{\"kind\":\"%s\"},", EVIDENCE[r->evidence]);

@@ -1,8 +1,8 @@
 {
   "scope": "runner/src/ledger.c and ledger.h: the slot ledger's pure core (implementation-level proofs of the transition table and the record validator). The encoder and hv_ledger_accept are not covered until the snprintf model is validated.",
   "files": {
-    "runner/src/ledger.c": "e0a1a52d54bfcbed9ae4c615b21c8406d415645550485048189c00523a3edee0",
-    "runner/src/ledger.h": "cc35786d9297cceedbf7a8fb265ad0fcd156d75e88e92c1badaa8d5f3a0da9e6"
+    "runner/src/ledger.c": "560af546ead50b4e6705c6fa6161ecdcc6643a93ae9dc91df2cb47839fb1a915",
+    "runner/src/ledger.h": "989640c928b4c9f280e8bb311476db52f1ff5c1fd57aa052fe57fffbb65e0c26"
   },
   "reviews": [
     {
@@ -20,6 +20,14 @@
         "runner/src/ledger.h": "cc35786d9297cceedbf7a8fb265ad0fcd156d75e88e92c1badaa8d5f3a0da9e6"
       },
       "note": "runner/src/ledger.c: new hv_ledger_marker_accept, and the answer digest is now hex (char[65], memcmp of 65); runner/src/ledger.h: HvLedgerMarkerAnswer and the hex digest. hv_ledger_step and hv_ledger_rec_valid (the proven functions) unchanged."
+    },
+    {
+      "date": "2026-12-30",
+      "files": {
+        "runner/src/ledger.c": "560af546ead50b4e6705c6fa6161ecdcc6643a93ae9dc91df2cb47839fb1a915",
+        "runner/src/ledger.h": "989640c928b4c9f280e8bb311476db52f1ff5c1fd57aa052fe57fffbb65e0c26"
+      },
+      "note": "runner/src/ledger.c: unowned generations (migration, REFENCE) have no owner; the validator and the harness's independent spec_valid gain the same rule (no owner => not reserved/launched, no process, fence only recovery or migration; a migration fence is never owned); the encoder omits the owner key. New mutant unowned-launch-accepted. runner/src/ledger.h: HV_LO_NONE = 0 added; other enum values unchanged."
     }
   ]
 }

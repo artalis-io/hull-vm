@@ -400,6 +400,58 @@ UTEST(ledger_parse, accepted_parse_but_not_canonical)
     EXPECT_EQ(-1, accept(&w, &CG));
 }
 
+UTEST(ledger, unowned_generations)
+{
+    /* Migration and REFENCE generations have no owner key (T1 never made them). */
+    HvSlotRec r = rec(HV_LS_FENCED);
+    r.owner = HV_LO_NONE;
+    r.owner_id[0] = 0;
+    r.has_process = 0;
+    r.pid = 0;
+    r.starttime = 0;
+    r.fence = HV_LF_MIGRATION;
+    EXPECT_TRUE(valid(r));
+    char b[HV_LEDGER_BYTES_MAX + 1];
+    ASSERT_GT(hv_ledger_rec_encode(&r, b, sizeof b), 0);
+    EXPECT_TRUE(strstr(b, "\"owner\"") == NULL);
+    HvSlotRec back;
+    ASSERT_EQ(0, parse_text(b, &back));
+    EXPECT_EQ((int)HV_LO_NONE, (int)back.owner);
+    r.fence = HV_LF_RECOVERY;
+    EXPECT_TRUE(valid(r));
+    r.fence = HV_LF_TEARDOWN;              /* teardown and write failure follow a launch */
+    EXPECT_FALSE(valid(r));
+    r.fence = HV_LF_WRITE_FAILURE;
+    EXPECT_FALSE(valid(r));
+    r.fence = HV_LF_MIGRATION;
+    HvSlotRec x = r;
+    snprintf(x.owner_id, sizeof x.owner_id, "r1");   /* an id without an owner */
+    EXPECT_FALSE(valid(x));
+    x = r;
+    x.has_process = 1;                     /* a process without an owner */
+    x.pid = 5;
+    EXPECT_FALSE(valid(x));
+    x = rec(HV_LS_RESERVED);
+    x.owner = HV_LO_NONE;
+    x.owner_id[0] = 0;
+    EXPECT_FALSE(valid(x));
+    x = rec(HV_LS_LAUNCHED);
+    x.owner = HV_LO_NONE;
+    x.owner_id[0] = 0;
+    x.has_process = 0;
+    x.pid = 0;
+    x.starttime = 0;
+    EXPECT_FALSE(valid(x));
+    x = rec(HV_LS_RELEASED);
+    x.owner = HV_LO_NONE;
+    x.owner_id[0] = 0;
+    EXPECT_TRUE(valid(x));
+    /* A migration fence is never owned. */
+    x = rec(HV_LS_FENCED);
+    x.fence = HV_LF_MIGRATION;
+    EXPECT_FALSE(valid(x));
+}
+
 UTEST(ledger_parse, marker)
 {
     HvMarker m;

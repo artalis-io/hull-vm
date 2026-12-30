@@ -44,6 +44,15 @@ int hv_ledger_read(int dfd, const char *name, uid_t owner, char *buf, size_t cap
 int hv_ledger_write(int dfd, const char *name, const char *bytes, size_t len, uid_t owner,
                     char *why, size_t n);
 
+/* fsync on Linux, F_FULLFSYNC on macOS (no fallback). 0 or -1. */
+int hv_ledger_flush(int fd);
+
+/* "<name>.tmp" left by a write that did not complete: never read. If it is a
+ * regular file of owner's with one link, it is removed: 1; none: 0; anything
+ * else (not ours, or the check or unlink failed): -1. The write path calls
+ * this first (§5 step 1); so does reconstruction, for every leftover. */
+int hv_ledger_remove_stale_tmp(int dfd, const char *name, uid_t owner, char *why, size_t n);
+
 #ifdef HV_FAULT_HOOKS
 /* Test builds only (absent from the runner: tests/check_fault_hooks.sh).
  * Called before each step of hv_ledger_write (1 create, 2 write, 3 flush,

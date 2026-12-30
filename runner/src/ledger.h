@@ -30,7 +30,8 @@ typedef enum {
     HV_LS_NONE = 0, HV_LS_RESERVED, HV_LS_LAUNCHED, HV_LS_FENCED, HV_LS_RELEASING, HV_LS_RELEASED
 } HvLedgerState;
 
-typedef enum { HV_LO_RUN = 1, HV_LO_BUILD, HV_LO_JOB } HvLedgerOwner;
+/* HV_LO_NONE: a generation T1 did not create (migration, REFENCE): no owner key. */
+typedef enum { HV_LO_NONE = 0, HV_LO_RUN, HV_LO_BUILD, HV_LO_JOB } HvLedgerOwner;
 typedef enum { HV_LE_CGROUP = 1, HV_LE_POOL, HV_LE_PID } HvLedgerEvidence;
 typedef enum { HV_LF_RECOVERY = 1, HV_LF_TEARDOWN, HV_LF_MIGRATION, HV_LF_WRITE_FAILURE } HvLedgerFence;
 
