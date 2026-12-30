@@ -177,6 +177,27 @@ class PinTests(unittest.TestCase):
         self.t.set_map(sm)
         self.assertFails('area: review entry 2 has no pins or no note')
 
+    def add_shared_models(self):
+        """formal/models/m.c (including m.h), included by the harness the way
+        formal/guest-args and formal/drive-label include libc_models.c."""
+        write(self.t.root / 'formal/models/m.h', '/* models */\n')
+        write(self.t.root / 'formal/models/m.c', '#include "m.h"\n#include <stdarg.h>\nint strtok_model;\n')
+        write(self.t.root / 'formal/area/harness.c', '#include "a.c"\n#include "../models/m.c"\nvoid check(void) {}\n')
+
+    def test_shared_models_must_be_pinned(self):
+        self.add_shared_models()
+        self.assertFails('area: the harness is built from formal/models/m.c, which is not pinned',
+                         'area: the harness is built from formal/models/m.h, which is not pinned')
+
+    def test_shared_models_review_and_stale(self):
+        self.add_shared_models()
+        self.assertEqual(self.t.quiet(formal_pins.review, self.t.root, 'area', 'models: m.c and m.h'), 0, self.t.out)
+        self.assertEqual(self.t.check(), 0, self.t.out)
+        self.assertIn('formal/models/m.c', self.t.map()['files'])
+        self.assertIn('formal/models/m.h', self.t.map()['files'])
+        write(self.t.root / 'formal/models/m.h', '/* models, changed */\n')
+        self.assertFails('area: stale pin: formal/models/m.h')
+
     def test_base_entries_are_append_only(self):
         git = ['git', '-C', str(self.t.root)]
         subprocess.run(git + ['init', '-q'], check=True)

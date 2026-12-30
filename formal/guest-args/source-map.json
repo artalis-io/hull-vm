@@ -1,6 +1,8 @@
 {
   "scope": "num and parse_cmdline in guest/init/hull-vm-init.c: how PID 1 of every guest parses the hullvm.* boot arguments (read_cmdline, which reads /proc/cmdline into a 4 KiB buffer, is not covered).",
   "files": {
+    "formal/models/libc_models.c": "60e8a419bdca8cde4701e255f952ddec69f55b55172cc4bbc7d03b829287c6b2",
+    "formal/models/libc_models.h": "357cbe47b32926a4a2c789e010fcd7e7580413cb45b2284faeba2d0f71f8c71e",
     "guest/build/hull-vm-build.c": "5e31acb175d08b3496ec06efdbfb1f6e72cca063785d69f9dedf89ec15fb60bb",
     "guest/build/hull-vm-job.c": "d6658369759412ce6b2c45f0c016a258ea0952a1f21ebfd246bce3a73df3ba1c",
     "guest/init/hull-vm-init.c": "df83a17226468eab99ff43eb89f761de67024e3ead0a2d330dc5e3859433bc0a"
@@ -14,6 +16,28 @@
         "guest/init/hull-vm-init.c": "df83a17226468eab99ff43eb89f761de67024e3ead0a2d330dc5e3859433bc0a"
       },
       "note": "Reviewed at 34c097b (#63): num and parse_cmdline in hull-vm-init.c are unchanged. Newly pinned: hull-vm-job.c and hull-vm-build.c, included through the init; no checked entry reaches their functions."
+    },
+    {
+      "date": "2026-12-30",
+      "files": {
+        "formal/models/libc_models.c": "b98312e312d674109c264b73158694a289bb8ecc233d2c161e2ea4d21140a772",
+        "formal/models/libc_models.h": "357cbe47b32926a4a2c789e010fcd7e7580413cb45b2284faeba2d0f71f8c71e",
+        "guest/build/hull-vm-build.c": "5e31acb175d08b3496ec06efdbfb1f6e72cca063785d69f9dedf89ec15fb60bb",
+        "guest/build/hull-vm-job.c": "d6658369759412ce6b2c45f0c016a258ea0952a1f21ebfd246bce3a73df3ba1c",
+        "guest/init/hull-vm-init.c": "df83a17226468eab99ff43eb89f761de67024e3ead0a2d330dc5e3859433bc0a"
+      },
+      "note": "The harness's strtol (__isoc23_strtol), strtok and snprintf (\"%s\") stubs moved, unchanged apart from two renamed statics (tok_next, is_delim to hvm_tok_next, hvm_is_delim), into the shared model library: newly pinned formal/models/libc_models.c and formal/models/libc_models.h. num and parse_cmdline in hull-vm-init.c are unchanged."
+    },
+    {
+      "date": "2026-12-30",
+      "files": {
+        "formal/models/libc_models.c": "60e8a419bdca8cde4701e255f952ddec69f55b55172cc4bbc7d03b829287c6b2",
+        "formal/models/libc_models.h": "357cbe47b32926a4a2c789e010fcd7e7580413cb45b2284faeba2d0f71f8c71e",
+        "guest/build/hull-vm-build.c": "5e31acb175d08b3496ec06efdbfb1f6e72cca063785d69f9dedf89ec15fb60bb",
+        "guest/build/hull-vm-job.c": "d6658369759412ce6b2c45f0c016a258ea0952a1f21ebfd246bce3a73df3ba1c",
+        "guest/init/hull-vm-init.c": "df83a17226468eab99ff43eb89f761de67024e3ead0a2d330dc5e3859433bc0a"
+      },
+      "note": "Model fixes found by the differential test against glibc 2.39 (docs/audits/2026-12-30-libc-models.md M1, M2), in formal/models/libc_models.c: strtok asserts that its first call passes a string and keeps glibc's state (the terminating NUL at the end); snprintf \"%s\" asserts size is at most the destination's writable room. Every parse_cmdline call satisfies both; num and parse_cmdline in hull-vm-init.c are unchanged."
     }
   ]
 }

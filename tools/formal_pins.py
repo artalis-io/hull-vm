@@ -18,6 +18,8 @@ runs no proof. It fails closed, naming the area and the file, if:
     removed (entries are append-only).
 Headers count: a harness is built from every repository file it includes,
 quoted or <angled>, vendored ones too. System headers are outside the pins.
+The shared libc models (formal/models/, included by a quoted relative path)
+are pinned in every area whose harness includes them.
 
 `review` is the only supported way to change pins, one area at a time. It
 re-pins the area's files, adds any .c file the harness now includes, and
