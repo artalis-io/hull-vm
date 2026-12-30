@@ -360,16 +360,41 @@ The Linux spike validates the platform. It does not prove the implementation.
 
 ## 12. macOS: open
 
-The VM runs in `com.apple.Virtualization.VirtualMachine`, an XPC service that launchd starts
-for the helper as the pool uid. Its parent is launchd, not the helper. Helper termination
-therefore does not establish VM termination. The unprivileged lifecycle experiments (running)
-and the privileged pool-account and launchd experiments (a script for you) decide between:
-- **A:** a gated child that drops to the pool uid itself and execs the wrapper in a no-root
-  mode;
-- **B:** a launchd-managed job in the pool account's domain.
+**Observed so far.** These are unprivileged dev-mode experiments on macOS 26.6.2 (82 runs; the
+evidence is kept outside the repository). They are observations, not guarantees.
 
-Each also needs an evidence rule. Until one is accepted, macOS keeps today's behaviour plus the
-ledger's fail-closed accounting. Its fenced slots are released only by an operator.
+- **Where the VM runs.** The VM runs in `com.apple.Virtualization.VirtualMachine`, an XPC
+  service that launchd spawns on demand into the domain `pid/<helper pid>`. Its parent is
+  launchd, and it runs as the helper's uid: the pool uid in production. So the helper's
+  termination alone does not establish that the VM ended.
+- **The service's lifetime follows the helper.** launchd ends the service *"during teardown of
+  process-scoped services after host exited"*. That happened in every run, within a few ms of
+  the helper's kernel exit, including a guest that would never stop by itself.
+- **The guest stops with it.** The console pipe the service holds goes quiet and reaches EOF.
+- **No late activation was seen.** In 24 of 24 runs timed on one clock, no service was spawned
+  after its helper exited.
+- **Polling is not evidence.** Process polling missed 11 of 29 short-lived services, so polling
+  cannot establish their absence.
+
+**Candidate rule (option A).**
+- **Launch:** the gated child drops to the pool uid itself and execs the wrapper in a no-root
+  mode.
+- **evidence(g) = `gone`** iff all three of:
+  1. the recorded helper (pid and start time, from T2) has exited;
+  2. launchd no longer has the domain `pid/<helper pid>` for that process;
+  3. a `proc_listpids(PROC_UID_ONLY, pool uid)` snapshot taken after (2) is empty.
+- A `reserved` slot with no T2 is `gone` iff (3) holds, because the gate allows no exec without
+  T2.
+- **Trusted:** launchd's teardown of process-scoped services on host exit, and that services
+  are spawned only into a live host's domain. Neither is documented as a guarantee.
+
+The privileged experiments (`vzpriv.py`, for Mark to run) test, under a real separate uid:
+- option A;
+- option B (a launchd job in `user/<pool uid>`, and what `bootout` ends);
+- whether root can observe (2).
+
+Until a rule is accepted, macOS keeps today's behaviour plus the ledger's fail-closed
+accounting, and its fenced slots are released only by an operator.
 
 ## 13. Proposed implementation sequence
 
