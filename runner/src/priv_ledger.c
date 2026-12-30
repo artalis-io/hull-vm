@@ -185,6 +185,8 @@ int hv_ledger_pid_evidence(const HvSlotRec *r)
     return st == r->starttime ? HV_EV_ALIVE : HV_EV_GONE;
 }
 
+static int may_block;   /* the current caller may block (startup, workers) */
+
 static int evidence(const HvSlotRec *r)
 {
 #ifdef __linux__
@@ -193,6 +195,7 @@ static int evidence(const HvSlotRec *r)
      * not yet established (§12.4), so there only the backend decides. */
     if (strcmp(r->boot_id, G.L.env.boot_id) != 0) return HV_EV_GONE;
 #endif
+    if (may_block && G.be->reclaim) return G.be->reclaim(G.c, r, "reconcile");
     if (!G.be->evidence) return HV_EV_UNKNOWN;
     return G.be->evidence(G.c, r);
 }
@@ -374,6 +377,7 @@ static int orphans_left;
 int hv_priv_ledger_reconcile(void)
 {
     pthread_mutex_lock(&LL);
+    may_block = 1;   /* startup, before serving: nothing else is waiting */
     orphans_left = G.open && G.be->orphans ? G.be->orphans(G.c, named, NULL) : 0;
     int fenced = 0;
     for (int s = 0; G.open && s < G.L.m.slot_count; s++) {
@@ -395,6 +399,7 @@ int hv_priv_ledger_reconcile(void)
         if (x->known && x->uncertain) (void)hv_ledger_rewrite(&G.L, s, NULL, 0);
         fenced += !x->known || !hv_ledger_allocatable(x->rec.state) || x->uncertain;
     }
+    may_block = 0;
     pthread_mutex_unlock(&LL);
     return fenced;
 }

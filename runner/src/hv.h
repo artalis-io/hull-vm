@@ -153,6 +153,7 @@ uint64_t hv_proc_starttime(pid_t pid);
  * macOS: effective or real, sysctl). Errors count as yes. */
 int hv_uid_has_process(uid_t u);
 
+
 /* ── config / trust / policy ────────────────────────────────────────────── */
 
 typedef struct {
@@ -505,6 +506,11 @@ typedef struct HvBackend {
      * (named(ctx, name) != 0: an outstanding generation's). Returns the
      * ones that could not be ended. NULL: none to check. */
     int  (*orphans)(const HvConfig *c, int (*named)(void *ctx, const char *name), void *ctx);
+    /* A blocking reclamation of one generation (macOS §12.3: seconds, a
+     * privileged command): HV_EV_*. Called only where blocking is allowed
+     * (startup reconciliation; the scheduler's workers), never on the loop,
+     * where `evidence` is used. NULL: `evidence` everywhere. */
+    int  (*reclaim)(const HvConfig *c, const HvSlotRec *r, const char *caller);
     /* At startup, after reap_stale, with nothing live: remove everything this
      * backend could have left (records or not). Returns the VMMs it killed. */
     int  (*sweep)(const HvConfig *c);
@@ -605,6 +611,27 @@ int  hv_cgroup_evidence(const HvConfig *c, const HvSlotRec *r);
 /* Every cgroup under cgroup_vms not claimed by `named`: killed
  * (cgroup.kill), waited for (bounded) and removed. Returns those left. */
 int  hv_cgroup_orphans(const HvConfig *c, int (*named)(void *ctx, const char *name), void *ctx);
+
+/* pool_reclaim.c: the macOS termination protocol (slot-ledger proposal §12.2,
+ * §12.3), report-only until §12.4 is accepted. */
+enum { HV_BOOTOUT_TORN_DOWN = 0, HV_BOOTOUT_ABSENT = 1, HV_BOOTOUT_FAILED = 2 };
+/* U from configuration and the record only, every check of §12.2: 0 or -1 (why). */
+int hv_pool_uid_ok(const HvConfig *c, int slot, uint32_t rec_uid, char *why, size_t n);
+/* §12.2's classification of a bootout's result (pure). */
+int hv_pool_bootout_classify(int ran, int status, const char *out);
+/* `launchctl bootout user/U` for slot and generation, validated, bounded,
+ * classified and audited (the event log). HV_BOOTOUT_*. */
+int hv_pool_bootout(const HvConfig *c, int slot, const char *gen, uint32_t rec_uid, const char *caller);
+/* A complete snapshot of uid u's processes (proc_listpids, retried until a
+ * call returns fewer than the buffer holds): 0 with *count (and up to cap
+ * pids), or -1 if incomplete. */
+int hv_pool_snapshot(uid_t u, pid_t *pids, int cap, int *count);
+/* §12.3's sequence for one generation: helper gone, domain torn down,
+ * complete empty snapshot. Report-only: logs the decision, returns UNKNOWN. */
+int hv_pool_reclaim(const HvConfig *c, const HvSlotRec *r, const char *caller);
+/* §7 step 6 on macOS: processes on _hullvm* accounts outside the configured
+ * range, ended; returns the accounts left with one (or not enumerable). */
+int hv_pool_orphans(const HvConfig *c);
 
 /* ── capped logs ────────────────────────────────────────────────────────── */
 

@@ -95,6 +95,7 @@ $(BUILD)/hull-vm-job: ../guest/build/hull-vm-job.c ../guest/build/hull-vm-build.
 # signature's page size are stated: codesign's default differs between Xcode
 # and the Command Line Tools, and either changes the bytes.
 ifeq ($(UNAME_S),Darwin)
+TEST_EXTRA := $(BUILD)/hull-vm-sandbox
 all: $(BUILD)/hull-vm-vz $(BUILD)/hull-vm-sandbox $(BUILD)/hull-vm-confine-probe
 $(BUILD)/hull-vm-vz: vz/hull-vm-vz.swift vz/vz.entitlements | $(BUILD)
 	swiftc -O -swift-version 5 -target arm64-apple-macos$(MACOSX_DEPLOYMENT_TARGET) -o $@ vz/hull-vm-vz.swift
@@ -163,7 +164,7 @@ $(LIBHULL):
 TESTS      := $(wildcard tests/test_*.c)
 TEST_BINS  := $(TESTS:tests/%.c=$(BUILD)/%)
 
-test: $(TEST_BINS) $(BUILD)/hull-vm-runner
+test: $(TEST_BINS) $(BUILD)/hull-vm-runner $(TEST_EXTRA)
 	@sh tests/check_priv_boundary.sh
 	@sh tests/check_sandbox_ports.sh
 	@sh tests/check_fork_sites.sh
@@ -182,7 +183,7 @@ $(BUILD)/test_ledger_store: tests/test_ledger_store.c src/ledger_store.c src/led
 	$(CC) $(CFLAGS) -DHV_FAULT_HOOKS -Itests -Ithird_party/utest -o $@ tests/test_ledger_store.c src/ledger_store.c src/ledger_io.c $(filter-out $(LEDGER_HOOKED),$(LIB_OBJS)) $(LIBHULL) $(LIBKEEL) $(GLUE) $(LIBHULL) $(LDLIBS) $(SANFLAGS)
 
 $(BUILD)/test_%: tests/test_%.c $(LIB_OBJS) $(GLUE) $(LIBHULL) $(LIBKEEL)
-	$(CC) $(CFLAGS) -Itests -Ithird_party/utest -o $@ $< $(LIB_OBJS) $(LIBHULL) $(LIBKEEL) $(GLUE) $(LIBHULL) $(LDLIBS) $(SANFLAGS)
+	$(CC) $(CFLAGS) -DHV_TEST_BUILD='"$(BUILD)"' -Itests -Ithird_party/utest -o $@ $< $(LIB_OBJS) $(LIBHULL) $(LIBKEEL) $(GLUE) $(LIBHULL) $(LDLIBS) $(SANFLAGS)
 
 clean:
 	rm -rf build/$(PLATFORM)

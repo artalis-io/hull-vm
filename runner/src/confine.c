@@ -223,40 +223,6 @@ static int sb_uid_procs(uid_t uid)
 #endif
 }
 
-/* End the account's launchd user domain: the per-user agents (distnoted, lsd,
- * trustd, ...) launchd starts for it outlive the helper, and a later VM on the
- * same account must not share them. Blocking: workers and startup only.
- * Returns the processes still running as uid afterwards (0 = clean), or -1.
- *
- * Nothing running as the uid means no agent to share: no bootout then. A
- * bootout of an absent domain creates it and tears it down asynchronously,
- * and a helper started in that window fails inside Virtualization.framework
- * (launchd: "Domain is tearing down"). After a real bootout, launchd removes
- * the domain shortly after its last process exits: wait for that too. */
-#define SB_DOMAIN_SETTLE_US 500000
-static int sb_bootout(uid_t uid)
-{
-    int running = sb_uid_procs(uid);
-    if (running <= 0) return running;
-    char dom[32];
-    snprintf(dom, sizeof dom, "user/%u", (unsigned)uid);
-    const char *argv[] = {"/bin/launchctl", "bootout", dom, NULL};
-    const char *envp[] = {"PATH=/usr/bin:/bin", NULL};
-    HvSpawn sp = {.argv = argv, .envp = envp, .timeout_s = 20, .out_max = 4096, .stdout_fd = -1};
-    int st = 0;
-    (void)hv_run(&sp, &st, NULL, NULL);       /* "no such domain" is fine: checked below */
-    for (int i = 0; i < 40; i++) {            /* up to 4 s for its processes to go */
-        int left = sb_uid_procs(uid);
-        if (left < 0) return left;
-        if (left == 0) {
-            usleep(SB_DOMAIN_SETTLE_US);      /* then for launchd to drop the domain */
-            return sb_uid_procs(uid);
-        }
-        usleep(100000);
-    }
-    return sb_uid_procs(uid);
-}
-
 static int sb_setup(HvConfig *c, HvErr *e)
 {
 #if !defined(__APPLE__)
@@ -312,13 +278,14 @@ static int sb_place(const HvConfig *c, HvVm *vm, const char *vmm, HvErr *e)
                    vm->spec.slot < 0 || vm->spec.slot >= c->vm.sandbox_uid_count ? "out of range" : why);
         return -1;
     }
-    /* The slot is free (the manager's table), so no VMM runs as this uid; what
-     * may remain is the last VM's launchd user domain. Fail closed if anything
-     * still runs as the uid after ending it. */
-    int left = sb_bootout(vm->be.uid);
+    /* The slot is released in the ledger, so its reclamation (or the startup
+     * sweep) tore the pool domain down. The bootout runs only inside
+     * reclamation (slot-ledger proposal §12.2), never here: fail closed if
+     * anything still runs as the uid. */
+    int left = sb_uid_procs(vm->be.uid);
     if (left != 0) {
-        hv_err_set(e, HV_FAILED, "confine", "uid %u: %d process(es) still running as it after "
-                   "launchctl bootout", (unsigned)vm->be.uid, left);
+        hv_err_set(e, HV_FAILED, "confine", "uid %u: %s still running as it", (unsigned)vm->be.uid,
+                   left < 0 ? "cannot tell whether a process is" : "a process is");
         return -1;
     }
     if (snprintf(vm->be.root, sizeof vm->be.root, "%s/%s", c->vm.sandbox_base, vm->spec.run_id) >=
@@ -355,6 +322,7 @@ static int sb_wrap(const HvConfig *c, HvVm *vm, const char *exec, const char **a
     snprintf(store[1], 96, "%u", (unsigned)vm->be.gid);
     int k = 0;
     argv[k++] = c->vm.sandbox_wrapper;
+    argv[k++] = "--no-root";                  /* option A: the gated child dropped already */
     argv[k++] = "--uid";
     argv[k++] = store[0];
     argv[k++] = "--gid";
@@ -399,9 +367,26 @@ static void sb_remove(const HvConfig *c, const char *vmm, const char *root, cons
 static int sb_sweep(const HvConfig *c, const char *vmm)
 {
     (void)vmm;
+    /* Every pool account's user domain, through the validated, classified and
+     * audited teardown (slot-ledger proposal §12.2), then a complete
+     * snapshot: an account that still has a process counts as dirty (and the
+     * ledger's quiet check fences its slot). */
     int dirty = 0;
-    for (int i = 0; i < c->vm.sandbox_uid_count; i++)
-        if (sb_bootout((uid_t)(c->vm.sandbox_uid_base + i)) != 0) dirty++;
+    for (int i = 0; i < c->vm.sandbox_uid_count; i++) {
+        uid_t u = (uid_t)(c->vm.sandbox_uid_base + i);
+        int left = -1;
+        if (sb_uid_procs(u) != 0 &&
+            hv_pool_bootout(c, i, "-", (uint32_t)u, "startup-sweep") == HV_BOOTOUT_FAILED) {
+            dirty++;
+            continue;
+        }
+        for (int t = 0; t < 40; t++) {           /* teardown is asynchronous: up to 4 s */
+            if (hv_pool_snapshot(u, NULL, 0, &left) != 0) left = -1;
+            if (left == 0) break;
+            usleep(100000);
+        }
+        if (left != 0) dirty++;
+    }
     char t[700];
     snprintf(t, sizeof t, "%s/.trash", c->vm.sandbox_base);
     hv_rmtree(t);

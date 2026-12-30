@@ -657,6 +657,71 @@ UTEST(ledger, uid_has_process)
     ASSERT_EQ(0, hv_uid_has_process((uid_t)63987));
 }
 
+/* The macOS termination protocol's pure and local parts (pool_reclaim.c,
+ * proposal §12.2, §12.3). The privileged teardown itself runs only in the
+ * macOS system-mode qualification. */
+UTEST(pool, bootout_classification)
+{
+    ASSERT_EQ(HV_BOOTOUT_FAILED, hv_pool_bootout_classify(0, 0, ""));        /* did not run */
+    ASSERT_EQ(HV_BOOTOUT_TORN_DOWN, hv_pool_bootout_classify(1, 0, ""));     /* exit 0 */
+    ASSERT_EQ(HV_BOOTOUT_FAILED, hv_pool_bootout_classify(1, 3 << 8, "Boot-out failed: 3: No such process"));
+    ASSERT_EQ(HV_BOOTOUT_FAILED, hv_pool_bootout_classify(1, 9, ""));         /* killed (timeout) */
+}
+
+UTEST(pool, uid_only_from_configuration_and_record)
+{
+    static HvConfig c;
+    c.vm.sandbox_uid_base = (int)getuid();
+    c.vm.sandbox_uid_count = 2;
+    char why[200];
+    ASSERT_EQ(-1, hv_pool_uid_ok(&c, 2, (uint32_t)getuid() + 2, why, sizeof why));   /* outside the pool */
+    ASSERT_EQ(-1, hv_pool_uid_ok(&c, -1, (uint32_t)getuid() - 1, why, sizeof why));
+    ASSERT_EQ(-1, hv_pool_uid_ok(&c, 0, (uint32_t)getuid() + 1, why, sizeof why));   /* not uid_base + slot */
+    ASSERT_EQ(-1, hv_pool_uid_ok(&c, 0, (uint32_t)getuid(), why, sizeof why));       /* not a _hullvm account */
+    ASSERT_TRUE(strstr(why, "pool account") != NULL);
+    c.vm.sandbox_uid_base = 0;
+    ASSERT_EQ(-1, hv_pool_uid_ok(&c, 0, 0, why, sizeof why));                        /* never root */
+}
+
+#ifdef __APPLE__
+UTEST(pool, complete_snapshot)
+{
+    int n = -1;
+    ASSERT_EQ(0, hv_pool_snapshot(getuid(), NULL, 0, &n));
+    ASSERT_GE(n, 1);
+    ASSERT_EQ(0, hv_pool_snapshot((uid_t)63987, NULL, 0, &n));
+    ASSERT_EQ(0, n);
+}
+
+/* hull-vm-sandbox --no-root: it must already run as U:G; as anyone else it
+ * refuses before anything else, and a right identity still meets the
+ * pool-account check. */
+UTEST(pool, wrapper_no_root_mode)
+{
+    char self[32], other[32], cmd[700];
+    snprintf(self, sizeof self, "%u", (unsigned)getuid());
+    snprintf(other, sizeof other, "%u", (unsigned)getuid() + 1);
+    const char *w = HV_TEST_BUILD "/hull-vm-sandbox";
+    snprintf(cmd, sizeof cmd, "%s --no-root --uid %s --gid %u --root /tmp -- /usr/bin/true 2>&1", w, other,
+             (unsigned)getgid());
+    FILE *f = popen(cmd, "r");
+    ASSERT_TRUE(f != NULL);
+    char out[512] = "";
+    size_t k = fread(out, 1, sizeof out - 1, f);
+    out[k] = 0;
+    ASSERT_EQ(125 << 8, pclose(f));
+    ASSERT_TRUE(strstr(out, "--no-root: must already run as") != NULL);
+    snprintf(cmd, sizeof cmd, "%s --no-root --uid %s --gid %u --root /tmp -- /usr/bin/true 2>&1", w, self,
+             (unsigned)getgid());
+    f = popen(cmd, "r");
+    ASSERT_TRUE(f != NULL);
+    k = fread(out, 1, sizeof out - 1, f);
+    out[k] = 0;
+    ASSERT_EQ(125 << 8, pclose(f));
+    ASSERT_TRUE(strstr(out, "pool account") != NULL || strstr(out, "supplementary groups") != NULL);
+}
+#endif
+
 /* hv_check_trusted_path, with the test's own uid as the allowed owner. The
  * positive cases need a checkout whose directories are safe for this uid;
  * when they are not (a group-writable home, say), only the refusals run. */
