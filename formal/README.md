@@ -10,7 +10,7 @@ The layout is the same as in the sibling projects. There is one directory per ar
 |---|---|
 | `harness.c` | Includes the production `.c` file **unchanged**. One entry function per check. The header comment states each property, every stub's contract and the bounds. |
 | `checks.json` | CBMC flags, the checks (entry, string length `length`, optional `unwind`, `flags`) and **mutants**: one-line edits to a copy of the sources, each of which must make its named check fail. A check that no mutant fails proves less than it seems to. |
-| `source-map.json` | The reviewed SHA-256 of each source file the area stands for. Any change to those files fails the run until someone reviews the harness again and runs `tools/formal.py --review`. |
+| `source-map.json` | The reviewed SHA-256 of each source file the area stands for, which includes every repository file the harness is built from (headers too), and the list of review entries that accepted those pins. Any change to those files fails CI and the run until someone reconciles the harness and runs `tools/formal_pins.py review` ("Pins" below). |
 
 `tools.json` pins each tool by version and SHA-256. Only CBMC is pinned today. Lean or TLA+
 areas, if added, belong in this tree and get pinned here.
@@ -85,6 +85,41 @@ a Linux x86-64 build. A run is manual, and its record names:
 
 Records are kept apart from CI results in `docs/qualification.md`, and are only valid for the
 tree they name.
+
+## Pins
+
+CI runs `tools/formal_pins.py check` (the `formal-pins` job). It runs no proof and takes under a
+second. It fails, naming the area and the file, when:
+- a pinned file is missing or has changed (a stale pin);
+- an area has no readable `source-map.json`, or pins nothing;
+- the harness is built from a repository file (source or header) the area does not pin, directly
+  or through another file's `#include`;
+- an area's pins are not those of its last review entry (pins edited by hand), or an entry has
+  no note or does not name a file whose pin it changes.
+
+Nothing refreshes pins automatically. After a pinned source changes:
+1. Reconcile the area. Check that the harness's stated assumptions and stubs still describe the
+   changed code, and that the properties still say what the code must do. Change the harness if
+   they don't.
+2. Run `tools/formal_pins.py review AREA --note "..."`. This re-pins that one area and records a
+   dated review entry. The note must name every file whose pin changes.
+3. Run the proofs (`tools/formal.py`, below) before the result counts as evidence. The pin check
+   says only that a review was recorded, not that the proofs hold.
+
+Every repository file a harness is built from is pinned: sources and headers, quoted or
+`<angled>`, vendored ones (Keel's and Hull's headers) included. This is the cost of failing closed:
+most runner work touches `hv.h`, and each such change needs a recorded review of the areas that
+include it. The closure ignores the preprocessor, so it over-approximates: a header included only
+under an `#if` that the proof build does not take is still pinned. System headers (libc, and
+CBMC's own library models) are outside the pins. The pinned CBMC (`tools.json`) stands for them.
+
+A review entry is a record, not a proof that the reconciliation happened. The check makes
+skipping one visible. Pins that differ from the last entry fail. An entry that changes a pin
+without naming the file fails, and a directory path ending in `/` names a vendored tree. On a
+pull request, CI also refuses any change to entries the base branch already had (`--base`), so a
+past entry cannot be rewritten to cover a new pin.
+
+`python3 tools/tests/test_formal_pins.py` tests each failure mode on a throwaway tree.
 
 ## Running
 

@@ -2,7 +2,7 @@
 """Formal checks (make -C runner formal-check), per area of formal/.
 
   formal.py --output DIR [--area NAME ...]
-  formal.py --review                       re-pin source-map.json after review
+  (pins: tools/formal_pins.py check | review AREA --note TEXT)
   formal.py --fetch DIR                    fetch the pinned CBMC into DIR
 
 Adapted from xlm-rose's tools/formal.py (the CBMC part), which follows the
@@ -39,6 +39,9 @@ import sys
 import time
 import urllib.request
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import formal_pins  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 FORMAL = ROOT / 'formal'
@@ -95,20 +98,11 @@ def areas():
 
 
 def source_check(area):
-    sm = json.loads((FORMAL / area / 'source-map.json').read_text())
-    changed = [f for f, h in sm['files'].items() if sha256(ROOT / f) != h]
-    if changed:
-        fail('%s: changed since its review: %s (review the harness, then formal.py --review)'
-             % (area, ', '.join(changed)))
-
-
-def review():
-    for area in areas():
-        path = FORMAL / area / 'source-map.json'
-        sm = json.loads(path.read_text())
-        sm['files'] = {f: sha256(ROOT / f) for f in sm['files']}
-        path.write_text(json.dumps(sm, indent=2) + '\n')
-        print('%s: re-pinned %s' % (area, ', '.join(sm['files'])))
+    """The area's pins (tools/formal_pins.py): fresh, covering every .c the
+    harness is built from, and accepted through a review entry."""
+    problems = formal_pins.check_area(ROOT, area)
+    if problems:
+        fail('; '.join(problems) + ' (reconcile, then tools/formal_pins.py review AREA --note ...)')
 
 
 def cbmc_tools():
@@ -214,13 +208,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--output')
     ap.add_argument('--area', action='append')
-    ap.add_argument('--review', action='store_true')
     ap.add_argument('--fetch')
     a = ap.parse_args()
     if a.fetch:
         return fetch(a.fetch)
-    if a.review:
-        return review()
     if not a.output:
         fail('--output DIR is required')
     output = Path(a.output).resolve()

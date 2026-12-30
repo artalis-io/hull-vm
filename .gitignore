@@ -13,3 +13,4 @@
 # Qualification run logs (host names, home paths): kept locally, not published
 /docs/qualification/
 *.qualification.log
+__pycache__/
