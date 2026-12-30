@@ -6,8 +6,8 @@ accepted.
 the investigation reported on 2026-12-29/30).
 **Platforms:** the ledger, the protocol and their proofs are platform-neutral. Linux termination
 evidence follows the bootstrap spike, which passed 20 of 20 on both hosts on 2026-12-30 (evidence
-kept outside the repository). macOS termination evidence is **open**, pending the VZ lifecycle
-experiments.
+kept outside the repository). macOS termination evidence is proposed as option A (§12) after the
+VZ lifecycle experiments. It is not yet exercised by the runner itself.
 
 ## 1. Problem
 
@@ -240,7 +240,7 @@ start time, and is documented as **weaker**:
   yet read EOF is not visible to this check;
 - system mode refuses this evidence.
 
-**macOS:** open (§12).
+**macOS:** option A, proposed (§12).
 
 **Probes** run on the worker pool, never on the event loop. Each request carries `(s, g, seq)`.
 A result is applied only if the slot is still `(s, g)` and in a state that probe can move. Any
@@ -265,7 +265,9 @@ the first start of a ledger runner with no `state/slots/`:
      `vms/` is empty. All slots are then gone in one step, because every pre-ledger VMM ran in a
      per-VM cgroup under the same `vms/`. This holds when cgroups were on; with cgroups off,
      migration refuses and the operator must restart with cgroups on.
-   - **macOS:** per the macOS contract once decided. Until then the pre-ledger slots stay fenced
+   - **macOS:** the §12 rule for a helper that is not the runner's child, applied to each pool
+     uid: the recorded helper is gone, `bootout user/U` succeeded, and the uid snapshot is empty.
+     A pool uid that fails stays fenced. Until §12 is accepted, all pre-ledger slots stay fenced
      and admission is refused, which is fail-closed and needs operator action.
 4. A fenced job record from d70b959 (`fenced: true`) is honoured: its slot stays fenced until
    evidence says gone.
@@ -353,48 +355,70 @@ are reviewed and tested, not proved.
 | Proved, abstract | the protocol model above |
 | Proved, implementation | the pure functions above |
 | Trusted OS semantics | `fsync` and `rename` durability; `pipe` EOF on the last writer's close; O_CLOEXEC; cgroup v2 `populated` and rmdir/EBUSY; `clone3(CLONE_INTO_CGROUP)` placement; boot_id |
-| Experimentally validated | the Linux spike (kernel 7.2.15 and 7.0.0, jailer v1.18.0); macOS once run |
+| Experimentally validated | the Linux spike (kernel 7.2.15 and 7.0.0, jailer v1.18.0); the macOS VZ spike (26.6.2, unprivileged and privileged, §12) |
 | Tested | crash injection at every row of §6, write failures, stale probes, dirty startup slots, repeated recovery, migration, rollback |
 
 The Linux spike validates the platform. It does not prove the implementation.
 
-## 12. macOS: open
+## 12. macOS: option A proposed
 
-**Observed so far.** These are unprivileged dev-mode experiments on macOS 26.6.2 (82 runs; the
-evidence is kept outside the repository). They are observations, not guarantees.
+**Evidence.** All runs were on macOS 26.6.2. The evidence is kept outside the repository. These
+are observations, not guarantees, and no latency below is a bound.
+- **Unprivileged:** 82 runs as the developer's own uid, with the d70b959 helper.
+- **Privileged:** two runs by Mark, as root, from a digest-checked root-owned copy. They used a
+  temporary account (uid 7199) that was deleted afterwards. 17 VM launches and 10 non-launch
+  cases in run 2, plus run 1's A cases. Production was verified unchanged after each run.
 
-- **Where the VM runs.** The VM runs in `com.apple.Virtualization.VirtualMachine`, an XPC
-  service that launchd spawns on demand into the domain `pid/<helper pid>`. Its parent is
-  launchd, and it runs as the helper's uid: the pool uid in production. So the helper's
-  termination alone does not establish that the VM ended.
-- **The service's lifetime follows the helper.** launchd ends the service *"during teardown of
-  process-scoped services after host exited"*. That happened in every run, within a few ms of
-  the helper's kernel exit, including a guest that would never stop by itself.
-- **The guest stops with it.** The console pipe the service holds goes quiet and reaches EOF.
-- **No late activation was seen.** In 24 of 24 runs timed on one clock, no service was spawned
-  after its helper exited.
-- **Polling is not evidence.** Process polling missed 11 of 29 short-lived services, so polling
-  cannot establish their absence.
+| Observation | Runs |
+|---|---|
+| The VM runs in `com.apple.Virtualization.VirtualMachine`, an XPC service launchd spawns into `pid/<helper pid>`. Its parent is launchd, and it runs as the helper's uid (7199 when the helper ran as 7199). The helper's exit alone does not establish that the VM ended. | all |
+| When the helper exits, launchd ends the service *"during teardown of process-scoped services after host exited"*. Seen within ms, including for guests that never stop by themselves: helper SIGKILL, launchd job SIGKILL, and `bootout`. | every killed case |
+| The console the service holds goes quiet and reaches EOF. | 32/33 (one 110-byte in-flight tail) |
+| No service spawned after its helper exited. | 24/24, timed on one clock |
+| Gated child, authorizer killed before authorizing: no exec, no service, no pool-uid process. | 5/5 |
+| Any pool-uid process makes launchd start per-user agents in `user/<uid>` (`lsd`, `trustd`, `distnoted`, `secd`, keepalive). They outlive the helper, and launchd restarts `lsd` within ms of a SIGKILL. | all |
+| `launchctl bootout user/<uid>` (root) ends them. No pool-uid process remained within 0.05 to 0.16 s, and none reappeared in the next 5 s. | 17/17 |
+| `launchctl print pid/N` succeeds for a zombie, for a reaped pid, and for an unused pid. It is not evidence. | all |
+| Option B: `bootout` of the job's domain sends SIGTERM, which the helper does not act on. launchd SIGKILLs it after its 5 s exit timeout. | 3/3 |
+| Process polling missed 11 of 29 short-lived services, so polling cannot establish absence. | unprivileged |
 
-**Candidate rule (option A).**
-- **Launch:** the gated child drops to the pool uid itself and execs the wrapper in a no-root
-  mode.
-- **evidence(g) = `gone`** iff all three of:
-  1. the recorded helper (pid and start time, from T2) has exited;
-  2. launchd no longer has the domain `pid/<helper pid>` for that process;
-  3. a `proc_listpids(PROC_UID_ONLY, pool uid)` snapshot taken after (2) is empty.
-- A `reserved` slot with no T2 is `gone` iff (3) holds, because the gate allows no exec without
-  T2.
-- **Trusted:** launchd's teardown of process-scoped services on host exit, and that services
-  are spawned only into a live host's domain. Neither is documented as a guarantee.
+**Choice: option A.** Option B (a launchd job per run) gives the same helper-exit and service
+teardown, and adds no evidence. It also adds job-management state and a 5 s bootout path.
+Option A is simpler: the runner's gated child drops to the pool uid itself and execs the
+wrapper in a no-root mode. The runner is the helper's parent.
 
-The privileged experiments (`vzpriv.py`, for Mark to run) test, under a real separate uid:
-- option A;
-- option B (a launchd job in `user/<pool uid>`, and what `bootout` ends);
-- whether root can observe (2).
+**Rule.** For generation g on pool uid U, evidence(g) = `gone` iff, in this order:
+1. the runner reaped the helper it forked for g (a `waitpid` status, not a pid probe);
+2. root's `launchctl bootout user/U` then returned success, or reported that the domain does
+   not exist;
+3. a `proc_listpids(PROC_UID_ONLY, U)` snapshot taken after (2) is empty.
 
-Until a rule is accepted, macOS keeps today's behaviour plus the ledger's fail-closed
-accounting, and its fenced slots are released only by an operator.
+Further cases:
+- A `reserved` slot with no T2 is `gone` iff (2) and (3) hold, because the gate allows no exec
+  without T2.
+- After a runner restart, the helper is no longer the runner's child, so (1) is unavailable. The
+  slot then needs (2) and (3) with the recorded helper (pid and start time) observed gone, or it
+  stays fenced.
+- Any failure keeps the slot fenced and re-probed: bootout, the snapshot, or a uid-U process
+  present.
+
+**Trusted, not proved, and undocumented by Apple:**
+- launchd tears down a host's process-scoped services when the host exits;
+- it spawns none into a dead host's domain;
+- with no uid-U process left, nothing demand-launches a `user/U` agent;
+- an XPC service runs as the requesting uid.
+
+Booting out a pool uid's user domain is a new privileged runner action. It applies only to the
+runner's own pool uids, and it is part of this proposal for review.
+
+**Remaining before it is a contract:**
+- the rule exercised by the runner itself in a macOS-system window, with the production sandbox
+  wrapper, not only the spike's direct exec;
+- runningboard's attribution checked under the launchd-started runner (runningboard labelled the
+  spike's helper with the sudo session's uid, 501).
+
+Until then, macOS keeps the ledger's fail-closed accounting, and its fenced slots are released
+only by an operator.
 
 ## 13. Proposed implementation sequence
 
