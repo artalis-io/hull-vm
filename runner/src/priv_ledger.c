@@ -1,0 +1,365 @@
+/*
+ * priv_ledger.c - the slot ledger on the privileged side (docs/proposals/
+ * 2026-12-30-slot-ledger.md). The core never sees the ledger: it asks for a
+ * slot (T1), reports the VMM's identity (T2) and says when it no longer needs
+ * the slot; whether the slot is then released is decided here, from the
+ * backend's termination evidence, never from the owner's word.
+ *
+ * SPDX-License-Identifier: AGPL-3.0-or-later
+ */
+#include "hv.h"
+
+#include "ledger_store.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#ifdef __APPLE__
+#include <sys/random.h>
+#include <sys/sysctl.h>
+#endif
+
+static struct {
+    const HvConfig *c;
+    const HvBackend *be;
+    HvLedger L;
+    int open;
+    char cgroup_vms[HV_LEDGER_PATH_MAX + 1];
+} G;
+/* The ledger is used from the loop and from launch workers. */
+static pthread_mutex_t LL = PTHREAD_MUTEX_INITIALIZER;
+
+/* ── the environment the store needs ────────────────────────────────────── */
+
+static int parse(void *ctx, int marker, const char *bytes, size_t len, uint64_t request, int slot, void *answer,
+                 size_t size)
+{
+    (void)ctx;
+    HvErr e = {0};
+    int rc = hv_ledger_worker(G.c, marker, bytes, len, request, slot, answer, size, &e);
+    hv_err_clear(&e);
+    return rc;
+}
+
+static int parse_many(void *ctx, int n, const int *slots, const char *const *bytes, const size_t *lens,
+                      uint64_t base, HvLedgerAnswer *answers)
+{
+    (void)ctx;
+    HvErr e = {0};
+    int rc = hv_ledger_worker_batch(G.c, n, slots, bytes, lens, base, answers, &e);
+    if (rc != 0) hv_log("slot ledger: the parse worker's batch failed", "\"reason\":\"%s\"", e.reason);
+    hv_err_clear(&e);
+    return rc;
+}
+
+static int digest(const void *b, size_t n, char out[65]) { return hv_sha256_buf(b, n, out); }
+static int entropy(void *b, size_t n) { return getentropy(b, n) == 0 ? 0 : -1; }
+static uint64_t now(void *ctx)
+{
+    (void)ctx;
+    double w = hv_wall();
+    return w > 0 ? (uint64_t)w : 0;
+}
+
+/* This boot's identity, lowercase (§10): Linux's boot_id; macOS's
+ * kern.bootsessionuuid (that it changes on every boot is not yet
+ * established: §12.4). 0, or -1 if unavailable. */
+static int boot_id(char out[HV_LEDGER_BOOT_LEN + 1])
+{
+    char b[64] = "";
+#ifdef __APPLE__
+    size_t n = sizeof b;
+    if (sysctlbyname("kern.bootsessionuuid", b, &n, NULL, 0) != 0) return -1;
+#else
+    int fd = open("/proc/sys/kernel/random/boot_id", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return -1;
+    ssize_t n = read(fd, b, sizeof b - 1);
+    close(fd);
+    if (n <= 0) return -1;
+    b[n] = 0;
+#endif
+    size_t k = strcspn(b, "\n");
+    if (k != HV_LEDGER_BOOT_LEN) return -1;
+    for (size_t i = 0; i < k; i++) out[i] = (b[i] >= 'A' && b[i] <= 'F') ? (char)(b[i] - 'A' + 'a') : b[i];
+    out[k] = 0;
+    return 0;
+}
+
+/* ── what state/ says about earlier use (§3.4) ──────────────────────────── */
+
+static int dir_has_entries(const char *p)
+{
+    DIR *d = opendir(p);
+    if (!d) return errno != ENOENT;   /* unreadable counts as "has" */
+    struct dirent *de;
+    int any = 0;
+    while (!any && (de = readdir(d))) any = de->d_name[0] != '.';
+    closedir(d);
+    return any;
+}
+
+/* A file under state/<sub>/<id>/<name> that names a ledger generation: a
+ * record the ledger runtime wrote. A byte search on the runner's own files. */
+static int names_generation(const char *sub, const char *name)
+{
+    char dir[700];
+    hv_state(G.c, dir, sizeof dir, sub, NULL);
+    DIR *d = opendir(dir);
+    if (!d) return 0;
+    struct dirent *de;
+    int found = 0;
+    while (!found && (de = readdir(d))) {
+        if (de->d_name[0] == '.') continue;
+        char p[1000];
+        snprintf(p, sizeof p, "%s/%s/%s", dir, de->d_name, name);
+        char *t = NULL;
+        size_t n = 0;
+        if (hv_read_file(p, 1u << 20, &t, &n) == 0) {
+            found = n > 0 && strstr(t, "\"slot_generation\"") != NULL;
+            free(t);
+        }
+    }
+    closedir(d);
+    return found;
+}
+
+int hv_priv_ledger_open(HvErr *e)
+{
+    G.c = hv_priv_config();
+    G.be = hv_priv_backend();
+    char dir[700];
+    hv_state(G.c, dir, sizeof dir, "slots", NULL);
+    HvLedgerEnv env = {.parse = parse, .parse_many = parse_many, .digest = digest, .entropy = entropy, .now = now};
+    if (boot_id(env.boot_id) != 0) {
+        hv_err_set(e, HV_DEPENDENCY, "ledger", "cannot read this boot's identity");
+        return -1;
+    }
+    HvLedgerOpen o = {.dir = dir, .owner = geteuid(), .cfg_slots = G.c->vm.slots};
+    o.expect.evidence = G.be->evidence_kind ? G.be->evidence_kind(G.c) : HV_LE_PID;
+    if (G.c->cgroup_vms[0]) {
+        snprintf(G.cgroup_vms, sizeof G.cgroup_vms, "/sys/fs/cgroup/%s", G.c->cgroup_vms);
+        o.expect.cgroup_vms = G.cgroup_vms;
+    }
+    o.expect.uid_base = (uint32_t)G.c->vm.sandbox_uid_base;
+    const char *subs[] = {"runs", "builds", "jobs", "vms", NULL};
+    for (int i = 0; subs[i]; i++) {
+        char p[700];
+        o.pre_ledger_state |= dir_has_entries(hv_state(G.c, p, sizeof p, subs[i], NULL));
+    }
+    if (G.cgroup_vms[0]) o.pre_ledger_state |= dir_has_entries(G.cgroup_vms);
+    o.prior_ledger_use = names_generation("runs", "state.json") || names_generation("jobs", "job.json");
+    char why[300] = "";
+    pthread_mutex_lock(&LL);
+    int rc = hv_ledger_open(&G.L, &o, &env, why, sizeof why);
+    G.open = rc == 0;
+    pthread_mutex_unlock(&LL);
+    if (rc != 0) {
+        hv_err_set(e, HV_FAILED, "ledger", "the slot ledger refuses to serve: %s", why);
+        return -1;
+    }
+    hv_log("slot ledger", "\"slot_count\":%d,\"used\":%d,\"ambiguous\":%d,\"migrated\":%d,\"stale_tmp\":%d",
+           G.L.m.slot_count, hv_ledger_used(&G.L), hv_ledger_ambiguous(&G.L), G.L.migrated, G.L.stale_tmp);
+    return 0;
+}
+
+/* ── termination evidence (§8) ──────────────────────────────────────────── */
+
+/* The pid evidence (development, documented as weaker, §8): gone iff the
+ * recorded process no longer exists as that process. Absence is positive
+ * (ESRCH), or the pid now belongs to another process (start time differs).
+ * Without a process (reserved), there is nothing to find. */
+int hv_ledger_pid_evidence(const HvSlotRec *r)
+{
+    if (!r->has_process) return HV_EV_GONE;
+    pid_t pid = (pid_t)r->pid;
+    if (kill(pid, 0) != 0) return errno == ESRCH ? HV_EV_GONE : HV_EV_UNKNOWN;
+    uint64_t st = hv_proc_starttime(pid);
+    if (st == 0) return HV_EV_UNKNOWN;
+    return st == r->starttime ? HV_EV_ALIVE : HV_EV_GONE;
+}
+
+static int evidence(const HvSlotRec *r)
+{
+    /* No record of this boot's can survive a reboot... but macOS's boot
+     * identity is not yet established (§10), so only the backend decides. */
+    if (!G.be->evidence) return HV_EV_UNKNOWN;
+    return G.be->evidence(G.c, r);
+}
+
+/* releasing -> released, retried once if durability was unknown. Under LL. */
+static void release(int s)
+{
+    HvSlotRec n = G.L.slot[s].rec;
+    n.state = HV_LS_RELEASED;
+    char why[200];
+    int rc = hv_ledger_commit(&G.L, s, HV_LT_RELEASED, &n, why, sizeof why);
+    if (rc == -2) rc = hv_ledger_rewrite(&G.L, s, why, sizeof why);
+    if (rc != 0) hv_log("slot ledger: release not durable; the slot stays unavailable", "\"slot\":%d", s);
+}
+
+/* Fence s (T5 from launched, T8 from reserved) for `reason`. Under LL. */
+static int fence(int s, HvLedgerFence reason)
+{
+    HvSlotRec n = G.L.slot[s].rec;
+    n.state = HV_LS_FENCED;
+    n.fence = reason;
+    char why[200];
+    if (hv_ledger_commit(&G.L, s, HV_LT_FENCE, &n, why, sizeof why) == -1) {
+        hv_log("slot ledger: cannot record the fence", "\"slot\":%d", s);
+        return -1;
+    }
+    return 0;
+}
+
+/* Move slot s toward released on evidence (§4), never otherwise. exit_seen:
+ * the owner reaped the VMM (T4's precondition). Under LL.
+ *   reserved: evidence gone -> T3; else T8 fenced.
+ *   launched, exit seen: evidence gone -> T4; else T5 fenced.
+ *   launched, exit not seen: T5 fenced first, then as fenced.
+ *   fenced: evidence gone -> T6.
+ *   releasing: T7. */
+static void settle(int s, int exit_seen, HvLedgerFence reason)
+{
+    HvLedgerState st = G.L.slot[s].rec.state;
+    if (st == HV_LS_LAUNCHED && !exit_seen) {
+        if (fence(s, reason) != 0) return;
+        st = HV_LS_FENCED;
+    }
+    if (st == HV_LS_RELEASING) {
+        release(s);
+        return;
+    }
+    if (st != HV_LS_RESERVED && st != HV_LS_LAUNCHED && st != HV_LS_FENCED) return;
+    int ev = evidence(&G.L.slot[s].rec);
+    if (ev != HV_EV_GONE) {
+        if (st != HV_LS_FENCED) (void)fence(s, reason);
+        hv_log("slot ledger: slot fenced until its VMM is proved gone", "\"slot\":%d,\"evidence\":\"%s\"", s,
+               ev == HV_EV_ALIVE ? "alive" : "unknown");
+        return;
+    }
+    HvSlotRec n = G.L.slot[s].rec;
+    n.state = HV_LS_RELEASING;
+    HvLedgerTrans t = st == HV_LS_RESERVED ? HV_LT_ABANDON : st == HV_LS_LAUNCHED ? HV_LT_EXITED_GONE
+                                                                                 : HV_LT_EVIDENCE_GONE;
+    char why[200];
+    if (hv_ledger_commit(&G.L, s, t, &n, why, sizeof why) == -1) {
+        hv_log("slot ledger: cannot record releasing; the slot stays unavailable", "\"slot\":%d", s);
+        return;
+    }
+    release(s);
+}
+
+/* ── the core's calls ───────────────────────────────────────────────────── */
+
+static int hold_ok(const HvSlotHold *h)
+{
+    return G.open && h->slot >= 0 && h->slot < G.L.m.slot_count && G.L.slot[h->slot].known &&
+           !strcmp(G.L.slot[h->slot].rec.generation, h->gen);
+}
+
+int hv_priv_slot_reserve(int kind, const char *id, HvSlotHold *h, HvErr *e)
+{
+    h->slot = -1;
+    h->gen[0] = 0;
+    pthread_mutex_lock(&LL);
+    /* The host limit, atomically with the reservation (§2: used < max_runs). */
+    int s = G.open && hv_ledger_used(&G.L) < G.c->limits.max_runs ? hv_ledger_pick(&G.L) : -1;
+    if (s < 0) {
+        pthread_mutex_unlock(&LL);
+        hv_err_set(e, HV_BUSY, "no_slots", "no free VM slots");
+        return -1;
+    }
+    HvSlotRec n;
+    memset(&n, 0, sizeof n);
+    n.state = HV_LS_RESERVED;
+    n.owner = (HvLedgerOwner)kind;
+    snprintf(n.owner_id, sizeof n.owner_id, "%s", id);
+    char why[200];
+    int rc = hv_ledger_commit(&G.L, s, HV_LT_RESERVE, &n, why, sizeof why);
+    if (rc == 0) {
+        h->slot = s;
+        memcpy(h->gen, G.L.slot[s].rec.generation, sizeof h->gen);
+    } else if (rc == -2) {
+        /* Not durable for certain: abandoned (T3) before anything is made. */
+        HvSlotRec a = G.L.slot[s].rec;
+        a.state = HV_LS_RELEASING;
+        if (hv_ledger_commit(&G.L, s, HV_LT_ABANDON, &a, why, sizeof why) != -1) release(s);
+    }
+    pthread_mutex_unlock(&LL);
+    if (rc != 0) {
+        hv_err_set(e, HV_FAILED, "ledger_write", "cannot reserve a slot durably: %s", why);
+        return -1;
+    }
+    return 0;
+}
+
+int hv_priv_slot_launched(const HvSlotHold *h, pid_t pid, HvErr *e)
+{
+    pthread_mutex_lock(&LL);
+    int rc = -1;
+    char why[200] = "no such reservation";
+    if (hold_ok(h) && G.L.slot[h->slot].rec.state == HV_LS_RESERVED) {
+        HvSlotRec n = G.L.slot[h->slot].rec;
+        n.state = HV_LS_LAUNCHED;
+        n.pid = pid;
+        n.starttime = hv_proc_starttime(pid);
+        rc = hv_ledger_commit(&G.L, h->slot, HV_LT_LAUNCH, &n, why, sizeof why);
+        if (rc == -2) rc = 0;   /* in memory: launched, the conservative of the two */
+    }
+    pthread_mutex_unlock(&LL);
+    if (rc != 0) hv_err_set(e, HV_FAILED, "ledger_write", "cannot record the VMM durably: %s", why);
+    return rc;
+}
+
+void hv_priv_slot_end(HvSlotHold *h, int exit_seen)
+{
+    pthread_mutex_lock(&LL);
+    if (hold_ok(h)) settle(h->slot, exit_seen, HV_LF_TEARDOWN);
+    h->slot = -1;
+    h->gen[0] = 0;
+    pthread_mutex_unlock(&LL);
+}
+
+int hv_priv_slots_used(void)
+{
+    pthread_mutex_lock(&LL);
+    int u = G.open ? hv_ledger_used(&G.L) : G.c ? G.c->vm.slots : 0;
+    pthread_mutex_unlock(&LL);
+    return u;
+}
+
+int hv_priv_slot_held(const HvSlotHold *h)
+{
+    pthread_mutex_lock(&LL);
+    int ok = hold_ok(h);
+    pthread_mutex_unlock(&LL);
+    return ok;
+}
+
+/* §7 step 4: after recovery, every outstanding generation is probed once:
+ * gone -> released; otherwise fenced (recovery). The re-probe schedule is
+ * the scheduler's (§8). Returns the slots left fenced. */
+int hv_priv_ledger_reconcile(void)
+{
+    pthread_mutex_lock(&LL);
+    int fenced = 0;
+    for (int s = 0; G.open && s < G.L.m.slot_count; s++) {
+        HvLedgerSlot *x = &G.L.slot[s];
+        if (!x->known) {
+            fenced++;
+            continue;
+        }
+        if (x->rec.state != HV_LS_RELEASED) settle(s, 0, HV_LF_RECOVERY);
+        if (x->uncertain) (void)hv_ledger_rewrite(&G.L, s, NULL, 0);
+        fenced += !hv_ledger_allocatable(x->rec.state) || x->uncertain;
+    }
+    pthread_mutex_unlock(&LL);
+    return fenced;
+}

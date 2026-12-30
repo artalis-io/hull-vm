@@ -29,6 +29,10 @@ typedef struct {
      * answer (an HvLedgerAnswer, or an HvLedgerMarkerAnswer if marker). */
     int (*parse)(void *ctx, int marker, const char *bytes, size_t len, uint64_t request, int slot,
                  void *answer, size_t answer_size);
+    /* Optional: n records in one worker call, item i bound to request_base
+     * + i (0 if the batch ran; a refused item has an all-zero answer). */
+    int (*parse_many)(void *ctx, int n, const int *slots, const char *const *bytes, const size_t *lens,
+                      uint64_t request_base, HvLedgerAnswer *answers);
     int (*digest)(const void *bytes, size_t len, char out[65]);   /* SHA-256, lowercase hex */
     int (*entropy)(void *buf, size_t len);                         /* getentropy: 0 or -1 */
     uint64_t (*now)(void *ctx);                                    /* wall clock: informational only */

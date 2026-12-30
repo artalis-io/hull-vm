@@ -195,7 +195,8 @@ typedef struct Run {
     char *vm_record;           /* its backend record, kept past its removal */
     HvBroker *broker;
     HvIngress *ingress;
-    int slot;
+    int slot;                  /* hold.slot while held, else -1 */
+    HvSlotHold hold;           /* its slot generation in the ledger */
     int torn_down, finalized;
     int launching;             /* a LaunchJob owns the run until launch_done */
     int stop_requested;        /* stop arrived while launching */
@@ -231,7 +232,7 @@ struct HvManager {
     Stage *stages;
     Run *runs;
     Build *builds;
-    unsigned char *slots;
+    int builds_holding;        /* builds in flight that hold a slot (vms_total) */
     int64_t log_tick;
     int64_t gc_timer;
     HvInFlight building[HV_INFLIGHT_SLOTS];   /* builds in flight, per owner */
@@ -242,15 +243,6 @@ struct HvManager {
 
 static HvManager *g_m;
 
-static int alloc_slot(HvManager *m)
-{
-    return hv_slot_alloc(m->slots, m->c->vm.slots);
-}
-
-static void free_slot(HvManager *m, int s)
-{
-    hv_slot_free(m->slots, m->c->vm.slots, s);
-}
 
 static Stage *find_stage(HvManager *m, const char *id, uid_t uid)
 {
@@ -793,15 +785,6 @@ int hv_manager_submit(HvManager *m, void (*work)(void *), void (*done)(void *), 
 const HvConfig *hv_manager_config(HvManager *m) { return m->c; }
 const HvBackend *hv_manager_backend(HvManager *m) { return m->be; }
 KlEventCtx *hv_manager_ev(HvManager *m) { return m->ev; }
-int hv_manager_slot_alloc(HvManager *m) { return alloc_slot(m); }
-void hv_manager_slot_free(HvManager *m, int s) { free_slot(m, s); }
-
-int hv_manager_slot_take(HvManager *m, int s)
-{
-    if (s < 0 || s >= m->c->vm.slots || m->slots[s]) return -1;
-    m->slots[s] = 1;
-    return s;
-}
 
 static void ensure_dirs(HvManager *m)
 {
@@ -1047,7 +1030,7 @@ static void finalize(HvManager *m, Run *r)
     /* A VMM that has not reported its exit (killed, but not yet reaped) keeps
      * its uid slot: a new VM must never get the uid of a live VMM. on_vm_exit
      * releases it. */
-    hv_slot_release_at_finalize(m->slots, m->c->vm.slots, &r->slot, r->vm_started, r->vm_gone);
+    if (hv_slot_release_at_finalize(&r->slot, r->vm_started, r->vm_gone)) hv_priv_slot_end(&r->hold, r->vm_started);
     if (!strcmp(r->status, "starting") || !strcmp(r->status, "ready")) {
         snprintf(r->status, sizeof r->status, "%s", r->ready_at > 0 ? "exited" : "failed");
         if (!r->reason[0]) snprintf(r->reason, sizeof r->reason, "guest_exited");
@@ -1131,7 +1114,7 @@ static void on_vm_exit(pid_t pid, int status, void *ud)
     }
     if (!r->torn_down) teardown(m, r, "guest_exited");
     /* finalized after a kill timeout */
-    hv_slot_release_at_exit(m->slots, m->c->vm.slots, &r->slot, r->finalized);
+    if (hv_slot_release_at_exit(&r->slot, r->finalized)) hv_priv_slot_end(&r->hold, 1);
     finalize(m, r);
 }
 
@@ -1365,12 +1348,11 @@ static void launch_done(void *ud)
     run_eventf(r, "verified", "\"signer\":%s,\"artifact\":\"%s\",\"policy\":\"%s\"", r->signer_json,
                r->artifact, j->review.policy_digest);
     /* VM spec */
-    r->slot = alloc_slot(m);
-    if (r->slot < 0) {
-        hv_err_set(e, HV_BUSY, "no_slots", "no free VM slots");
+    if (hv_priv_slot_reserve(HV_LO_RUN, r->id, &r->hold, e) != 0) {
         fail_launch(m, r, e);
         goto out;
     }
+    r->slot = r->hold.slot;
     HvVmSpec *sp = &r->spec;
     snprintf(sp->run_id, sizeof sp->run_id, "%s", r->id);
     snprintf(sp->kind, sizeof sp->kind, "run");
@@ -1451,6 +1433,12 @@ static void launch_prepare_done(void *ud)
     run_vm_held(r);
     hv_logsink_attach(r->sink, cfd);
     hv_children_watch(r->vm_pid, on_vm_exit, r);
+    if (hv_priv_slot_launched(&r->hold, r->vm_pid, e) != 0) {
+        /* T2 not durable: the VMM is ended (teardown kills it; its exit ends
+         * the hold, and the ledger decides on evidence). */
+        fail_launch(m, r, e);
+        goto out;
+    }
     run_eventf(r, "vmm_started", "\"pid\":%d,\"backend\":\"%s\"", (int)r->vm_pid, m->be->name);
     run_persist(m, r);
     r->boot_deadline = hv_now_ms() + (uint64_t)m->c->vm.boot_timeout_s * 1000u;
@@ -1464,8 +1452,12 @@ static int vms_total(HvManager *m)
 {
     int all = 0;
     for (Run *r = m->runs; r; r = r->next)
-        if (active(r->status)) all++;
-    return all + hv_inflight_total(m->building) + hv_jobs_vms();
+        if (active(r->status) && r->hold.slot < 0) all++;
+    /* The ledger's `used` (every slot not durably released: runs, builds,
+     * jobs and fenced slots), plus what is admitted but holds none yet. The
+     * ledger enforces max_runs again, atomically, at the reservation. */
+    int pending = hv_inflight_total(m->building) - m->builds_holding;
+    return hv_priv_slots_used() + all + (pending > 0 ? pending : 0);
 }
 
 int hv_manager_vms_total(HvManager *m) { return vms_total(m); }
@@ -1497,6 +1489,7 @@ static Run *run_new(HvManager *m, Stage *st, uid_t owner)
     Run *r = hv_xcalloc(1, sizeof *r);
     if (!r) return NULL;
     hv_random_id("r-", r->id, sizeof r->id);
+    r->hold.slot = -1;
     r->owner = owner;
     r->slot = -1;
     r->probe_timer = r->kill_timer = -1;
@@ -1534,6 +1527,7 @@ typedef struct BuildJob {
     pid_t vm_pid;
     int vm_exited;
     int slot, vm_started;
+    HvSlotHold hold;
     int64_t timer;
     HvFileSet built;
     char *sig_text, *result_text;
@@ -1769,9 +1763,11 @@ static void build_prep_done(void *ud)
         build_fail(b, 0);
         return;
     }
-    b->slot = alloc_slot(m);
+    if (hv_priv_slot_reserve(HV_LO_BUILD, b->id, &b->hold, &b->err) == 0) {
+        b->slot = b->hold.slot;
+        m->builds_holding++;
+    }
     if (b->slot < 0) {
-        hv_err_set(&b->err, HV_BUSY, "no_slots", "no free VM slots");
         build_fail(b, 0);
         return;
     }
@@ -1815,6 +1811,11 @@ static void build_start_vm(void *ud)
     build_persist_vm(b);
     hv_logsink_attach(b->sink, cfd);
     hv_children_watch(b->vm_pid, build_vm_exit, b);
+    if (hv_priv_slot_launched(&b->hold, b->vm_pid, &b->err) != 0) {
+        /* T2 not durable: the VMM is killed; its exit fails the build. */
+        hv_priv_kill(b->vm);
+        return;
+    }
     b->timer = kl_timer_add(m->ev, (uint64_t)m->c->vm.build_timeout_s * 1000u, build_timeout, b);
 }
 
@@ -1850,7 +1851,12 @@ static void build_cleanup_vm(BuildJob *b)
     char vj[700];
     snprintf(vj, sizeof vj, "%s/vm-record.json", b->dir);
     unlink(vj);                    /* the VMM record goes with the VMM */
-    if (b->slot >= 0) free_slot(b->m, b->slot);
+    if (b->slot >= 0) {
+        /* The ledger releases the slot only on evidence: a VMM not seen to
+         * exit leaves it fenced. */
+        hv_priv_slot_end(&b->hold, b->vm_exited);
+        b->m->builds_holding--;
+    }
     b->slot = -1;
 }
 
@@ -2455,6 +2461,7 @@ static void h_build(KlHttpRequest *req, KlHttpResponse *res, void *ud)
     st->pins++;
     b->uid = c.uid;
     b->slot = -1;
+    b->hold.slot = -1;
     b->timer = -1;
     hv_random_id("b-", b->id, sizeof b->id);
     hv_state(m->c, b->dir, sizeof b->dir, "builds", b->id);
@@ -2938,7 +2945,6 @@ HvManager *hv_manager_new(HvConfig *c, const HvBackend *be, KlHttpServer *srv, K
     m->srv = srv;
     m->ev = kl_http_server_event_ctx(srv);
     m->pool = pool;
-    m->slots = hv_xcalloc((size_t)c->vm.slots, 1);
     m->log_tick = -1;
     m->gc_timer = kl_timer_add(m->ev, 60000, gc_tick, m);
     KlThreadPoolConfig tpc;
@@ -3075,6 +3081,10 @@ int hv_manager_recover(HvManager *m, int *reaped)
      * per-VM cgroups and any process still in them) goes, recorded or not. */
     *reaped += hv_priv_sweep();
     int jobs_ended = 0, failed = hv_jobs_recover(&jobs_ended);
+    /* Last, with nothing live and every owner done with its slot: each
+     * outstanding generation is settled on evidence (§7 step 4). */
+    int fenced = hv_priv_ledger_reconcile();
+    if (fenced) hv_log("slots stay fenced until their VMMs are proved gone", "\"slots\":%d", fenced);
     if (failed)
         hv_log("operations left pending by a previous runner failed; nothing they began remains",
                "\"operations\":%d", failed);

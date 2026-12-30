@@ -237,6 +237,9 @@ int main(int argc, char **argv)
         return fail(&e);
     }
     HvManager *m = hv_manager_new(&cfg, be, &srv, pool);
+    /* The slot ledger before anything else (docs/proposals/2026-12-30-slot-ledger.md
+     * §7): if it cannot be established, the runner does not serve. */
+    if (hv_priv_ledger_open(&e) != 0) return fail(&e);
     int reaped = 0, aborted = hv_manager_recover(m, &reaped);
     if (aborted)
         hv_log("ended runs left by a previous runner; their grants are gone",

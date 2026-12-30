@@ -112,8 +112,8 @@ int hv_parse_untrusted(const HvConfig *c, const char *kind, const char *path, ui
  * hv_ledger_accept / hv_ledger_marker_accept: nothing here trusts it.
  * 0 with the answer; -1 if the worker failed, timed out, refused the
  * document (exit 5) or answered with any other length. */
-int hv_ledger_worker(const HvConfig *c, int marker, const char *bytes, size_t len, uint64_t request,
-                     int slot, void *answer, size_t answer_size, HvErr *e)
+static int ledger_run(const HvConfig *c, const char *kind, const char *arg4, const char *arg5, const char *bytes,
+                      size_t len, void *answer, size_t answer_size, int timeout_s, HvErr *e)
 {
     char empty[700];
     hv_state(c, empty, sizeof empty, "empty", NULL);
@@ -152,13 +152,10 @@ int hv_ledger_worker(const HvConfig *c, int marker, const char *bytes, size_t le
         hv_err_set(e, HV_FAILED, "parse_worker", "cannot prepare the worker's input");
         return -1;
     }
-    char rq[24], sl[16];
-    snprintf(rq, sizeof rq, "%llu", (unsigned long long)request);
-    snprintf(sl, sizeof sl, "%d", slot);
-    const char *argv[] = {c->exe, "parse-worker", marker ? "ledger-marker" : "ledger-record", empty, rq, sl, NULL};
+    const char *argv[] = {c->exe, "parse-worker", kind, empty, arg4, arg5, NULL};
     const char *envp[] = {"PATH=/usr/bin:/bin", "LC_ALL=C", "HOME=/nonexistent", NULL};
     HvSpawn s = {.argv = argv, .envp = envp, .cwd = "/", .uid = c->helper_uid, .gid = c->helper_gid,
-                 .drop = hv_drop_for(c->helper_uid), .timeout_s = 10, .out_max = 4096, .stdout_fd = out,
+                 .drop = hv_drop_for(c->helper_uid), .timeout_s = timeout_s, .out_max = 4096, .stdout_fd = out,
                  .stdin_fd = in};
     int status = 0;
     char *log = NULL;
@@ -174,13 +171,68 @@ int hv_ledger_worker(const HvConfig *c, int marker, const char *bytes, size_t le
     struct stat st;
     ssize_t r = -1;
     if (fstat(out, &st) == 0 && st.st_size == (off_t)answer_size && lseek(out, 0, SEEK_SET) == 0)
-        r = read(out, answer, answer_size);
+        for (r = 0; (size_t)r < answer_size;) {
+            ssize_t k = read(out, (char *)answer + r, answer_size - (size_t)r);
+            if (k < 0 && errno == EINTR) continue;
+            if (k <= 0) break;
+            r += k;
+        }
     close(out);
     if (r != (ssize_t)answer_size) {
         hv_err_set(e, HV_FAILED, "ledger_unreadable", "the parse worker's answer is not one answer");
         return -1;
     }
     return 0;
+}
+
+int hv_ledger_worker(const HvConfig *c, int marker, const char *bytes, size_t len, uint64_t request,
+                     int slot, void *answer, size_t answer_size, HvErr *e)
+{
+    char rq[24], sl[16];
+    snprintf(rq, sizeof rq, "%llu", (unsigned long long)request);
+    snprintf(sl, sizeof sl, "%d", slot);
+    return ledger_run(c, marker ? "ledger-marker" : "ledger-record", rq, sl, bytes, len, answer, answer_size, 10, e);
+}
+
+/* n slot records in one worker (parse-worker ledger-records): framed as
+ * uint32 slot, uint32 length, bytes; n answers back, item i bound to
+ * request_base + i. Each is still accepted only through hv_ledger_accept.
+ * 0 with every answer (an item the worker refused has an all-zero answer);
+ * -1 if the batch failed as a whole. */
+int hv_ledger_worker_batch(const HvConfig *c, int n, const int *slots, const char *const *bytes,
+                           const size_t *lens, uint64_t request_base, HvLedgerAnswer *answers, HvErr *e)
+{
+    if (n < 1 || n > HV_LEDGER_SLOTS_MAX || request_base == 0) {
+        hv_err_set(e, HV_FAILED, "ledger_unreadable", "a ledger batch out of range");
+        return -1;
+    }
+    size_t total = 0;
+    for (int i = 0; i < n; i++) {
+        if (slots[i] < 0 || slots[i] >= HV_LEDGER_SLOTS_MAX || lens[i] > HV_LEDGER_BYTES_MAX) {
+            hv_err_set(e, HV_FAILED, "ledger_unreadable", "a ledger batch item out of range");
+            return -1;
+        }
+        total += 8 + lens[i];
+    }
+    char *in = malloc(total ? total : 1);
+    if (!in) {
+        hv_err_set(e, HV_FAILED, "ledger_unreadable", "out of memory");
+        return -1;
+    }
+    size_t off = 0;
+    for (int i = 0; i < n; i++) {
+        uint32_t s = (uint32_t)slots[i], k = (uint32_t)lens[i];
+        memcpy(in + off, &s, 4);
+        memcpy(in + off + 4, &k, 4);
+        memcpy(in + off + 8, bytes[i], lens[i]);
+        off += 8 + lens[i];
+    }
+    char rq[24], cn[16];
+    snprintf(rq, sizeof rq, "%llu", (unsigned long long)request_base);
+    snprintf(cn, sizeof cn, "%d", n);
+    int rc = ledger_run(c, "ledger-records", rq, cn, in, total, answers, (size_t)n * sizeof *answers, 60, e);
+    free(in);
+    return rc;
 }
 
 /* `hull verify --binary APP [--developer-key KEYFILE] PKG` as the helper uid,

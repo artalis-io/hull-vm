@@ -21,6 +21,7 @@
 #include <sys/types.h>
 
 #include <keel/keel.h>
+#include "ledger.h"
 #include <sh_json.h>
 
 #define HV_VERSION "0.5.0"
@@ -287,6 +288,8 @@ int hv_parse_worker_main(int argc, char **argv);            /* "parse-worker" mo
  * hv_ledger_accept (helpers.c). */
 int hv_ledger_worker(const HvConfig *c, int marker, const char *bytes, size_t len, uint64_t request,
                      int slot, void *answer, size_t answer_size, HvErr *e);
+int hv_ledger_worker_batch(const HvConfig *c, int n, const int *slots, const char *const *bytes,
+                           const size_t *lens, uint64_t request_base, HvLedgerAnswer *answers, HvErr *e);
 /* Untrusted JSON (package.sig, a build guest's result.json) is parsed only by
  * the sealed parse worker (parse_worker.c), run as uid/gid (drop=1) with the
  * file on its stdin. *out is the worker's fixed-shape summary (an object with
@@ -334,17 +337,13 @@ int hv_mkfs_ext4(const HvConfig *c, const char *tree, const char *img, const cha
 
 /* ── backend ────────────────────────────────────────────────────────────── */
 
-/* slots.c: the VM slot table (n entries, 0 free, 1 in use). hv_slot_alloc
- * takes the lowest free slot, or returns -1 when none is free (nothing
- * changes). hv_slot_free of a free or out-of-range slot changes nothing. */
-int hv_slot_alloc(unsigned char *slots, int n);
-void hv_slot_free(unsigned char *slots, int n, int s);
-/* A run's slot at finalize: released (and *slot = -1) unless its VMM was
- * started and has not been seen to exit; returns 1 if released. At the VMM's
- * exit: a slot finalize had to keep is released then. Together they keep a
- * slot from being reused while its VMM may be alive. */
-int hv_slot_release_at_finalize(unsigned char *slots, int n, int *slot, int vm_started, int vm_gone);
-void hv_slot_release_at_exit(unsigned char *slots, int n, int *slot, int finalized);
+/* slots.c: when a holder ends its slot hold (the ledger releases the slot
+ * on evidence). Each returns 1 and clears *slot if the holder must call
+ * hv_priv_slot_end now; 0 (nothing changed) otherwise.
+ *   at finalize: not while a started VMM is unreaped (vm_started && !vm_gone);
+ *   at exit: the VMM was reaped and finalize already ran (it kept the hold). */
+int hv_slot_release_at_finalize(int *slot, int vm_started, int vm_gone);
+int hv_slot_release_at_exit(int *slot, int finalized);
 
 /* The guest contract's guest-initiated ports (docs/architecture.md): a run's
  * egress stream, and a job's stdout and stderr (raw bytes). A backend whose
@@ -428,6 +427,10 @@ typedef struct {
     int kept;
 } HvKeep;
 
+/* Termination evidence for one slot generation (docs/proposals/
+ * 2026-12-30-slot-ledger.md §8): only GONE releases a slot. */
+enum { HV_EV_GONE = 0, HV_EV_ALIVE = 1, HV_EV_UNKNOWN = -1 };
+
 typedef struct HvBackend {
     const char *name;
     const char *hypervisor;      /* what the VMM needs ("kvm"), probed by host.c; NULL: no VM */
@@ -469,6 +472,11 @@ typedef struct HvBackend {
      * that drive is kept first (HvKeep). Returns 1 if it killed a live VMM, 0
      * if there was none. */
     int  (*reap_stale)(const HvConfig *c, const ShJsonValue *meta, HvKeep *keep);
+    /* The slot ledger's evidence kind for this backend's slots, and whether
+     * the generation a record names is gone (HV_EV_*), from kernel or OS
+     * state only. NULL evidence: always unknown (the slot stays fenced). */
+    HvLedgerEvidence (*evidence_kind)(const HvConfig *c);
+    int  (*evidence)(const HvConfig *c, const HvSlotRec *r);
     /* At startup, after reap_stale, with nothing live: remove everything this
      * backend could have left (records or not). Returns the VMMs it killed. */
     int  (*sweep)(const HvConfig *c);
@@ -691,6 +699,22 @@ int  hv_priv_sweep(void);                     /* VMMs killed */
 int  hv_priv_stage_capped(const char *src, int is_file, const char *dest_dir, uid_t uid, gid_t gid,
                           int drop, const HvStageCaps *caps, HvFileSet *out, HvErr *e);
 void hv_priv_facts(HvHostFacts *f);           /* what this host enforces */
+const HvConfig *hv_priv_config(void);
+const HvBackend *hv_priv_backend(void);
+
+/* The slot ledger (priv_ledger.c, docs/proposals/2026-12-30-slot-ledger.md).
+ * A run, build or job holds one slot generation; it never frees the slot
+ * itself: it ends its hold, and the slot is released only on evidence. */
+typedef struct { int slot; char gen[HV_LEDGER_GEN_LEN + 1]; } HvSlotHold;   /* slot -1: none */
+int  hv_priv_ledger_open(HvErr *e);           /* startup, before recovery: -1 refuses to serve */
+int  hv_priv_slot_reserve(int owner_kind, const char *owner_id, HvSlotHold *h, HvErr *e);   /* T1 */
+int  hv_priv_slot_launched(const HvSlotHold *h, pid_t pid, HvErr *e);                    /* T2 */
+/* The owner is done with the slot; exit_seen: it reaped the VMM. h cleared. */
+void hv_priv_slot_end(HvSlotHold *h, int exit_seen);
+int  hv_priv_slot_held(const HvSlotHold *h);  /* the ledger still names this generation */
+int  hv_priv_slots_used(void);                /* §2 `used`: every slot not durably released */
+int  hv_priv_ledger_reconcile(void);          /* after recovery (§7 step 4); slots left fenced */
+int  hv_ledger_pid_evidence(const HvSlotRec *r);   /* the development evidence (§8) */
 
 typedef struct HvManager HvManager;
 HvManager *hv_manager_new(HvConfig *c, const HvBackend *be, KlHttpServer *srv,
@@ -713,9 +737,6 @@ void hv_reply_finish(HvReply *r, int status, char *body /* taken */);
 KlEventCtx *hv_manager_ev(HvManager *m);
 /* VM slots, shared by runs, builds and jobs. alloc: the lowest free slot, or
  * -1. take: that slot if it is free (recovery and fencing), else -1. */
-int  hv_manager_slot_alloc(HvManager *m);
-int  hv_manager_slot_take(HvManager *m, int s);
-void hv_manager_slot_free(HvManager *m, int s);
 int  hv_manager_vms_total(HvManager *m);     /* live VMs: runs, builds and jobs */
 
 /* hull-vm-jobs/1 (jobs.c): capability discovery, operation records, inputs,
@@ -733,7 +754,6 @@ void hv_jobs_reap(void);                      /* startup, before the purge and t
 int  hv_jobs_recover(int *jobs_ended);        /* before the API serves; operations failed */
 void hv_jobs_gc(void);
 int  hv_jobs_register(KlHttpServer *srv);
-int  hv_jobs_vms(void);                       /* jobs holding a slot */
 void hv_jobs_shutdown(void);                  /* kill and record every live job's VMM */
 
 #endif /* HV_H */

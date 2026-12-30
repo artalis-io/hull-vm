@@ -40,7 +40,9 @@ api() { curl -s --max-time 120 --unix-socket "$S" "$@"; }
 start_runner() {
     "$RUNNER" --config "$W/runner.json" serve >>"$W/runner.out" 2>&1 &
     RPID=$!
-    for _ in $(seq 50); do [ -S "$S" ] && api http://x/v1/health >/dev/null && return 0; sleep 0.1; done
+    # A fresh state's first start writes every slot's ledger record durably
+    # (vm.slots, 1000 here; two F_FULLFSYNCs each on macOS): seconds, once.
+    for _ in $(seq 600); do [ -S "$S" ] && api http://x/v1/health >/dev/null && return 0; sleep 0.1; done
     echo "runner did not start:"; cat "$W/runner.out"; exit 1
 }
 stage() {   # stage DIR [INPUT] -> stage json in $W/st.json

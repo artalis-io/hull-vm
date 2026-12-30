@@ -300,16 +300,65 @@ static int set_marker(HvLedger *L, HvMarkerState st, HvMarkerOrigin origin, int 
     return 0;
 }
 
-/* Load every slot record below slot_count into the cache (§7 step 2). */
+/* Load every slot record below slot_count into the cache (§7 step 2): each
+ * read through its own descriptor, then all parsed by one worker call when
+ * the environment has one, each answer accepted on its own. */
 static void load(HvLedger *L)
 {
-    for (int s = 0; s < L->m.slot_count; s++) {
-        HvLedgerSlot *e = &L->slot[s];
-        memset(e, 0, sizeof *e);
-        int rc = read_rec(L, s, &e->rec, e->why, sizeof e->why);
-        if (rc == 0) e->known = 1;
-        else if (rc == 1) snprintf(e->why, sizeof e->why, "no record");
+    int n = L->m.slot_count;
+    for (int s = 0; s < n; s++) memset(&L->slot[s], 0, sizeof L->slot[s]);
+    char *buf = L->env.parse_many ? malloc((size_t)n * (HV_LEDGER_BYTES_MAX + 1)) : NULL;
+    int *slots = buf ? malloc((size_t)n * sizeof *slots) : NULL;
+    const char **bytes = buf ? malloc((size_t)n * sizeof *bytes) : NULL;
+    size_t *lens = buf ? malloc((size_t)n * sizeof *lens) : NULL;
+    HvLedgerAnswer *ans = buf ? calloc((size_t)n, sizeof *ans) : NULL;
+    if (!buf || !slots || !bytes || !lens || !ans) {
+        free(buf), free(slots), free(bytes), free(lens), free(ans);
+        for (int s = 0; s < n; s++) {
+            HvLedgerSlot *e = &L->slot[s];
+            int rc = read_rec(L, s, &e->rec, e->why, sizeof e->why);
+            if (rc == 0) e->known = 1;
+            else if (rc == 1) snprintf(e->why, sizeof e->why, "no record");
+        }
+        goto dups;
     }
+    int k = 0;
+    for (int s = 0; s < n; s++) {
+        HvLedgerSlot *e = &L->slot[s];
+        char name[16], *b = buf + (size_t)k * (HV_LEDGER_BYTES_MAX + 1);
+        size_t len = 0;
+        slot_name(s, name);
+        int rc = hv_ledger_read(L->dfd, name, L->owner, b, HV_LEDGER_BYTES_MAX + 1, &len, e->why, sizeof e->why);
+        if (rc == 1) snprintf(e->why, sizeof e->why, "no record");
+        if (rc != 0) continue;
+        slots[k] = s;
+        bytes[k] = b;
+        lens[k] = len;
+        k++;
+    }
+    uint64_t base = L->request + 1;
+    L->request += (uint64_t)(k ? k : 0);
+    int ran = k == 0 || L->env.parse_many(L->env.ctx, k, slots, bytes, lens, base, ans) == 0;
+    for (int i = 0; i < k; i++) {
+        HvLedgerSlot *e = &L->slot[slots[i]];
+        char digest[65];
+        if (!ran) {
+            snprintf(e->why, sizeof e->why, "the parse worker did not answer");
+            L->dropped++;
+            continue;
+        }
+        ans[i].digest[64] = 0;
+        if (L->env.digest(bytes[i], lens[i], digest) != 0 ||
+            hv_ledger_accept(bytes[i], lens[i], digest, base + (uint64_t)i, slots[i], &ans[i], &L->x, e->why,
+                             sizeof e->why) != 0) {
+            L->dropped++;
+            continue;
+        }
+        e->rec = ans[i].rec;
+        e->known = 1;
+    }
+    free(buf), free(slots), free(bytes), free(lens), free(ans);
+dups:
     /* Two records with one generation: neither is trusted (§7 step 2). */
     for (int a = 0; a < L->m.slot_count; a++)
         for (int b = a + 1; b < L->m.slot_count; b++) {

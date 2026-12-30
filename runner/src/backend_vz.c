@@ -285,6 +285,11 @@ static int vz_meta_json(HvVm *vm, ShJsonWriter *w)
     return sh_json_write_object_end(w);
 }
 
+/* The slot ledger's evidence kind: the pool uid (§12). The ordered macOS
+ * termination protocol is report-only until system-mode qualification
+ * (§12.4): no predicate, so a VZ slot is never released on evidence. */
+static HvLedgerEvidence vz_evidence_kind(const HvConfig *c) { (void)c; return HV_LE_POOL; }
+
 static const HvBackend VZ = {
     .name = "vz",
     .hypervisor = "hvf",
@@ -299,6 +304,8 @@ static const HvBackend VZ = {
     .kill = vz_kill,
     .cleanup = vz_cleanup,
     .reap_stale = vz_reap_stale,
+    .evidence_kind = vz_evidence_kind,
+    .evidence = NULL,
     .sweep = vz_sweep,
     .meta_json = vz_meta_json,
 };

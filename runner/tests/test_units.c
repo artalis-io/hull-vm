@@ -551,32 +551,8 @@ UTEST(admission, run_limits_owner_first)
 
 /* ── slots.c ── */
 
-UTEST(slots, lowest_free_slot_and_exhaustion)
-{
-    unsigned char t[4] = {0};
-    ASSERT_EQ(0, hv_slot_alloc(t, 4));
-    ASSERT_EQ(1, hv_slot_alloc(t, 4));
-    ASSERT_EQ(2, hv_slot_alloc(t, 4));
-    ASSERT_EQ(3, hv_slot_alloc(t, 4));
-    ASSERT_EQ(-1, hv_slot_alloc(t, 4));               /* none free: refused */
-    for (int i = 0; i < 4; i++) ASSERT_EQ(1, t[i]);   /* and nothing changed */
-    hv_slot_free(t, 4, 1);
-    ASSERT_EQ(1, hv_slot_alloc(t, 4));                /* the lowest free one again */
-    ASSERT_EQ(-1, hv_slot_alloc(t, 0));               /* an empty table admits nothing */
-}
-
-UTEST(slots, free_is_bounded_and_idempotent)
-{
-    unsigned char t[4] = {1, 1, 0, 1};
-    hv_slot_free(t, 4, -1);                           /* out of range: nothing */
-    hv_slot_free(t, 4, 4);
-    hv_slot_free(t, 4, 2);                            /* already free: nothing */
-    ASSERT_EQ(1, t[0]); ASSERT_EQ(1, t[1]); ASSERT_EQ(0, t[2]); ASSERT_EQ(1, t[3]);
-    hv_slot_free(t, 4, 3);
-    hv_slot_free(t, 4, 3);                            /* twice: same as once */
-    ASSERT_EQ(0, t[3]);
-    ASSERT_EQ(2, hv_slot_alloc(t, 4));
-}
+/* Allocation is the slot ledger's (test_ledger_store.c); slots.c only
+ * decides when a holder ends its hold. */
 
 UTEST(admission, build_limits_host_first)
 {
@@ -587,27 +563,53 @@ UTEST(admission, build_limits_host_first)
     ASSERT_EQ(HV_ADMIT_HOST_LIMIT, hv_admit_build(32, 2, 32, 2));   /* both: the host's limit is reported */
 }
 
-UTEST(slots, release_waits_for_the_vmm)
+UTEST(slots, hold_ends_only_once_the_vmm_is_reaped)
 {
-    unsigned char t[4] = {1, 1, 0, 0};
     int s = 1;
-    ASSERT_EQ(0, hv_slot_release_at_finalize(t, 4, &s, 1, 0));   /* VMM alive: kept */
-    ASSERT_EQ(1, s); ASSERT_EQ(1, t[1]);
-    hv_slot_release_at_exit(t, 4, &s, 1);                       /* exit seen after finalize */
-    ASSERT_EQ(-1, s); ASSERT_EQ(0, t[1]);
-    hv_slot_release_at_exit(t, 4, &s, 1);                       /* nothing left to release */
-    ASSERT_EQ(0, t[1]);
+    ASSERT_EQ(0, hv_slot_release_at_finalize(&s, 1, 0));   /* VMM alive: kept */
+    ASSERT_EQ(1, s);
+    ASSERT_EQ(1, hv_slot_release_at_exit(&s, 1));          /* exit seen after finalize: end now */
+    ASSERT_EQ(-1, s);
+    ASSERT_EQ(0, hv_slot_release_at_exit(&s, 1));          /* ended already: nothing */
     s = 0;
-    ASSERT_EQ(1, hv_slot_release_at_finalize(t, 4, &s, 1, 1));   /* VMM gone: released */
-    ASSERT_EQ(-1, s); ASSERT_EQ(0, t[0]);
-    s = 2; t[2] = 1;
-    ASSERT_EQ(1, hv_slot_release_at_finalize(t, 4, &s, 0, 0));   /* never started: released */
-    ASSERT_EQ(0, t[2]);
+    ASSERT_EQ(1, hv_slot_release_at_finalize(&s, 1, 1));   /* VMM gone: end */
+    ASSERT_EQ(-1, s);
+    s = 2;
+    ASSERT_EQ(1, hv_slot_release_at_finalize(&s, 0, 0));   /* never started: end */
+    ASSERT_EQ(-1, s);
     s = -1;
-    ASSERT_EQ(1, hv_slot_release_at_finalize(t, 4, &s, 0, 0));   /* no slot: nothing to free */
-    s = 3; t[3] = 1;
-    hv_slot_release_at_exit(t, 4, &s, 0);                       /* not finalized yet: kept */
-    ASSERT_EQ(3, s); ASSERT_EQ(1, t[3]);
+    ASSERT_EQ(0, hv_slot_release_at_finalize(&s, 0, 0));   /* no hold: nothing */
+    s = 3;
+    ASSERT_EQ(0, hv_slot_release_at_exit(&s, 0));          /* not finalized yet: kept */
+    ASSERT_EQ(3, s);
+}
+
+/* The development evidence (priv_ledger.c, proposal §8): gone only when the
+ * recorded process is positively absent, or the pid is another process. */
+UTEST(ledger, pid_evidence)
+{
+    HvSlotRec r;
+    memset(&r, 0, sizeof r);
+    ASSERT_EQ(HV_EV_GONE, hv_ledger_pid_evidence(&r));          /* no process recorded */
+    pid_t p = fork();
+    ASSERT_GE(p, 0);
+    if (p == 0) {
+        pause();
+        _exit(0);
+    }
+    for (int i = 0; i < 100 && hv_proc_starttime(p) == 0; i++) usleep(10000);
+    r.has_process = 1;
+    r.pid = p;
+    r.starttime = hv_proc_starttime(p);
+    ASSERT_TRUE(r.starttime != 0);
+    EXPECT_EQ(HV_EV_ALIVE, hv_ledger_pid_evidence(&r));
+    HvSlotRec other = r;
+    other.starttime = r.starttime + 1;                           /* the pid, another process */
+    EXPECT_EQ(HV_EV_GONE, hv_ledger_pid_evidence(&other));
+    kill(p, SIGKILL);
+    int st;
+    waitpid(p, &st, 0);
+    EXPECT_EQ(HV_EV_GONE, hv_ledger_pid_evidence(&r));            /* reaped: ESRCH */
 }
 
 /* hv_check_trusted_path, with the test's own uid as the allowed owner. The

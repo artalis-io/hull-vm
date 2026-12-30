@@ -25,6 +25,9 @@ static struct {
 
 static void vm_table_init(int n);
 
+const HvConfig *hv_priv_config(void) { return P.c; }
+const HvBackend *hv_priv_backend(void) { return P.be; }
+
 void hv_priv_init(const HvConfig *c, const HvBackend *be)
 {
     P.c = c;

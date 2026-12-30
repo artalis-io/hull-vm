@@ -355,6 +355,11 @@ static int fc_meta_json(HvVm *vm, ShJsonWriter *w)
     return sh_json_write_object_end(w);
 }
 
+/* The slot ledger's evidence kind: the per-VM cgroup (§8). Its predicate
+ * comes with clone3(CLONE_INTO_CGROUP) and the vms/<generation> cgroups;
+ * until then a Firecracker slot is never released on evidence (fenced). */
+static HvLedgerEvidence fc_evidence_kind(const HvConfig *c) { return c->cgroup_vms[0] ? HV_LE_CGROUP : HV_LE_PID; }
+
 static const HvBackend FC = {
     .name = "firecracker",
     .hypervisor = "kvm",
@@ -369,6 +374,8 @@ static const HvBackend FC = {
     .kill = fc_kill,
     .cleanup = fc_cleanup,
     .reap_stale = fc_reap_stale,
+    .evidence_kind = fc_evidence_kind,
+    .evidence = NULL,
     .sweep = fc_sweep,
     .ready = fc_ready,
     .meta_json = fc_meta_json,

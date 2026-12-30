@@ -63,6 +63,26 @@ static int parse(void *ctx, int marker, const char *bytes, size_t len, uint64_t 
     return rc;
 }
 
+/* The batch path: the same per-item parse, so the same lies apply; and the
+ * batch can fail as a whole, or answer item i for item j. */
+static int batch_fail, batch_swap;
+static int parse_many(void *ctx, int n, const int *slots, const char *const *bytes, const size_t *lens,
+                      uint64_t base, HvLedgerAnswer *answers)
+{
+    if (batch_fail) return -1;
+    for (int i = 0; i < n; i++) {
+        memset(&answers[i], 0, sizeof answers[i]);
+        if (parse(ctx, 0, bytes[i], lens[i], base + (uint64_t)i, slots[i], &answers[i], sizeof answers[i]) != 0)
+            memset(&answers[i], 0, sizeof answers[i]);
+    }
+    if (batch_swap && n >= 2) {
+        HvLedgerAnswer t = answers[0];
+        answers[0] = answers[1];
+        answers[1] = t;
+    }
+    return 0;
+}
+
 static int digest(const void *b, size_t n, char out[65]) { return hv_sha256_buf(b, n, out); }
 
 static unsigned counter;
@@ -599,6 +619,54 @@ UTEST(store, transitions_keep_identity_and_generations)
     EXPECT_EQ(0, hv_ledger_ambiguous(&L));
     EXPECT_EQ((int)HV_LS_FENCED, (int)(L.slot[0].rec.state));
     hv_ledger_close(&L);
+    rm();
+}
+
+static int open_batch(HvLedger *L, HvLedgerOpen o)
+{
+    HvLedgerEnv e = env();
+    e.parse_many = parse_many;
+    char why[200] = "";
+    return hv_ledger_open(L, &o, &e, why, sizeof why);
+}
+
+UTEST(store, batch_reads_and_refuses_like_single)
+{
+    mk();
+    HvLedger L;
+    ASSERT_EQ(0, open_l(&L, opts(4, 1)));
+    hv_ledger_close(&L);
+    batch_fail = batch_swap = 0;
+    calls = 0;
+    ASSERT_EQ(0, open_batch(&L, opts(4, 1)));
+    EXPECT_EQ(0, hv_ledger_ambiguous(&L));
+    EXPECT_EQ(4, hv_ledger_used(&L));
+    hv_ledger_close(&L);
+    /* One lying item: only that slot is unreadable. */
+    lie = OTHER_STATE;
+    lie_slot = 2;
+    ASSERT_EQ(0, open_batch(&L, opts(4, 1)));
+    EXPECT_EQ(0, L.slot[2].known);
+    EXPECT_EQ(1, hv_ledger_ambiguous(&L));
+    hv_ledger_close(&L);
+    lie = HONEST;
+    lie_slot = -1;
+    /* Answers swapped between items: bound to another request and slot. */
+    batch_swap = 1;
+    ASSERT_EQ(0, open_batch(&L, opts(4, 1)));
+    EXPECT_EQ(0, L.slot[0].known);
+    EXPECT_EQ(0, L.slot[1].known);
+    EXPECT_EQ(1, L.slot[2].known);
+    hv_ledger_close(&L);
+    batch_swap = 0;
+    /* The batch fails: every slot unreadable, all still counted. */
+    batch_fail = 1;
+    ASSERT_EQ(0, open_batch(&L, opts(4, 1)));
+    EXPECT_EQ(4, hv_ledger_ambiguous(&L));
+    EXPECT_EQ(4, hv_ledger_used(&L));
+    EXPECT_EQ(-1, hv_ledger_pick(&L));
+    hv_ledger_close(&L);
+    batch_fail = 0;
     rm();
 }
 
