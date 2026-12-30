@@ -16,6 +16,11 @@
 #                libc.a the guest init is built with: libc6-dev from
 #                guest/images/debs.lock, fetched into DIR and checked against
 #                its SHA-256 there.
+# Each build also runs builtins/props.c: the properties the proofs need from
+# CBMC's own strlen, strchr, strcmp, strncmp, memcpy and memset models
+# (builtins/cbmc.sh proves them of the models), here tested of glibc over
+# every input in a small alphabet; and the plain build checks that
+# builtins/mutants.c, wrong versions of those functions, break them.
 # Then, if mkfs.ext4 is installed (no root needed), checks the ext4
 # superblock layout drive-label's pread stub assumes on real images.
 # Any mismatch fails the script.
@@ -44,13 +49,20 @@ echo "== environment"
 echo "tree:   $(git -C "$repo" rev-parse HEAD 2>/dev/null || echo unknown)$(git -C "$repo" status --porcelain -- formal/models 2>/dev/null | grep -q . && echo ' (formal/models modified)' || true)"
 echo "kernel: $(uname -srm)"
 echo "cc:     $($CC --version | head -n 1)"
-for f in libc_models.h libc_models.c difftest.c; do
+for f in libc_models.h libc_models.c difftest.c builtins/props.c builtins/mutants.c; do
     echo "sha256: $( (sha256sum "$here/$f" 2>/dev/null || shasum -a 256 "$here/$f") | cut -d' ' -f1)  formal/models/$f"
 done
 
 echo "== build: plain (as the CBMC harnesses see the code)"
 # shellcheck disable=SC2086
 $CC $WARN -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -o "$out/difftest-plain" "$here/difftest.c"
+# shellcheck disable=SC2086
+$CC $WARN -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -DPROPS_NATIVE -o "$out/props-plain" "$here/builtins/props.c"
+for m in STRCMP STRNCMP STRCHR MEMCPY MEMSET; do
+    # shellcheck disable=SC2086
+    $CC $WARN -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -DPROPS_NATIVE -DBAD_$m -I "$here/builtins" \
+        -o "$out/mutant-$m" "$here/builtins/mutants.c"
+done
 
 if [ "$(uname -s)" != Linux ] || ! ldd --version 2>&1 | grep -qi 'glibc\|gnu libc'; then
     echo "not Linux with glibc: built only. The authoritative run is on glibc 2.39 (formal/README.md)."
@@ -66,11 +78,23 @@ run() {
     "$@" || status=1
 }
 run plain "$out/difftest-plain" "$@"
+run "plain: builtins/props.c" "$out/props-plain"
+for m in STRCMP STRNCMP STRCHR MEMCPY MEMSET; do
+    echo "== run: plain: builtins/mutants.c BAD_$m (must break a property)"
+    if "$out/mutant-$m" >"$out/mutant.log" 2>&1; then
+        echo "FAIL: BAD_$m breaks no property"
+        status=1
+    else
+        grep -v 'failures 0$' "$out/mutant.log" | grep -v '^FAIL ' || true
+    fi
+done
 
 echo "== build: guest-flags (static PIE, _FORTIFY_SOURCE=3, the host's libc.a)"
 # shellcheck disable=SC2086
-if $CC $WARN $GUEST -o "$out/difftest-guest-flags" "$here/difftest.c"; then
+if $CC $WARN $GUEST -o "$out/difftest-guest-flags" "$here/difftest.c" &&
+    $CC $WARN $GUEST -DPROPS_NATIVE -o "$out/props-guest-flags" "$here/builtins/props.c"; then
     run guest-flags "$out/difftest-guest-flags" "$@"
+    run "guest-flags: builtins/props.c" "$out/props-guest-flags"
 else
     echo "FAIL: no static libc (libc6-dev)"
     status=1
@@ -112,8 +136,15 @@ if [ -n "$guest_libc" ]; then
         -isystem "/usr/include/$(uname -m)-linux-gnu" -isystem /usr/include \
         -B"$lib/" -L"$lib" -Wl,--trace -o "$out/difftest-guest-libc" "$here/difftest.c" >"$out/trace"
     grep -q "^$lib/libc.a" "$out/trace" || { echo "FAIL: not linked against $lib/libc.a"; exit 1; }
+    # shellcheck disable=SC2086
+    $CC $WARN $GUEST -DPROPS_NATIVE -nostdinc -isystem "$($CC -print-file-name=include)" \
+        -isystem "$inc/$(uname -m)-linux-gnu" -isystem "$inc" \
+        -isystem "/usr/include/$(uname -m)-linux-gnu" -isystem /usr/include \
+        -B"$lib/" -L"$lib" -Wl,--trace -o "$out/props-guest-libc" "$here/builtins/props.c" >"$out/trace"
+    grep -q "^$lib/libc.a" "$out/trace" || { echo "FAIL: props not linked against $lib/libc.a"; exit 1; }
     echo "linked: $lib/libc.a"
     run guest-libc "$out/difftest-guest-libc" "$@"
+    run "guest-libc: builtins/props.c" "$out/props-guest-libc"
 fi
 
 if command -v mkfs.ext4 >/dev/null 2>&1 || [ -x /sbin/mkfs.ext4 ]; then
