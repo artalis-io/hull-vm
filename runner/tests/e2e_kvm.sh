@@ -55,7 +55,11 @@
 #   - CLI=<hull-vm binary>, HULL=<pinned hull>, SAMPLE=<repo>/sample;
 #   - outbound HTTPS to example.com and proof.ovh.net (the brokered origins);
 #   - optional: docker (caller identity checks as other uids),
-#     RESTART=1 with `sudo -n systemctl restart hull-vm-runner` allowed;
+#     RESTART=1 with `sudo -n systemctl restart hull-vm-runner` allowed: runs
+#     end and no grant survives; for jobs, an input does not survive a restart
+#     but its operation does (lookup and retry say cleaned_up), a re-staged
+#     input runs a job, a running job is ended, one active job per user, and
+#     a second restart changes none of it;
 #     CRASH=1: SIGKILL the runner with a run live (`sudo -n systemctl kill
 #     --kill-whom=main --signal=SIGKILL hull-vm-runner` if allowed, otherwise the
 #     script asks the operator to run it and waits CRASH_WAIT seconds, default 600);
@@ -668,6 +672,69 @@ if [ -n "${RESTART:-}" ]; then
     [ "$(vmm_count)" = 0 ] && ok "VMM gone after restart" || bad "VMM after restart"
     curl -s --max-time 2 "$U6" >/dev/null && bad "loopback after restart" || ok "loopback gone after restart"
     hv status "$R6" | grep -qE 'run_ended|^grants' && ! hv status "$R6" | grep -q ' active ' && ok "no grant active after restart" || bad "grants after restart"
+
+    # Jobs across a restart (hull-vm-jobs/1), as they behave today: an input
+    # does not survive a restart, the operation that staged it does; a job
+    # running is ended by the shutdown; one active job per user.
+    sec "runner restart: jobs: inputs end, operation identity stays, a running job is ended ($VMM)"
+    RL='{"wall_ms":300000}'
+    rbody() { jq -nc --arg p "$W/jfx" --arg op "$1" --argjson l "$RL" \
+        '{protocol:"hull-vm-jobs/1",op:$op,path:$p,profile:"hull-build-test-v1",limits:$l,mandatory:["wall_ms"]}'; }
+    ROP="kvm-rs-input-$QOP"; RJOP="kvm-rs-job-$QOP"
+    RIN=$(japix -d "$(rbody "$ROP")" http://x/v1/inputs | jq -r '.input // empty')
+    [ -n "$RIN" ] && ok "restart: input staged ($RIN)" || bad "restart: input"
+    RJ=$(japix -d "$(jreq "$RJOP" "$RIN" build "$RL")" http://x/v1/jobs | jq -r '.job // empty')
+    s=""; for _ in $(seq 240); do
+        s=$(japix "http://x/v1/jobs/$RJ" | jq -r .state); [ "$s" = running ] && [ "$(vmm_count)" -gt 0 ] && break; sleep 0.5
+    done
+    [ "$s" = running ] && [ "$(vmm_count)" -gt 0 ] && ok "restart: a job running in its guest ($RJ)" || bad "restart: job not running" "$s"
+    r=$(japix -d "$(jreq "kvm-rs-second-$QOP" "$RIN" test "$RL")" http://x/v1/jobs)
+    [ "$(echo "$r" | jq -r .reason)" = over_quota ] && [ "$(vmm_count)" = 1 ] \
+        && ok "restart: a second active job for the user: over_quota, no second VMM" || bad "restart: active-job ceiling" "$r"
+    runner_restart
+    # A graceful stop ends it as runner_shutdown; a service manager that kills
+    # the runner instead leaves it to recovery: runner_restarted. Either is
+    # aborted, never a result.
+    jwait "$RJ"
+    rr=$(jq -r .reason "$W/job.json")
+    [ "$(jq -r .state "$W/job.json")" = aborted ] && { [ "$rr" = runner_shutdown ] || [ "$rr" = runner_restarted ]; } \
+        && ok "restart: the running job ended: aborted ($rr)" || bad "restart: running job" "$(cat "$W/job.json")"
+    [ "$(vmm_count)" = 0 ] && [ ! -e "$(vm_root "$RJ")" ] && ok "restart: no VMM, the job's VM root removed" || bad "restart: VMM or VM root left"
+    r=$(japix "http://x/v1/operations/$ROP")
+    [ "$(echo "$r" | jq -r .state)" = "done" ] && [ "$(echo "$r" | jq -r .receipt.input)" = "$RIN" ] \
+        && [ "$(echo "$r" | jq -r .cleaned_up)" = true ] && [ "$(echo "$r" | jq -r .cleanup.reason)" = runner_restarted ] \
+        && ok "restart: lookup: the input's operation is done, cleaned_up (runner_restarted)" || bad "restart: lookup" "$r"
+    r=$(japix -d "$(rbody "$ROP")" http://x/v1/inputs)
+    [ "$(echo "$r" | jq -r .input)" = "$RIN" ] && [ "$(echo "$r" | jq -r .ok)" = true ] \
+        && [ "$(echo "$r" | jq -r .cleaned_up)" = true ] && [ "$(echo "$r" | jq -r .cleanup.reason)" = runner_restarted ] \
+        && ok "restart: a retry with the original op: the original receipt, cleaned_up true" || bad "restart: retry" "$r"
+    r=$(japix -d "$(jreq "kvm-rs-gone-$QOP" "$RIN" test "$RL")" http://x/v1/jobs)
+    [ "$(echo "$r" | jq -r .reason)" = not_found ] && [ "$(vmm_count)" = 0 ] \
+        && ok "restart: a job on the cleaned-up input: not_found, no VMM" || bad "restart: job on gone input" "$r"
+    ROP2="kvm-rs-restage-$QOP"
+    r=$(japix -d "$(rbody "$ROP2")" http://x/v1/inputs); RIN2=$(echo "$r" | jq -r '.input // empty')
+    [ -n "$RIN2" ] && [ "$RIN2" != "$RIN" ] && [ "$(echo "$r" | jq -r .cleaned_up)" = false ] \
+        && ok "restart: staged again under a fresh op: a new input ($RIN2)" || bad "restart: re-stage" "$r"
+    RJ2=$(japix -d "$(jreq "kvm-rs-job2-$QOP" "$RIN2" test "$RL")" http://x/v1/jobs | jq -r '.job // empty')
+    jwait "$RJ2"
+    [ "$(jq -r .state "$W/job.json")" = exited ] && [ "$(jq -r .exit_code "$W/job.json")" = 0 ] \
+        && ok "restart: a job on the new input exited 0 ($RJ2)" || bad "restart: job after restart" "$(cat "$W/job.json")"
+    # Again: identities and outcomes are the same after a second restart.
+    runner_restart
+    r=$(japix "http://x/v1/operations/$ROP")
+    [ "$(echo "$r" | jq -r .receipt.input)" = "$RIN" ] && [ "$(echo "$r" | jq -r .cleanup.reason)" = runner_restarted ] \
+        && ok "restart (again): the first input's operation unchanged" || bad "restart (again): first op" "$r"
+    r=$(japix "http://x/v1/operations/$ROP2")
+    [ "$(echo "$r" | jq -r .receipt.input)" = "$RIN2" ] && [ "$(echo "$r" | jq -r .cleaned_up)" = true ] \
+        && [ "$(echo "$r" | jq -r .cleanup.reason)" = runner_restarted ] \
+        && ok "restart (again): the re-staged input's operation: cleaned_up (runner_restarted)" || bad "restart (again): second op" "$r"
+    r=$(japix "http://x/v1/operations/$RJOP")
+    [ "$(echo "$r" | jq -r .state)" = "done" ] && [ "$(echo "$r" | jq -r .job)" = "$RJ" ] \
+        && ok "restart (again): the job's operation still names its job" || bad "restart (again): job op" "$r"
+    a=$(japix "http://x/v1/jobs/$RJ" | jq -r '[.state, .reason] | join(" ")')
+    b=$(japix "http://x/v1/jobs/$RJ2" | jq -r '[.state, (.exit_code | tostring)] | join(" ")')
+    [ "$a" = "aborted $rr" ] && [ "$b" = "exited 0" ] && [ "$(vmm_count)" = 0 ] \
+        && ok "restart (again): both jobs' outcomes unchanged, no VMM" || bad "restart (again): outcomes" "$a / $b"
 fi
 
 # Qualification drop-ins (runner/tests/qual-dropin.sh, installed root-owned by the
