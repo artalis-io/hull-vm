@@ -8,7 +8,7 @@ The layout is the same as in the sibling projects. There is one directory per ar
 
 | File | What it is |
 |---|---|
-| `harness.c` | Includes the production `.c` file **unchanged**. One entry function per check. The header comment states each property, every stub's contract and the bounds. |
+| `harness.c` | Includes the production `.c` file **unchanged**. One entry function per check. The header comment states each property, every stub's contract and the bounds. The libc models come from the shared library in `models/` ("Assumptions: models"). |
 | `checks.json` | CBMC flags, the checks (entry, string length `length`, optional `unwind`, `flags`) and **mutants**: one-line edits to a copy of the sources, each of which must make its named check fail. A check that no mutant fails proves less than it seems to. |
 | `source-map.json` | The reviewed SHA-256 of each source file the area stands for, which includes every repository file the harness is built from (headers too), and the list of review entries that accepted those pins. Any change to those files fails CI and the run until someone reconciles the harness and runs `tools/formal_pins.py review` ("Pins" below). |
 
@@ -86,6 +86,9 @@ a Linux x86-64 build. A run is manual, and its record names:
 Records are kept apart from CI results in `docs/qualification.md`, and are only valid for the
 tree they name.
 
+CI does run the libc models' differential test against glibc 2.39 (the `libc-models` job,
+`formal/models/difftest.sh`; "Assumptions: models"). It takes seconds and runs no proof.
+
 ## Pins
 
 CI runs `tools/formal_pins.py check` (the `formal-pins` job). It runs no proof and takes under a
@@ -109,7 +112,9 @@ Nothing refreshes pins automatically. After a pinned source changes:
 Every repository file a harness is built from is pinned: sources and headers, quoted or
 `<angled>`, vendored ones (Keel's and Hull's headers) included. This is the cost of failing closed:
 most runner work touches `hv.h`, and each such change needs a recorded review of the areas that
-include it. The closure ignores the preprocessor, so it over-approximates: a header included only
+include it. The shared libc models (`formal/models/`, included by a relative path) are pinned in
+every area that includes them, so a model change needs each of those areas reviewed and proved
+again. The closure ignores the preprocessor, so it over-approximates: a header included only
 under an `#if` that the proof build does not take is still pinned. System headers (libc, and
 CBMC's own library models) are outside the pins. The pinned CBMC (`tools.json`) stands for them.
 
@@ -131,24 +136,93 @@ HV_CBMC=~/formal-tools/cbmc/usr/bin/cbmc make -C runner formal-check
 The pinned build is for Linux x86-64. The report goes to `runner/build/<platform>/formal/report.json`,
 with one log per CBMC command.
 
-## Assumptions: stubs
+## Assumptions: models
 
-Every stub is an assumption. A wrong stub proves the wrong thing. The harness header states each
-stub's contract, and these are all of them:
+Every stub is an assumption. A wrong stub proves the wrong thing. **Each area's guarantees are
+therefore conditional on the fidelity of its models:** a result holds within its bound, and
+only as far as the models below match what the production code really calls (the guest's
+glibc 2.39, Hull's library, the kernel) on the inputs involved. A proof does not check its
+models. The differential test below checks the libc models against glibc, but over bounded
+inputs, so it raises confidence and is not a proof of equivalence.
 
-| Area | Stub | Contract | Why not CBMC's own |
+| Area | Hand-written models | CBMC's own library models it also relies on |
+|---|---|---|
+| `guest-args` | `strtol` (`__isoc23_strtol`), `strtok`, `snprintf` `"%s"` | `strchr`, `strcmp`, `strncmp`, `strlen` |
+| `drive-label` | `snprintf` text plus `%s`, `strncmp`; the filesystem (`opendir`, `readdir`, `closedir`, `open`, `pread`, `close`) | `memcpy`, `strcmp` |
+| `admission` | `hv_err_set` | none |
+| `parse-worker` | `sh_json_type`, `sh_json_write_kv_string`, `sh_json_write_kv_null` | none |
+| `slots` | none | none |
+
+A function with no model at all fails its check, because CBMC reports `no-body`. So a missing
+model cannot pass unnoticed. CBMC 6.11.0's own `snprintf` is unconstrained (its output and
+return value are arbitrary), and it has no `strtok_r` at all. A proof that needs either uses the
+models here, not CBMC's.
+
+### The shared libc models (`formal/models/`)
+
+The libc models live in one library, `libc_models.c`. A harness selects the ones it uses
+(`HVM_MODEL_*`, see `libc_models.h`) and includes the library after the production file. Only
+the selected models are compiled. `source-map.json` pins the library in each area that includes
+it, so a change to a model needs that area reviewed and proved again. Each model asserts the
+subset it supports. A call outside that subset fails the check; it does not prove something
+about a function glibc does not have.
+
+| Model | Contract and preconditions | Semantics | Unsupported (what happens) | Properties that depend on it |
+|---|---|---|---|---|
+| `HVM_MODEL_STRTOL10`, as `__isoc23_strtol` (glibc 2.38 and later name `strtol` so under `_GNU_SOURCE`, and CBMC does not model it) | `s` is a string. `end` may be NULL. Base 10. | C locale: leading `isspace` (`' '`, `'\t'`–`'\r'`), one optional sign, decimal digits. With no digits: 0, `*end = s`, `errno` unchanged. On overflow: `LONG_MAX` or `LONG_MIN`, `errno = ERANGE`, `*end` after the last digit. Otherwise the value, `*end` after the last digit, `errno` unchanged. | Any base but 10 (asserted). Locales other than C (the init never calls `setlocale`). A glibc older than 2.38 calls `strtol`, which this model does not replace. | `guest-args`: all of `check_num`; the domain of every numeric key (`check_key_port`, `_ingress`, `_egress`, `_control`, `_input`, `_test_exit_s`, `check_parse_cmdline_bytes`); the values in `check_parse_cmdline_values` (port 7, input 1, `x9` refused). Mutants `num-no-end-check`, `num-no-lower-bound`, `port-lower-bound`, `input-range`. |
+| `HVM_MODEL_STRTOK` | The first call passes a string. | glibc's: `strtok` is `strtok_r` on a hidden saveptr. Skips leading delimiters, ends the token at the next one (writing a NUL), and continues after it. Once the string is used up, the state is its terminating NUL, so every later call returns NULL. | `strtok(NULL, d)` before any `strtok(s, d)` (asserted; glibc dereferences NULL). | `guest-args`: every `parse_cmdline` check (`check_parse_cmdline_bytes`, the eight `check_key_*`, `check_parse_cmdline_values`): which tokens are seen, and the scan's memory safety. Mutant `port-ignored`. |
+| `HVM_MODEL_STRTOK_R` (for `hvj_parse`, F3; no harness uses it yet) | The first call passes a string. | glibc 2.39's `strtok_r`, saveptr included: a non-NULL `s` ignores `*save`. With no token left, `*save` is the terminating NUL and the result NULL. After a token, `*save` is the byte after its NUL, or the terminating NUL at the end of the string. | `strtok_r(NULL, d, save)` with `*save == NULL` (asserted; glibc dereferences NULL). | None yet. |
+| `HVM_MODEL_SNPRINTF_S` | The format is `"%s"`. The argument is a string. `size` is at most the destination's writable room (asserted: `__CPROVER_w_ok`). | Copies at most `size - 1` bytes and terminates. With `size` 0, `dst` is not touched and may be NULL. Returns the string's length. | Any other format (asserted). A NULL argument: the model faults, and glibc prints `(null)` (C leaves it undefined). Outputs longer than `INT_MAX` bytes (not tested; the init's strings are at most 4095 bytes). | `guest-args`: `g_mode` NUL-terminated within its 16 bytes (`check_key_mode` and every `domains()`), and `mode=build` taken (`check_parse_cmdline_values`). |
+| `HVM_MODEL_SNPRINTF_LIT_S` | The format is literal text and exactly one `%s`. The argument is a string. `size` is at most the destination's writable room (asserted). | Writes at most `size - 1` bytes of the output and terminates. With `size` 0, nothing is written. Returns the full output length. | Any other conversion, `%%`, no `%s`, or two (asserted). A NULL argument, and outputs longer than `INT_MAX` bytes, as above. | `drive-label`: `dev` is exactly `/dev/<name>` (`check_find_label_1`); the bounds of `p` and `dev`. |
+| `HVM_MODEL_STRNCMP` (CBMC 6.11.0's own gives an impossible result here, see below) | `a` and `b` are readable up to `n` bytes or their first NUL. | Compares at most `n` bytes as `unsigned char` and stops after the first NUL. Returns -1, 0 or 1. glibc returns other values with the same sign, which is all the C standard gives. | None. | `drive-label`: `.*`, `loop*` and `ram*` are skipped (`check_find_label_1`). Mutant `label-no-skip-loop`. |
+
+**Fortification.** The guest init is built with `-D_FORTIFY_SOURCE=3`, so its `snprintf` is
+glibc's `__snprintf_chk`. That aborts when `size` exceeds the destination's known size, which
+is the condition the snprintf models assert. `tools/formal.py` builds with
+`-D_FORTIFY_SOURCE=0`, so the proofs see plain `snprintf`. The differential test runs both
+ways.
+
+**Validation: the differential test** (`formal/models/difftest.c`, run by
+`formal/models/difftest.sh`, and in CI as the `libc-models` job on ubuntu-24.04, glibc 2.39).
+Each model is compiled as ordinary C under its own name (`HVM_RENAME`) and called beside the real
+function, on the same input in separate buffers. The test compares return values, every output
+byte (with canary bytes after each buffer), terminators, `*end` and saveptr positions (for
+`strtok`, the model's state against `strtok_r`'s saveptr), and `errno`. Before each call, `errno`
+is set to a sentinel, so an `errno` the call should leave alone is checked too. It runs three
+builds:
+- **plain:** dynamic and unfortified, as CBMC sees the code;
+- **guest flags:** static PIE with `_FORTIFY_SOURCE=3`, as the guest init is built;
+- **guest libc:** the same flags, linked against the exact `libc.a` the guest init is built
+  with (`libc6-dev` from `guest/images/debs.lock`, SHA-256 checked).
+
+| Model | Exhaustive | Boundary and adversarial | Rejected (the model must abort) |
 |---|---|---|---|
-| `parse-worker` | `sh_json_type` | `v->type`; NULL gives `SH_JSON_NULL` | libhull's accessor, outside the area |
-| `parse-worker` | `sh_json_write_kv_string`, `_null` | record the write, nothing else | the JSON writer is outside the area |
-| `guest-args` | `strtol` (glibc's `__isoc23_strtol`) | C standard, base 10 (asserted): leading space, one sign, digits; `ERANGE` with `LONG_MAX`/`LONG_MIN` on overflow; `*end` is the first byte not used, or `s` when there are no digits | glibc renames `strtol` under `_GNU_SOURCE`; CBMC has no model of the new name |
-| `guest-args` | `strtok` | C standard: skip leading delimiters, end the token with a NUL, remember the rest | CBMC's model makes the formula too large |
-| `guest-args` | `snprintf` | the format `"%s"` only (asserted): at most size − 1 bytes, always terminated | CBMC's `vsnprintf` model makes the formula too large |
-| `drive-label` | `opendir`, `readdir`, `closedir`, `open`, `pread`, `close` | the devices the check describes (`pread` at offset 1024 for 136 bytes, asserted); `close` and `closedir` counted | the filesystem |
-| `drive-label` | `snprintf` | literal text plus exactly one `%s` (asserted): at most size − 1 bytes, always terminated | as above |
-| `drive-label` | `strncmp` | C standard | CBMC 6.11.0's gives wrong results there (see below) |
+| `strtol` | Every string of 0–2 bytes over all 255 non-NUL bytes. Every string of up to 7 bytes over `" \t\r+-0179a"`. 11,176,392 inputs. | `LONG_MAX`, `LONG_MIN` and their neighbours, `INT_MAX`/`INT_MIN` ± 1, 65535/65536, 3600/3601, 20-digit and longer values, runs of up to 40 digits, leading zeros, all crossed with whitespace and sign prefixes (`"--"`, `"+-"`, `"\xa0"`, …) and suffixes; signs alone, empty strings, `0x10`, `1e3`, non-ASCII digits, 4 KiB of leading whitespace; `end` NULL | Bases 0, 1, 2, 8, 9, 11, 16, 36, 37, -1 |
+| `strtok`, `strtok_r` | Every string of up to 8 bytes over `"ab \n\t"`, with each of 8 delimiter sets (the init's `" \n"`, `""`, `" "`, `"\n"`, `"a"`, `" \n\t"`, `"ab"`, `"\x80\xff"`). Every 0–2-byte string with `" \n"` and `"\x80\xff"`. Every string of up to 4 bytes over `"a \n"` with every pair of delimiter sets alternating between calls. 4,044,554 sequences, each continued twice past the end. | 4094–4096-byte lines of delimiters only, no delimiters, alternations and a token at either end; delimiters only, leading and trailing delimiters, high bytes; a non-NULL `s` with a stale `*save` | `strtok(NULL, d)` with no earlier string; `strtok_r(NULL, d, &save)` with `save` NULL. glibc's `strtok_r` faults there (SIGSEGV), as the test also shows. |
+| `snprintf "%s"` | Every 0–2-byte string × sizes 0–4. Every string of up to 6 bytes over `"a%\n\x80\xff"` × sizes 0–8. 502,184 calls. | Sizes 1–3, 15–17, 32–34, 299–301 and 4095–4097, each with lengths 0, 1, size − 1, size and size + 1; size 0 with a NULL destination; sizes `INT_MAX`, `INT_MAX + 1` and `SIZE_MAX / 2` (unfortified build); `%` and `%n` in the argument | 13 other formats; a NULL argument; a size past the end of the address space |
+| `snprintf text%stext` | Every format `<pre>%s<post>`, with pre and post each up to 3 bytes over `"a/ "`, × every argument of up to 3 bytes over `"ab"` × sizes 0–10. 264,000 calls. | `"/dev/%s"` and `"%s"` into 300 bytes with outputs of 290–305 bytes; 4 KiB literal prefixes; size 0 with a NULL destination; `%s`, `%d%n` and `%%` in the argument | 12 other formats (`""`, `"lo"`, `"%%"`, `"%s%s"`, `"a%"`, `"%%s"`, …); a NULL argument; a size past the end of the address space |
+| `strncmp` | Every pair of 4-byte arrays (then a NUL) over `{0, 'a', 'b', 0x80, 0xff}` × n 0–6: 2,734,375 comparisons, by sign. | Device names (`loop`, `loop0`, `ram`, `ra`, `.`, …) against each other with n 0, 1, 3, 4, len − 1, len, len + 1, `INT_MAX + 1` and `SIZE_MAX`; 15–4095-byte equal strings and strings differing in the last byte | Not applicable (no subset) |
 
-A function with no model at all fails its check, because CBMC reports `no-body`. So a missing stub
-cannot pass unnoticed.
+Each model also gets 200,000 seeded random inputs of any bytes (seed `0x68756c6c2d766d31`;
+`--seed` and `--random` change them, and both are printed). Results are recorded in
+`docs/qualification.md`. A mismatch is a finding: either the model is fixed and its areas are
+proved again, or the difference is put in the contract above.
+
+### The other models (per harness)
+
+These are not libc semantics, so the differential test does not cover them. They are validated
+by review against the real code, as stated.
+
+| Area | Model | Contract | Unsupported | Properties that depend on it | Validation |
+|---|---|---|---|---|---|
+| `drive-label` | `opendir`, `readdir`, `closedir` | `/sys/block` opens or fails (any). It lists 0 or 1 entries (`check_find_label_0`, `_1`), each with any name of 4 bytes, then NULL. `closedir` is counted. | Two or more entries (checked only up to 1; see "Known tool issues"); `readdir` errors; names longer than 4 bytes. | Everything in the area | Review. The KVM suite boots with real devices, and `DUP_LABEL=1` covers two devices. |
+| `drive-label` | `open`, `pread`, `close` | `open` succeeds or fails for each device. `pread` must be at offset 1024 for 136 bytes (asserted). It returns -1, a short count or 136, with the device's magic at bytes 56–57 and its volume name at 120–135. `close` is counted. | Other offsets or sizes (asserted) | Everything in the area | The superblock layout is checked on real images. `difftest.sh` runs `mkfs.ext4 -L` with the labels `data`, `pkg`, empty and 16 bytes, and reads them the way `find_label` does. |
+| `admission` | `hv_err_set` | Records the code, the reason, the first variadic argument (the limit's name, which both formats print first) and the number of calls, and sets `e->code`. | The detail text (`util.c` formats it; not claimed) | `check_admit_limits`: refusal code, reason, the named limit and "set exactly once" | Review against `runner/src/util.c` `hv_err_set`. |
+| `parse-worker` | `sh_json_type` | `v->type`, and `SH_JSON_NULL` for NULL | None | `names_ok`, `count_nodes` and `kv_scalar` (every check) | Review against `sh_json.h`, which documents the same contract. |
+| `parse-worker` | `sh_json_write_kv_string`, `_null` | Records the call and the string written; returns 0 | The JSON writer's output and errors (outside the area) | `check_kv_scalar` | Review. The writer is Hull's and is outside the area. |
+
+Lifecycle assumptions (`manager.c`, `jobs.c`) are not models of a function. They are stated
+under "Lifecycle assumptions" above.
 
 ## Known tool issues
 
