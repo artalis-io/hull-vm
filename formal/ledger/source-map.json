@@ -1,0 +1,15 @@
+{
+  "scope": "formal/ledger/model.c: the abstract slot-ledger protocol model (docs/proposals/2026-12-30-slot-ledger.md section 11). A protocol proof: it is not production code, and proves nothing about ledger.c, filesystem durability or platform services.",
+  "files": {
+    "formal/ledger/model.c": "8d4fa0deed4235945e1973dec0ba3c3c918795d5095c6440ff203e3c2fd97937"
+  },
+  "reviews": [
+    {
+      "date": "2026-12-30",
+      "files": {
+        "formal/ledger/model.c": "8d4fa0deed4235945e1973dec0ba3c3c918795d5095c6440ff203e3c2fd97937"
+      },
+      "note": "first review: formal/ledger/model.c (the protocol model) and formal/ledger/harness.c, against docs/proposals/2026-12-30-slot-ledger.md at 70237e0"
+    }
+  ]
+}

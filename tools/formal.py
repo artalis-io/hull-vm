@@ -17,8 +17,9 @@ For each area:
 2. CBMC ("cbmc" in checks.json) checks each entry of the area's harness, which
    includes the production C file unchanged: every property must hold and
    every loop be fully unwound (--unwinding-assertions).
-3. Each CBMC mutant edits one line of a copy of the sources, and must make its
-   named check fail: the check depends on that line.
+3. Each CBMC mutant edits one line of a copy of the sources (the production
+   tree and the area's own directory), and must make its named check fail:
+   the check depends on that line.
 4. A check with "expect": "reachable" is a witness: CBMC must refute exactly
    its one witness assertion (and nothing else), showing that the scenario it
    describes is reached within the bound.
@@ -120,7 +121,9 @@ def cbmc_build(area, cfg, src_root, output, record, tag, length):
     for i in INCLUDES:
         includes += ['-I', src_root / i]
     tag = '%s-%d' % (tag, length)
-    units = [(FORMAL / area / c['harness'], ['-DHV_CBMC_LEN=%d' % length])]
+    # The area's own files come from the same tree: a mutant may edit a model
+    # kept beside the harness (formal/ledger/model.c).
+    units = [(src_root / 'formal' / area / c['harness'], ['-DHV_CBMC_LEN=%d' % length])]
     units += [(src_root / f, flags) for f, flags in c.get('sources', {}).items()]
     objects = []
     for i, (source, flags) in enumerate(units):
@@ -185,6 +188,7 @@ def check_cbmc(area, cfg, output, record):
         d = output / ('cbmc-mutant-' + m['name'])
         for i in INCLUDES:
             shutil.copytree(ROOT / i, d / i)
+        shutil.copytree(FORMAL / area, d / 'formal' / area)
         target = d / m['file']
         source = target.read_text(encoding='utf-8')
         if source.count(m['from']) != 1:
