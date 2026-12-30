@@ -39,14 +39,17 @@
  *                        short count, or n, having written the device's magic
  *                        (offsets 56-57) and volume name (120-135).
  *   close(fd)            counted; returns 0.
- *   snprintf             the C standard's snprintf for a format made of
- *                        literal text and one "%s" (asserted): copies at most
+ *   snprintf             HVM_MODEL_SNPRINTF_LIT_S (formal/models), the C
+ *                        standard's snprintf for a format made of literal
+ *                        text and one "%s" (asserted): copies at most
  *                        size - 1 bytes and always terminates (size > 0).
  *                        CBMC's vsnprintf model makes the formula too large.
- *   strncmp              the C standard's strncmp (below). With CBMC
- *                        6.11.0's own, the check reports strncmp("", "loop",
- *                        4) == 0, which cannot happen, and --no-simplify
- *                        aborts on an internal invariant.
+ *   strncmp              HVM_MODEL_STRNCMP (formal/models), the C standard's
+ *                        strncmp. With CBMC 6.11.0's own, the check reports
+ *                        strncmp("", "loop", 4) == 0, which cannot happen,
+ *                        and --no-simplify aborts on an internal invariant.
+ *   The libc models are inventoried, and validated against glibc, in
+ *   formal/README.md ("Assumptions: models").
  * Bounds: DEVS devices, names of HV_CBMC_LEN bytes (checks.json "length").
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
@@ -128,40 +131,10 @@ int close(int fd)
     return 0;
 }
 
-int snprintf(char *dst, size_t size, const char *fmt, ...)
-{
-    va_list ap;
-    va_start(ap, fmt);
-    const char *arg = va_arg(ap, const char *);
-    va_end(ap);
-    size_t n = 0;
-    int seen = 0;
-    for (const char *f = fmt; *f; f++) {
-        if (*f == '%') {
-            assert(f[1] == 's' && !seen);   /* one %s, nothing else */
-            seen = 1;
-            f++;
-            for (const char *a = arg; *a; a++, n++)
-                if (n + 1 < size) dst[n] = *a;
-        } else {
-            if (n + 1 < size) dst[n] = *f;
-            n++;
-        }
-    }
-    assert(seen);
-    if (size > 0) dst[n < size ? n : size - 1] = 0;
-    return (int)n;
-}
-
-int strncmp(const char *a, const char *b, size_t n)
-{
-    for (size_t i = 0; i < n; i++) {
-        unsigned char x = (unsigned char)a[i], y = (unsigned char)b[i];
-        if (x != y) return x < y ? -1 : 1;
-        if (!x) return 0;
-    }
-    return 0;
-}
+/* The shared libc models (formal/models). */
+#define HVM_MODEL_SNPRINTF_LIT_S
+#define HVM_MODEL_STRNCMP
+#include "../models/libc_models.c"
 
 /* ---- check ------------------------------------------------------------- */
 

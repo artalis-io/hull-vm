@@ -37,22 +37,27 @@
  * memory even on a fixed line; it is covered by review and by every boot in
  * the KVM acceptance suite.
  *
- * Environment (stubs, each with its contract):
+ * Environment (stubs, each with its contract; the libc models are shared,
+ * formal/models/libc_models.c, inventoried and validated against glibc in
+ * formal/README.md, "Assumptions: models"):
  *   strtol               glibc (with _GNU_SOURCE) calls it __isoc23_strtol,
- *                        which CBMC does not model; hv_strtol10 below is
- *                        the C standard's strtol for base 10: optional
- *                        leading isspace, one optional sign, digits; on
- *                        overflow LONG_MAX/LONG_MIN and errno ERANGE; *end
- *                        is the first byte not used (s when no digits).
- *   strtok               the C standard's strtok (below): skip leading
- *                        delimiters, end the token at the next one (writing
- *                        a NUL there), remember the rest; NULL at the end.
- *                        CBMC's own model makes the formula too large.
- *   snprintf             the C standard's snprintf for the one format
- *                        parse_cmdline uses, "%s" (asserted): copies at
- *                        most size - 1 bytes of the string and always
- *                        terminates (size > 0); returns the string's length.
- *                        CBMC's vsnprintf model makes the formula too large.
+ *                        which CBMC does not model; HVM_MODEL_STRTOL10 is
+ *                        the C standard's strtol for base 10 (asserted):
+ *                        optional leading isspace, one optional sign,
+ *                        digits; on overflow LONG_MAX/LONG_MIN and errno
+ *                        ERANGE; *end is the first byte not used (s when no
+ *                        digits).
+ *   strtok               HVM_MODEL_STRTOK, the C standard's strtok: skip
+ *                        leading delimiters, end the token at the next one
+ *                        (writing a NUL there), remember the rest; NULL at
+ *                        the end. CBMC's own model makes the formula too
+ *                        large.
+ *   snprintf             HVM_MODEL_SNPRINTF_S, the C standard's snprintf for
+ *                        the one format parse_cmdline uses, "%s" (asserted):
+ *                        copies at most size - 1 bytes of the string and
+ *                        always terminates (size > 0); returns the string's
+ *                        length. CBMC's vsnprintf model makes the formula
+ *                        too large.
  *   strchr, strcmp, strncmp: CBMC's library models.
  * Bounds: lines of HV_CBMC_LEN bytes (checks.json "length"). The kernel's
  * limit is 4095 bytes (read_cmdline reads at most that), so this is a bounded
@@ -75,81 +80,12 @@ int nondet_int(void);
 long nondet_long(void);
 char nondet_char(void);
 
-/* ---- stubs ------------------------------------------------------------- */
+/* ---- stubs: the shared libc models (formal/models) -------------------- */
 
-long __isoc23_strtol(const char *s, char **end, int base)
-{
-    assert(base == 10);   /* the init only parses decimal */
-    const char *p = s;
-    while (*p == ' ' || (*p >= '\t' && *p <= '\r')) p++;
-    int neg = 0;
-    if (*p == '+' || *p == '-') neg = *p++ == '-';
-    const char *digits = p;
-    long v = 0;
-    int over = 0;
-    for (; *p >= '0' && *p <= '9'; p++) {
-        int d = *p - '0';
-        if (!neg && v > (LONG_MAX - d) / 10) over = 1;
-        else if (neg && v < (LONG_MIN + d) / 10) over = 1;
-        if (!over) v = neg ? v * 10 - d : v * 10 + d;
-    }
-    if (p == digits) {
-        if (end) *end = (char *)s;
-        return 0;
-    }
-    if (end) *end = (char *)p;
-    if (over) {
-        errno = ERANGE;
-        return neg ? LONG_MIN : LONG_MAX;
-    }
-    return v;
-}
-
-static char *tok_next;
-
-static int is_delim(char c, const char *delims)
-{
-    for (; *delims; delims++)
-        if (c == *delims) return 1;
-    return 0;
-}
-
-char *strtok(char *s, const char *delims)
-{
-    if (!s) s = tok_next;
-    if (!s) return NULL;
-    while (*s && is_delim(*s, delims)) s++;
-    if (!*s) {
-        tok_next = NULL;
-        return NULL;
-    }
-    char *t = s;
-    while (*s && !is_delim(*s, delims)) s++;
-    if (*s) {
-        *s = 0;
-        tok_next = s + 1;
-    } else {
-        tok_next = NULL;
-    }
-    return t;
-}
-
-int snprintf(char *dst, size_t size, const char *fmt, ...)
-{
-    assert(fmt[0] == '%' && fmt[1] == 's' && fmt[2] == 0);
-    va_list ap;
-    va_start(ap, fmt);
-    const char *src = va_arg(ap, const char *);
-    va_end(ap);
-    size_t n = 0;
-    while (src[n]) n++;
-    if (size > 0) {
-        size_t k = n < size - 1 ? n : size - 1;
-        for (size_t i = 0; i < k; i++) dst[i] = src[i];
-        dst[k] = 0;
-    }
-    return (int)n;
-}
+#define HVM_MODEL_STRTOL10
+#define HVM_MODEL_STRTOK
+#define HVM_MODEL_SNPRINTF_S
+#include "../models/libc_models.c"
 
 /* ---- checks ------------------------------------------------------------ */
 
