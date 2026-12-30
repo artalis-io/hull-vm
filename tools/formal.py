@@ -18,11 +18,18 @@ For each area:
    includes the production C file unchanged: every property must hold and
    every loop be fully unwound (--unwinding-assertions).
 3. Each CBMC mutant edits one line of a copy of the sources (the production
-   tree and the area's own directory), and must make its named check fail:
-   the check depends on that line.
+   tree, the area's own directory and the shared models), and must make its
+   named check fail: the check depends on that line.
 4. A check with "expect": "reachable" is a witness: CBMC must refute exactly
    its one witness assertion (and nothing else), showing that the scenario it
    describes is reached within the bound.
+5. A check with "expect": "covered" runs CBMC's --cover location on the same
+   entry: every block of the functions it names ("cover") must be reached,
+   apart from the goals it names ("uncovered", line/block, with the reasons
+   in "why_uncovered"; a listed goal that is reached fails too), so the
+   check's properties are not vacuous for any branch it claims.
+A check's "defines" are preprocessor definitions for its own build of the
+harness (-D).
 A JSON report with tool, input and source hashes is written to the output
 directory. CBMC comes from HV_CBMC (default: cbmc on PATH), with goto-cc and
 goto-instrument beside it; its version must match formal/tools.json.
@@ -112,9 +119,10 @@ def cbmc_tools():
     return cbmc, cbmc.parent / 'goto-cc', cbmc.parent / 'goto-instrument'
 
 
-def cbmc_build(area, cfg, src_root, output, record, tag, length):
+def cbmc_build(area, cfg, src_root, output, record, tag, length, defines=()):
     """The harness (which includes the production file) and any extra sources,
-    from the tree at src_root, as one goto program; strings of `length` bytes."""
+    from the tree at src_root, as one goto program; strings of `length` bytes,
+    and the check's own preprocessor definitions (checks.json "defines")."""
     _, goto_cc, _ = cbmc_tools()
     c = cfg['cbmc']
     includes = ['-D_GNU_SOURCE', '-D_FORTIFY_SOURCE=0']
@@ -123,7 +131,8 @@ def cbmc_build(area, cfg, src_root, output, record, tag, length):
     tag = '%s-%d' % (tag, length)
     # The area's own files come from the same tree: a mutant may edit a model
     # kept beside the harness (formal/ledger/model.c).
-    units = [(src_root / 'formal' / area / c['harness'], ['-DHV_CBMC_LEN=%d' % length])]
+    units = [(src_root / 'formal' / area / c['harness'],
+              ['-DHV_CBMC_LEN=%d' % length] + ['-D' + d for d in defines])]
     units += [(src_root / f, flags) for f, flags in c.get('sources', {}).items()]
     objects = []
     for i, (source, flags) in enumerate(units):
@@ -147,12 +156,44 @@ def cbmc_run(area, cfg, program, check, record, tag):
     unwind = check.get('unwind', check['length'] + 2)
     unwindset = check.get('unwindset', c.get('unwindset', ''))
     extra = ['--unwindset', unwindset] if unwindset else []
+    # A coverage check runs --cover location instead of the property flags.
+    mode = (['--cover', 'location'] if check.get('expect') == 'covered' else c['flags'])
     result = record('cbmc-%s-%s' % (tag, check['function']),
-                    [cbmc, program, '--function', check['function']] + c['flags'] +
+                    [cbmc, program, '--function', check['function']] + mode +
                     check.get('flags', []) + ['--unwind', str(unwind)] + extra, timeout=3600)
     log = result.stdout + result.stderr
     counts = re.search(r'\*\* (\d+) of (\d+) failed', log)
     return result.returncode, log, (int(counts.group(2)) if counts else None)
+
+
+def cover_result(area, check, log):
+    """A coverage check ("expect": "covered"): CBMC's --cover location goals in
+    the functions check["cover"] must all be reached, apart from the goals
+    check["uncovered"] names: {"function": ["LINE/BLOCK", ...]}, CBMC's source
+    line and block number, with the reasons in check["why_uncovered"]. Fails if
+    a goal outside that list is not reached, or a listed one is (the list is
+    then stale). Returns the goals reached and the allowed misses."""
+    goal = re.compile(r'^\[(\w+)\.coverage\.\d+\] file \S+ line (\d+) function \w+ block (\d+) .*: (SATISFIED|FAILED)$')
+    allowed = {f: set(goals) for f, goals in check.get('uncovered', {}).items()}
+    covered, missed, bad, stale = 0, [], [], []
+    for line in log.splitlines():
+        m = goal.match(line)
+        if not m or m.group(1) not in check['cover']:
+            continue
+        fn, key, verdict = m.group(1), '%s/%s' % (m.group(2), m.group(3)), m.group(4)
+        listed = key in allowed.get(fn, ())
+        if verdict == 'SATISFIED':
+            covered += 1
+            if listed:
+                stale.append('%s:%s' % (fn, key))
+        elif listed:
+            missed.append('%s:%s' % (fn, key))
+        else:
+            bad.append('%s:%s' % (fn, key))
+    if bad or stale or not covered:
+        fail('%s: coverage %s: not reached: %s; listed as unreached but reached: %s'
+             % (area, check['function'], ', '.join(bad) or 'none', ', '.join(stale) or 'none'), log)
+    return covered, missed
 
 
 def check_cbmc(area, cfg, output, record):
@@ -166,10 +207,21 @@ def check_cbmc(area, cfg, output, record):
     results = {'version': version.stdout.strip(), 'checks': [], 'mutants': []}
     for check in c['checks']:
         n = check['length']
-        if n not in programs:
-            programs[n] = cbmc_build(area, cfg, ROOT, output, record, 'tree', n)
+        key = (n, tuple(check.get('defines', [])))
+        if key not in programs:
+            tag = 'tree' if not key[1] else 'tree%d' % len(programs)
+            programs[key] = (cbmc_build(area, cfg, ROOT, output, record, tag, n, key[1]), tag)
+        program, tag = programs[key]
         start = time.monotonic()
-        code, log, total = cbmc_run(area, cfg, programs[n], check, record, 'tree-%d' % n)
+        code, log, total = cbmc_run(area, cfg, program, check, record, '%s-%d' % (tag, n))
+        if check.get('expect') == 'covered':
+            covered, missed = cover_result(area, check, log)
+            results['checks'].append({'function': check['function'], 'length': n, 'expect': 'covered',
+                                      'covered': covered, 'allowed_uncovered': missed,
+                                      'defines': list(key[1]), 'seconds': round(time.monotonic() - start, 1)})
+            print('  CBMC %s (length %d): %d coverage goals reached in %s; %d allowed unreached: %s'
+                  % (check['function'], n, covered, ', '.join(check['cover']), len(missed), ', '.join(missed)))
+            continue
         if check.get('expect') == 'reachable':
             failed = [l for l in log.splitlines() if l.endswith(': FAILURE')]
             if ('VERIFICATION FAILED' not in log or len(failed) != 1
@@ -182,20 +234,24 @@ def check_cbmc(area, cfg, output, record):
         if code or 'VERIFICATION SUCCESSFUL' not in log:
             fail('%s: CBMC check %s failed' % (area, check['function']), log)
         results['checks'].append({'function': check['function'], 'length': n, 'properties': total,
-                                  'seconds': round(time.monotonic() - start, 1)})
+                                  'defines': list(key[1]), 'seconds': round(time.monotonic() - start, 1)})
         print('  CBMC %s (length %d): %s properties hold' % (check['function'], n, total))
     for m in c.get('mutants', []):
         d = output / ('cbmc-mutant-' + m['name'])
         for i in INCLUDES:
             shutil.copytree(ROOT / i, d / i)
         shutil.copytree(FORMAL / area, d / 'formal' / area)
+        # The shared libc models, which harnesses include as ../models/.
+        if (FORMAL / 'models').is_dir():
+            shutil.copytree(FORMAL / 'models', d / 'formal' / 'models')
         target = d / m['file']
         source = target.read_text(encoding='utf-8')
         if source.count(m['from']) != 1:
             fail('%s: CBMC mutant %s does not apply exactly once to %s' % (area, m['name'], m['file']))
         target.write_text(source.replace(m['from'], m['to']), encoding='utf-8', newline='\n')
         check = next(x for x in c['checks'] if x['function'] == m['check'])
-        mutant = cbmc_build(area, cfg, d, d, record, 'mutant-' + m['name'], check['length'])
+        mutant = cbmc_build(area, cfg, d, d, record, 'mutant-' + m['name'], check['length'],
+                            check.get('defines', []))
         code, log, _ = cbmc_run(area, cfg, mutant, check, record, 'mutant-' + m['name'])
         if 'VERIFICATION FAILED' not in log:
             fail('%s: CBMC did not reject mutant %s in %s' % (area, m['name'], m['check']), log)
