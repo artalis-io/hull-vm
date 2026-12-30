@@ -1424,7 +1424,7 @@ static void launch_prepare_done(void *ud)
         goto out;
     }
     int cfd = -1;
-    if (hv_priv_start(r->vm, &r->vm_pid, &cfd, e) != 0) {
+    if (hv_priv_start(r->vm, &r->hold, &r->vm_pid, &cfd, e) != 0) {
         run_vm_held(r);
         r->vm_gone = 1;
         fail_launch(m, r, e);
@@ -1433,12 +1433,6 @@ static void launch_prepare_done(void *ud)
     run_vm_held(r);
     hv_logsink_attach(r->sink, cfd);
     hv_children_watch(r->vm_pid, on_vm_exit, r);
-    if (hv_priv_slot_launched(&r->hold, r->vm_pid, e) != 0) {
-        /* T2 not durable: the VMM is ended (teardown kills it; its exit ends
-         * the hold, and the ledger decides on evidence). */
-        fail_launch(m, r, e);
-        goto out;
-    }
     run_eventf(r, "vmm_started", "\"pid\":%d,\"backend\":\"%s\"", (int)r->vm_pid, m->be->name);
     run_persist(m, r);
     r->boot_deadline = hv_now_ms() + (uint64_t)m->c->vm.boot_timeout_s * 1000u;
@@ -1800,7 +1794,7 @@ static void build_start_vm(void *ud)
     BuildJob *b = ud;
     HvManager *m = b->m;
     int cfd = -1;
-    if (b->err.code || hv_priv_start(b->vm, &b->vm_pid, &cfd, &b->err) != 0) {
+    if (b->err.code || hv_priv_start(b->vm, &b->hold, &b->vm_pid, &cfd, &b->err) != 0) {
         b->vm_started = 1;      /* so cleanup removes what prepare made */
         build_fail(b, 0);
         return;
@@ -1811,11 +1805,6 @@ static void build_start_vm(void *ud)
     build_persist_vm(b);
     hv_logsink_attach(b->sink, cfd);
     hv_children_watch(b->vm_pid, build_vm_exit, b);
-    if (hv_priv_slot_launched(&b->hold, b->vm_pid, &b->err) != 0) {
-        /* T2 not durable: the VMM is killed; its exit fails the build. */
-        hv_priv_kill(b->vm);
-        return;
-    }
     b->timer = kl_timer_add(m->ev, (uint64_t)m->c->vm.build_timeout_s * 1000u, build_timeout, b);
 }
 

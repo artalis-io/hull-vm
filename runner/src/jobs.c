@@ -1793,16 +1793,12 @@ static void job_start(void *ud)
         job_finish(j, JS_ABORTED, j->err.reason[0] ? j->err.reason : "transport");
         return;
     }
-    if (hv_priv_start(j->vm, &j->vm_pid, &cfd, &j->err) != 0) {
+    if (hv_priv_start(j->vm, &j->hold, &j->vm_pid, &cfd, &j->err) != 0) {
         j->vm_started = 1;
         job_finish(j, JS_ABORTED, j->err.reason[0] ? j->err.reason : "vmm_start");
         return;
     }
     j->vm_started = 1;
-    if (hv_priv_slot_launched(&j->hold, j->vm_pid, &j->err) != 0) {
-        /* T2 not durable: the VMM is killed; its exit ends the job. */
-        hv_priv_kill(j->vm);
-    }
     HvJson x;
     hv_json_init(&x);
     if (hv_priv_record(j->vm, &x.w) == 0) j->vm_record = hv_json_take(&x);

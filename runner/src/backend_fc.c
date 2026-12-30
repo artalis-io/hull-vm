@@ -215,6 +215,7 @@ static int fc_start(const HvConfig *c, HvVm *vm, HvErr *e)
         if (null >= 0) dup2(null, 0);
         dup2(log, 1);
         dup2(log, 2);
+        hv_gate_child(vm);                 /* the launch gate: exits unless authorized */
         hv_close_from3();
         if (chdir(vm->be.root) != 0) _exit(126);
         sigset_t none;

@@ -166,6 +166,7 @@ TEST_BINS  := $(TESTS:tests/%.c=$(BUILD)/%)
 test: $(TEST_BINS) $(BUILD)/hull-vm-runner
 	@sh tests/check_priv_boundary.sh
 	@sh tests/check_sandbox_ports.sh
+	@sh tests/check_fork_sites.sh
 	@sh tests/check_fault_hooks.sh $(BUILD)/hull-vm-runner
 	@for t in $(TEST_BINS); do echo "== $$t"; $$t || exit 1; done
 

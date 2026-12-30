@@ -378,8 +378,23 @@ typedef struct HvVm {
     HvVmSpec spec;                          /* what the core asks for */
     pid_t pid; int exited;                  /* the VMM process, as the core watches it */
     int console_fd;                         /* read end of the VMM's stdout/stderr, or -1 */
+    /* The launch gate (slot-ledger proposal §6), set by the authorizer
+     * (hv_priv_start) for the one start call: the forked child waits on it
+     * with hv_gate_child before it execs anything. */
+    int gated, gate_r, gate_w;
     HvVmPriv be;                            /* backend-private */
 } HvVm;
+
+/* A run's, build's or job's hold on one slot generation in the slot ledger
+ * (priv_ledger.c). */
+typedef struct { int slot; char gen[HV_LEDGER_GEN_LEN + 1]; } HvSlotHold;   /* slot -1: none */
+
+/* In a backend's forked VMM child, after stdio is set up and before
+ * hv_close_from3 and exec: close the gate's write end, read exactly one
+ * byte (no retry on EINTR). 'g' returns (the authorizer recorded T2); EOF
+ * exits 120 (the authorizer is gone or refused), any other byte 121, a read
+ * error 122. The child never execs otherwise. A VM without a gate: returns. */
+void hv_gate_child(const HvVm *vm);
 
 /* A VM on the privileged side: its slot, and a generation that changes each
  * time the slot is prepared, so a stale reference is refused. */
@@ -676,7 +691,11 @@ int  hv_priv_hull_verify(const char *pkg_dir, const char *app, const char *key_h
 int  hv_priv_seal(const char *root, HvFileSet *fs, gid_t group, int private_, HvErr *e);
 int  hv_priv_prepare(const HvVmSpec *spec, HvVmRef *ref, HvErr *e);   /* spec->slot */
 int  hv_priv_listen(HvVmRef ref, uint32_t port, HvErr *e);
-int  hv_priv_start(HvVmRef ref, pid_t *pid, int *console_fd, HvErr *e);
+/* Start the VM's VMM behind the launch gate: fork, record T2 for hold
+ * (durable), and only then authorize the child to exec. If T2 cannot be
+ * recorded the child is refused (it exits 120) and the start still returns
+ * 0 with its pid: the process exists until the caller reaps it. */
+int  hv_priv_start(HvVmRef ref, const HvSlotHold *hold, pid_t *pid, int *console_fd, HvErr *e);
 int  hv_priv_dial(KlEventCtx *ev, HvVmRef ref, uint32_t port, int timeout_ms, HvDialCb cb, void *ud);
 int  hv_priv_stop(HvVmRef ref);
 int  hv_priv_kill(HvVmRef ref);
@@ -705,7 +724,6 @@ const HvBackend *hv_priv_backend(void);
 /* The slot ledger (priv_ledger.c, docs/proposals/2026-12-30-slot-ledger.md).
  * A run, build or job holds one slot generation; it never frees the slot
  * itself: it ends its hold, and the slot is released only on evidence. */
-typedef struct { int slot; char gen[HV_LEDGER_GEN_LEN + 1]; } HvSlotHold;   /* slot -1: none */
 int  hv_priv_ledger_open(HvErr *e);           /* startup, before recovery: -1 refuses to serve */
 int  hv_priv_slot_reserve(int owner_kind, const char *owner_id, HvSlotHold *h, HvErr *e);   /* T1 */
 int  hv_priv_slot_launched(const HvSlotHold *h, pid_t pid, HvErr *e);                    /* T2 */

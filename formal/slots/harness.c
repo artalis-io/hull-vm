@@ -58,10 +58,14 @@
  *   hv_manager_shutdown           after a bounded wait, reaped or not:
  *                                 OUTSIDE THE CLAIM; the ledger then fences
  *                                 any slot whose evidence is not gone.
- * Re-checked for the slot ledger (slot-ledger branch, step 3.2): the sites
- * are unchanged in kind. The run's T2 (hv_priv_slot_launched) follows a
- * successful start; if it fails, the run is torn down like any failed
- * launch, so the hold still ends only through these decisions.
+ * Re-checked for the slot ledger (slot-ledger branch, steps 3.2 and 3.3):
+ * the sites are unchanged in kind. With the launch gate (3.3) the child
+ * waits on the gate after fork (hv_gate_child), so each backend's start
+ * still fails only before or at fork. T2 is recorded inside hv_priv_start
+ * before the authorization byte; if it cannot be, hv_priv_start still
+ * returns 0 with the child's pid (the refused child exits 120), so the
+ * caller watches and reaps it, and vm_gone is set by on_vm_exit as for any
+ * VMM: the invariant holds.
  *
  * Builds and jobs (runner/src/manager.c build_*, runner/src/jobs.c) end
  * their holds directly (hv_priv_slot_end with exit_seen = the VMM was

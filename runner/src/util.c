@@ -369,6 +369,19 @@ static int rmtree_at(int dfd, const char *name, int depth)
 
 /* In a forked child: close every fd above 2, however many the parent had.
  * Async-signal-safe. */
+void hv_gate_child(const HvVm *vm)
+{
+    if (!vm->gated) return;
+    /* Async-signal-safe only: close, read, _exit. */
+    close(vm->gate_w);
+    char b;
+    ssize_t r = read(vm->gate_r, &b, 1);
+    if (r == 0) _exit(120);
+    if (r < 0) _exit(122);
+    if (b != 'g') _exit(121);
+    close(vm->gate_r);
+}
+
 void hv_close_from3(void)
 {
 #if defined(__linux__) && defined(SYS_close_range)

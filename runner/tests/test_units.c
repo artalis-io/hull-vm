@@ -612,6 +612,43 @@ UTEST(ledger, pid_evidence)
     EXPECT_EQ(HV_EV_GONE, hv_ledger_pid_evidence(&r));            /* reaped: ESRCH */
 }
 
+/* The launch gate's child side (slot-ledger proposal §6): 'g' lets it go on;
+ * EOF exits 120, another byte 121; it closes its copy of the write end
+ * first, so the authorizer's close alone is EOF. */
+static int gate_run(int action)
+{
+    int g[2];
+    if (pipe(g) != 0) return -1;
+    HvVm vm;
+    memset(&vm, 0, sizeof vm);
+    vm.gated = 1;
+    vm.gate_r = g[0];
+    vm.gate_w = g[1];
+    pid_t p = fork();
+    if (p < 0) return -1;
+    if (p == 0) {
+        hv_gate_child(&vm);
+        _exit(7);                                 /* authorized */
+    }
+    close(g[0]);
+    if (action == 1) (void)!write(g[1], "g", 1);
+    if (action == 2) (void)!write(g[1], "x", 1);
+    close(g[1]);                                  /* action 0: refused, no byte */
+    int st = 0;
+    if (waitpid(p, &st, 0) != p || !WIFEXITED(st)) return -1;
+    return WEXITSTATUS(st);
+}
+
+UTEST(ledger, launch_gate_child)
+{
+    ASSERT_EQ(7, gate_run(1));
+    ASSERT_EQ(120, gate_run(0));
+    ASSERT_EQ(121, gate_run(2));
+    HvVm none;
+    memset(&none, 0, sizeof none);
+    hv_gate_child(&none);                         /* no gate: returns */
+}
+
 /* hv_check_trusted_path, with the test's own uid as the allowed owner. The
  * positive cases need a checkout whose directories are safe for this uid;
  * when they are not (a group-writable home, say), only the refusals run. */
