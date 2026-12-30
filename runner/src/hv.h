@@ -790,6 +790,18 @@ int  hv_priv_ledger_reconcile(void);          /* after recovery (§7 steps 4-6);
  * orphan could not be ended (§7 step 6). */
 int  hv_priv_ledger_ok(HvErr *e);
 int  hv_ledger_pid_evidence(const HvSlotRec *r);   /* the development evidence (§8) */
+/* The re-probe schedule (§8): on the loop, hv_priv_ledger_due marks up to
+ * max due slots in flight (at most one per slot generation) and returns
+ * them; each runs on a worker (hv_priv_ledger_probe_run: evidence only,
+ * may block) and is applied on the loop (hv_priv_ledger_probe_done: only to
+ * the same generation and seq, else discarded as stale). Backoff 1 s,
+ * doubling, 30 s cap, never stopping. */
+typedef struct { int slot; HvSlotRec rec; int ev; } HvProbe;
+int  hv_priv_ledger_due(uint64_t now_ms, HvProbe *out, int max);
+void hv_priv_ledger_probe_run(HvProbe *p);
+void hv_priv_ledger_probe_done(HvProbe *p, uint64_t now_ms);
+int  hv_priv_ledger_probe_now(int slot);      /* reset a slot's backoff (ledger probe) */
+void hv_priv_ledger_health(ShJsonWriter *w, uint64_t now_ms);
 
 typedef struct HvManager HvManager;
 HvManager *hv_manager_new(HvConfig *c, const HvBackend *be, KlHttpServer *srv,

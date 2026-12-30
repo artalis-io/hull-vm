@@ -234,7 +234,7 @@ struct HvManager {
     Build *builds;
     int builds_holding;        /* builds in flight that hold a slot (vms_total) */
     int64_t log_tick;
-    int64_t gc_timer;
+    int64_t gc_timer, ledger_timer;
     HvInFlight building[HV_INFLIGHT_SLOTS];   /* builds in flight, per owner */
     HvInFlight staging[HV_INFLIGHT_SLOTS];    /* stage jobs in flight, per owner */
     KlThreadPool *dns_pool;    /* the brokers' resolver, apart from staging and launches */
@@ -2333,12 +2333,20 @@ static void h_health(KlHttpRequest *req, KlHttpResponse *res, void *ud)
     HvErr e = {0};
     Caller c;
     if (authorize(m, req, &c, &e) != 0) return respond_err(res, &e);
-    HvBuf b = {0};
-    hv_buf_fmt(&b, "{\"ok\":true,\"version\":\"%s\",\"mode\":\"%s\",\"backend\":\"%s\","
-                   "\"isolation\":\"%s\",\"hypervisor\":\"%s\",\"uid\":%d}", HV_VERSION,
-               m->c->system ? "system" : "dev", m->be->name, m->c->vm.isolation, m->c->hypervisor,
-               (int)c.uid);
-    respond(res, 200, hv_buf_take(&b));
+    HvJson j;
+    hv_json_init(&j);
+    sh_json_write_object_start(&j.w);
+    sh_json_write_kv_bool(&j.w, "ok", 1);
+    sh_json_write_kv_string(&j.w, "version", HV_VERSION);
+    sh_json_write_kv_string(&j.w, "mode", m->c->system ? "system" : "dev");
+    sh_json_write_kv_string(&j.w, "backend", m->be->name);
+    sh_json_write_kv_string(&j.w, "isolation", m->c->vm.isolation);
+    sh_json_write_kv_string(&j.w, "hypervisor", m->c->hypervisor);
+    sh_json_write_kv_int(&j.w, "uid", (int64_t)c.uid);
+    sh_json_write_key(&j.w, "ledger");        /* the slot ledger (proposal §8) */
+    hv_priv_ledger_health(&j.w, hv_now_ms());
+    sh_json_write_object_end(&j.w);
+    respond(res, 200, hv_json_take(&j));
 }
 
 static void h_stage(KlHttpRequest *req, KlHttpResponse *res, void *ud)
@@ -2917,6 +2925,31 @@ static void gc_runs(HvManager *m)
     if (d) closedir(d);
 }
 
+/* The slot ledger's re-probe schedule (proposal §8): due probes go to the
+ * bounded worker pool; each result is applied back on the loop. */
+static void ledger_probe_work(void *ud) { hv_priv_ledger_probe_run(ud); }
+static void ledger_probe_done(void *ud)
+{
+    hv_priv_ledger_probe_done(ud, hv_now_ms());
+    free(ud);
+}
+
+static void ledger_tick(void *ud)
+{
+    HvManager *m = ud;
+    HvProbe due[8];
+    int n = hv_priv_ledger_due(hv_now_ms(), due, 8);
+    for (int i = 0; i < n; i++) {
+        HvProbe *p = hv_xcalloc(1, sizeof *p);
+        *p = due[i];
+        if (submit(m, ledger_probe_work, ledger_probe_done, p) != 0) {
+            p->ev = HV_EV_UNKNOWN;     /* the pool is full: unknown, retried with backoff */
+            ledger_probe_done(p);
+        }
+    }
+    m->ledger_timer = kl_timer_add(m->ev, 1000, ledger_tick, m);
+}
+
 static void gc_tick(void *ud)
 {
     HvManager *m = ud;
@@ -2938,6 +2971,7 @@ HvManager *hv_manager_new(HvConfig *c, const HvBackend *be, KlHttpServer *srv, K
     m->pool = pool;
     m->log_tick = -1;
     m->gc_timer = kl_timer_add(m->ev, 60000, gc_tick, m);
+    m->ledger_timer = kl_timer_add(m->ev, 1000, ledger_tick, m);
     KlThreadPoolConfig tpc;
     memset(&tpc, 0, sizeof tpc);
     tpc.num_workers = 8;           /* each run holds at most 2 (broker.c) */

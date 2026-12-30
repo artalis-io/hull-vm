@@ -186,8 +186,11 @@ int hv_ledger_pid_evidence(const HvSlotRec *r)
 }
 
 static int may_block;   /* the current caller may block (startup, workers) */
+static uint64_t write_failures, stale_results;
 
-static int evidence(const HvSlotRec *r)
+/* The evidence for a record copy: reads only the immutable configuration,
+ * the backend and this boot's id, so a worker may call it with block set. */
+static int evidence_for(const HvSlotRec *r, int block)
 {
 #ifdef __linux__
     /* No process survives a reboot, and the kernel regenerates boot_id on
@@ -195,10 +198,12 @@ static int evidence(const HvSlotRec *r)
      * not yet established (§12.4), so there only the backend decides. */
     if (strcmp(r->boot_id, G.L.env.boot_id) != 0) return HV_EV_GONE;
 #endif
-    if (may_block && G.be->reclaim) return G.be->reclaim(G.c, r, "reconcile");
+    if (block && G.be->reclaim) return G.be->reclaim(G.c, r, may_block ? "reconcile" : "probe");
     if (!G.be->evidence) return HV_EV_UNKNOWN;
     return G.be->evidence(G.c, r);
 }
+
+static int evidence(const HvSlotRec *r) { return evidence_for(r, may_block); }
 
 /* releasing -> released, retried once if durability was unknown. Under LL. */
 static void release(int s)
@@ -208,7 +213,10 @@ static void release(int s)
     char why[200];
     int rc = hv_ledger_commit(&G.L, s, HV_LT_RELEASED, &n, why, sizeof why);
     if (rc == -2) rc = hv_ledger_rewrite(&G.L, s, why, sizeof why);
-    if (rc != 0) hv_log("slot ledger: release not durable; the slot stays unavailable", "\"slot\":%d", s);
+    if (rc != 0) {
+        write_failures++;
+        hv_log("slot ledger: release not durable; the slot stays unavailable", "\"slot\":%d", s);
+    }
 }
 
 /* Fence s (T5 from launched, T8 from reserved) for `reason`. Under LL. */
@@ -219,6 +227,7 @@ static int fence(int s, HvLedgerFence reason)
     n.fence = reason;
     char why[200];
     if (hv_ledger_commit(&G.L, s, HV_LT_FENCE, &n, why, sizeof why) == -1) {
+        write_failures++;
         hv_log("slot ledger: cannot record the fence", "\"slot\":%d", s);
         return -1;
     }
@@ -232,7 +241,12 @@ static int fence(int s, HvLedgerFence reason)
  *   launched, exit not seen: T5 fenced first, then as fenced.
  *   fenced: evidence gone -> T6.
  *   releasing: T7. */
-static void settle(int s, int exit_seen, HvLedgerFence reason)
+static void settle_ev(int s, int exit_seen, HvLedgerFence reason, int have_ev, int given);
+static void settle(int s, int exit_seen, HvLedgerFence reason) { settle_ev(s, exit_seen, reason, 0, 0); }
+
+/* settle with the evidence already in hand (have_ev: a probe's result for
+ * this very record, applied on the loop), or computed here. */
+static void settle_ev(int s, int exit_seen, HvLedgerFence reason, int have_ev, int given)
 {
     HvLedgerState st = G.L.slot[s].rec.state;
     if (st == HV_LS_LAUNCHED && !exit_seen) {
@@ -244,7 +258,7 @@ static void settle(int s, int exit_seen, HvLedgerFence reason)
         return;
     }
     if (st != HV_LS_RESERVED && st != HV_LS_LAUNCHED && st != HV_LS_FENCED) return;
-    int ev = evidence(&G.L.slot[s].rec);
+    int ev = have_ev ? given : evidence(&G.L.slot[s].rec);
     if (ev != HV_EV_GONE) {
         if (st != HV_LS_FENCED) (void)fence(s, reason);
         hv_log("slot ledger: slot fenced until its VMM is proved gone", "\"slot\":%d,\"evidence\":\"%s\"", s,
@@ -257,6 +271,7 @@ static void settle(int s, int exit_seen, HvLedgerFence reason)
                                                                                  : HV_LT_EVIDENCE_GONE;
     char why[200];
     if (hv_ledger_commit(&G.L, s, t, &n, why, sizeof why) == -1) {
+        write_failures++;
         hv_log("slot ledger: cannot record releasing; the slot stays unavailable", "\"slot\":%d", s);
         return;
     }
@@ -413,4 +428,163 @@ int hv_priv_ledger_ok(HvErr *e)
         return -1;
     }
     return 0;
+}
+
+/* ── the re-probe schedule (§8) ─────────────────────────────────────────── */
+
+typedef struct {
+    int inflight;
+    uint64_t next_ms, backoff_ms, since_ms;
+    uint32_t attempts;
+    int last;                  /* HV_EV_*, or 2: none yet */
+} Sched;
+static Sched *SCH;
+static int NSCH;
+
+static Sched *sched(int s)
+{
+    if (s >= NSCH) {
+        Sched *p = realloc(SCH, (size_t)G.L.cap * sizeof *p);
+        if (!p) return NULL;
+        memset(p + NSCH, 0, (size_t)(G.L.cap - NSCH) * sizeof *p);
+        for (int i = NSCH; i < G.L.cap; i++) p[i].last = 2;
+        SCH = p;
+        NSCH = G.L.cap;
+    }
+    return &SCH[s];
+}
+
+/* A slot the schedule works on: fenced with a known generation, releasing,
+ * or uncertain. An unknown generation is the operator's (§7, §10). */
+static int wants_probe(int s)
+{
+    const HvLedgerSlot *x = &G.L.slot[s];
+    return x->known && (x->uncertain || x->rec.state == HV_LS_FENCED || x->rec.state == HV_LS_RELEASING);
+}
+
+int hv_priv_ledger_due(uint64_t now_ms, HvProbe *out, int max)
+{
+    pthread_mutex_lock(&LL);
+    int n = 0;
+    for (int s = 0; G.open && s < G.L.m.slot_count && n < max; s++) {
+        Sched *k = sched(s);
+        if (!k || !wants_probe(s)) {
+            if (k) k->since_ms = 0, k->backoff_ms = 0, k->attempts = 0;
+            continue;
+        }
+        if (!k->since_ms) k->since_ms = now_ms;
+        if (k->inflight || now_ms < k->next_ms) continue;
+        HvLedgerSlot *x = &G.L.slot[s];
+        /* Writes only: no evidence needed, done here on the loop. */
+        if (x->uncertain) {
+            (void)hv_ledger_rewrite(&G.L, s, NULL, 0);
+            continue;
+        }
+        if (x->rec.state == HV_LS_RELEASING) {
+            release(s);
+            continue;
+        }
+        /* At most one probe per (s, g) in flight; the result is applied only
+         * to the same generation and seq. */
+        k->inflight = 1;
+        k->attempts++;
+        out[n].slot = s;
+        out[n].rec = x->rec;
+        out[n].ev = HV_EV_UNKNOWN;
+        n++;
+    }
+    pthread_mutex_unlock(&LL);
+    return n;
+}
+
+void hv_priv_ledger_probe_run(HvProbe *p) { p->ev = evidence_for(&p->rec, 1); }
+
+void hv_priv_ledger_probe_done(HvProbe *p, uint64_t now_ms)
+{
+    pthread_mutex_lock(&LL);
+    int s = p->slot;
+    Sched *k = s >= 0 && s < G.L.m.slot_count ? sched(s) : NULL;
+    if (k) k->inflight = 0;
+    HvLedgerSlot *x = k ? &G.L.slot[s] : NULL;
+    if (!x || !x->known || strcmp(x->rec.generation, p->rec.generation) || x->rec.seq != p->rec.seq) {
+        stale_results++;           /* another generation or write since: discarded */
+    } else {
+        k->last = p->ev;
+        settle_ev(s, 0, HV_LF_RECOVERY, 1, p->ev);
+        if (p->ev == HV_EV_GONE) {
+            k->backoff_ms = 0;
+        } else {
+            /* 1 s, doubling, capped at 30 s; never stops (§8). */
+            k->backoff_ms = k->backoff_ms ? k->backoff_ms * 2 : 1000;
+            if (k->backoff_ms > 30000) k->backoff_ms = 30000;
+        }
+        k->next_ms = now_ms + k->backoff_ms;
+    }
+    pthread_mutex_unlock(&LL);
+}
+
+int hv_priv_ledger_probe_now(int slot)
+{
+    pthread_mutex_lock(&LL);
+    int rc = -1;
+    if (G.open && slot >= 0 && slot < G.L.m.slot_count && wants_probe(slot)) {
+        Sched *k = sched(slot);
+        if (k) {
+            k->next_ms = 0;
+            k->backoff_ms = 0;
+            rc = 0;
+        }
+    }
+    pthread_mutex_unlock(&LL);
+    return rc;
+}
+
+static const char *ev_name(int ev)
+{
+    return ev == HV_EV_GONE ? "gone" : ev == HV_EV_ALIVE ? "alive" : ev == HV_EV_UNKNOWN ? "unknown" : "none";
+}
+
+void hv_priv_ledger_health(ShJsonWriter *w, uint64_t now_ms)
+{
+    pthread_mutex_lock(&LL);
+    sh_json_write_object_start(w);
+    sh_json_write_kv_int(w, "slot_count", G.open ? G.L.m.slot_count : 0);
+    sh_json_write_kv_int(w, "used", G.open ? hv_ledger_used(&G.L) : 0);
+    sh_json_write_kv_int(w, "ambiguous", G.open ? hv_ledger_ambiguous(&G.L) : 0);
+    int inflight = 0;
+    sh_json_write_key(w, "fenced");
+    sh_json_write_array_start(w);
+    for (int s = 0; G.open && s < G.L.m.slot_count; s++) {
+        const HvLedgerSlot *x = &G.L.slot[s];
+        int unknown = !x->known;
+        if (!unknown && !wants_probe(s)) continue;
+        Sched *k = sched(s);
+        if (k && k->inflight) inflight++;
+        sh_json_write_object_start(w);
+        sh_json_write_kv_int(w, "slot", s);
+        sh_json_write_kv_string(w, "state", unknown ? "fenced" : hv_ledger_state_name(x->rec.state));
+        if (unknown) {
+            sh_json_write_kv_null(w, "generation");
+            sh_json_write_kv_string(w, "why", x->why);
+            sh_json_write_kv_bool(w, "operator_recovery", 1);
+        } else {
+            sh_json_write_kv_string(w, "generation", x->rec.generation);
+            sh_json_write_kv_bool(w, "uncertain", x->uncertain);
+        }
+        if (k) {
+            sh_json_write_kv_int(w, "age_s", k->since_ms ? (int64_t)((now_ms - k->since_ms) / 1000) : 0);
+            sh_json_write_kv_int(w, "attempts", k->attempts);
+            sh_json_write_kv_int(w, "next_in_s", k->next_ms > now_ms ? (int64_t)((k->next_ms - now_ms) / 1000) : 0);
+            sh_json_write_kv_string(w, "last", ev_name(k->last));
+            sh_json_write_kv_bool(w, "in_flight", k->inflight);
+        }
+        sh_json_write_object_end(w);
+    }
+    sh_json_write_array_end(w);
+    sh_json_write_kv_int(w, "in_flight", inflight);
+    sh_json_write_kv_int(w, "stale_results", (int64_t)stale_results);
+    sh_json_write_kv_int(w, "write_failures", (int64_t)write_failures);
+    sh_json_write_kv_bool(w, "orphans_unresolved", orphans_left != 0);
+    sh_json_write_object_end(w);
+    pthread_mutex_unlock(&LL);
 }
