@@ -37,18 +37,62 @@
  *                        acquisitions and the total their sum; once every
  *                        acquisition is released once, every entry is free.
  *
+ *   check_limit_enforcement
+ *                        hv_limit_enforcement(f, lim) for any host facts and
+ *                        any lim: exactly the table in admission.c (wall
+ *                        time, output and export caps: host; guest memory,
+ *                        vCPUs and disk: host only with a guest VM; the VMM
+ *                        process's memory, CPU and pids: host only with VMM
+ *                        caps; guest pids: guest with a VM; anything else,
+ *                        out-of-range lims included: unsupported).
+ *   check_admit_limits   hv_admit_limits(f, t, req, req_set, mandatory, eff, e)
+ *                        (the hull-vm-jobs/1 pre-staging steps 6 and 7, A1)
+ *                        for any host facts, any table of defaults and
+ *                        ceilings, any requested values (any int64) and any
+ *                        req_set and mandatory flags:
+ *                          - refusal precedence: if any mandatory limit is not
+ *                            host-enforced, the refusal is
+ *                            limit_not_enforceable for the lowest such limit,
+ *                            whatever the requested values, and eff is not
+ *                            written; else, if any requested value is outside
+ *                            1..max, the refusal is limit_over_ceiling for the
+ *                            lowest such limit; both are HV_REFUSED, -1, and
+ *                            set the error exactly once;
+ *                          - boundaries: 1 and max are accepted, 0 and max+1
+ *                            refused (exactly 1 <= req <= max, for any int64);
+ *                          - default substitution: on success (0, no error
+ *                            set) every valued limit is the requested value
+ *                            if set, else the table's default, unchecked
+ *                            (the defaults are the runner's, not the
+ *                            caller's: jobs.c's hv_jobs_init; see below);
+ *                          - the host's and the profile's ceilings are the
+ *                            table's max: any table, so any facts-derived
+ *                            ceiling (guest memory and vCPUs from the build
+ *                            guest's size) is covered.
+ *                        Not claimed: which values eff holds after a
+ *                        limit_over_ceiling refusal (callers discard eff on
+ *                        -1: jobs.c h_inputs and h_jobs); that the table's
+ *                        defaults are within 1..max (they are set in
+ *                        hv_jobs_init, outside this harness).
+ *
  * Invariant (assumed on entry, checked on exit): every count is >= 0, and at
  * most one entry with a non-zero count per owner. The single-step checks build
  * the table unique by construction (nondet_table: without loss of
  * generality, since the functions only compare an entry's uid with the one
  * asked for); the lifecycle checks it per owner after every step.
  *
- * Lifecycle assumption (outside this harness): the manager releases each
- * successful acquisition exactly once (staging: suspend failure, submit
- * failure or stage_done; building: submit failure, build_fail or the success
- * path) and releases nothing it did not acquire. check_lifecycle proves the
- * counters are exact under that discipline; that manager.c follows it was
- * established by review (#1), not by this proof.
+ * Lifecycle assumption (outside this harness): every table's owner releases
+ * each successful acquisition exactly once and releases nothing it did not
+ * acquire. manager.c's staging: suspend failure, submit failure or
+ * stage_done; its building: submit failure (suspend or build_prep_work),
+ * build_fail or the success path in build_extract_done. jobs.c's input
+ * staging (J.staging, its own table): suspend failure, submit failure or
+ * input_done. check_lifecycle proves the counters are exact under that
+ * discipline; that the code follows it was established by review (#1 for
+ * manager.c; re-checked, with jobs.c, at 34c097b), not by this proof.
+ * A refused acquisition (hv_inflight_add returns -1) is released by nobody:
+ * manager.c's h_stage and h_build and jobs.c's h_inputs refuse the request
+ * without a release.
  *
  * Event-loop ownership: the counters are not synchronized. Every caller runs on
  * the manager's event loop thread (the stage and build handlers and their
@@ -64,6 +108,24 @@
 
 #include <assert.h>
 #include <limits.h>
+#include <stdarg.h>
+
+/* Stub (util.c is not included): records what the production call set. Both
+ * of hv_admit_limits' formats name the limit first ("%s ..."). */
+static int err_calls;
+static HvCode err_code;
+static const char *err_reason, *err_name;
+void hv_err_set(HvErr *e, HvCode code, const char *reason, const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    err_name = va_arg(ap, const char *);
+    va_end(ap);
+    err_calls++;
+    err_code = code;
+    err_reason = reason;
+    e->code = code;
+}
 
 int nondet_int(void);
 unsigned nondet_unsigned(void);
@@ -218,4 +280,80 @@ void check_lifecycle(void)
         }
     for (int i = 0; i < N; i++) assert(a[i].n == 0);
     assert(hv_inflight_total(a) == 0);
+}
+
+/* ── hull-vm-jobs/1 limits (A1) ─────────────────────────────────────────── */
+
+static HvEnforce expected_enforcement(const HvHostFacts *f, int lim)
+{
+    if (lim == HV_LIM_WALL_MS || lim == HV_LIM_STDOUT_BYTES || lim == HV_LIM_STDERR_BYTES ||
+        lim == HV_LIM_EXPORT_BYTES)
+        return HV_ENF_HOST;
+    if (lim == HV_LIM_MEM_MIB || lim == HV_LIM_VCPUS || lim == HV_LIM_DISK_MIB)
+        return f->guest_vm ? HV_ENF_HOST : HV_ENF_UNSUPPORTED;
+    if (lim == HV_LIM_VMM_MEMORY || lim == HV_LIM_VMM_CPU || lim == HV_LIM_VMM_PIDS)
+        return f->vmm_caps ? HV_ENF_HOST : HV_ENF_UNSUPPORTED;
+    if (lim == HV_LIM_GUEST_PIDS) return f->guest_vm ? HV_ENF_GUEST : HV_ENF_UNSUPPORTED;
+    return HV_ENF_UNSUPPORTED;
+}
+
+static void nondet_facts(HvHostFacts *f)
+{
+    f->guest_vm = nondet_int();
+    f->vmm_caps = nondet_int();
+    f->jobs = nondet_int();
+    f->guest_mem_mib = nondet_int();
+    f->guest_vcpus = nondet_int();
+}
+
+void check_limit_enforcement(void)
+{
+    HvHostFacts f;
+    nondet_facts(&f);
+    int lim = nondet_int();
+    assert(hv_limit_enforcement(&f, lim) == expected_enforcement(&f, lim));
+}
+
+int64_t nondet_int64(void);
+
+void check_admit_limits(void)
+{
+    HvHostFacts f;
+    nondet_facts(&f);
+    HvLimitTable t;
+    int64_t req[HV_LIM_VALUED], eff[HV_LIM_VALUED], before[HV_LIM_VALUED];
+    int req_set[HV_LIM_VALUED], mandatory[HV_LIM_COUNT];
+    for (int i = 0; i < HV_LIM_VALUED; i++) {
+        t.def[i] = nondet_int64();
+        t.max[i] = nondet_int64();
+        req[i] = nondet_int64();
+        req_set[i] = nondet_int();
+        eff[i] = before[i] = nondet_int64();
+    }
+    for (int i = 0; i < HV_LIM_COUNT; i++) mandatory[i] = nondet_int();
+    HvErr e;
+    e.code = HV_OK;
+    err_calls = 0;
+
+    int ne = -1, oc = -1;
+    for (int i = HV_LIM_COUNT - 1; i >= 0; i--)
+        if (mandatory[i] && expected_enforcement(&f, i) != HV_ENF_HOST) ne = i;
+    for (int i = HV_LIM_VALUED - 1; i >= 0; i--)
+        if (req_set[i] && (req[i] < 1 || req[i] > t.max[i])) oc = i;
+
+    int r = hv_admit_limits(&f, &t, req, req_set, mandatory, eff, &e);
+
+    if (ne >= 0) {
+        assert(r == -1 && err_calls == 1 && e.code == HV_REFUSED && err_code == HV_REFUSED);
+        assert(!strcmp(err_reason, "limit_not_enforceable"));
+        assert(err_name == hv_limit_name(ne));
+        for (int i = 0; i < HV_LIM_VALUED; i++) assert(eff[i] == before[i]);
+    } else if (oc >= 0) {
+        assert(r == -1 && err_calls == 1 && e.code == HV_REFUSED && err_code == HV_REFUSED);
+        assert(!strcmp(err_reason, "limit_over_ceiling"));
+        assert(err_name == hv_limit_name(oc));
+    } else {
+        assert(r == 0 && err_calls == 0 && e.code == HV_OK);
+        for (int i = 0; i < HV_LIM_VALUED; i++) assert(eff[i] == (req_set[i] ? req[i] : t.def[i]));
+    }
 }

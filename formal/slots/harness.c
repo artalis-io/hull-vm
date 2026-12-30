@@ -73,14 +73,40 @@
  *                                 runner starts with an empty table and its
  *                                 recovery kills stale VMMs (pid and start
  *                                 time) before serving.
- * source-map.json pins manager.c and the backends' start, so any change there
- * needs this audit again. Not claimed: that a VMM eventually exits, or that
+ * Re-checked at 34c097b (2026-12-29): the sites above are unchanged in kind
+ * (on_vm_exit; launch_prepare_done's prepare/stop, broker and be->start
+ * failures; hv_manager_shutdown); fc_start, vz_start and p_start still fail
+ * only before or at fork, and hv_priv_start returns be->start's result.
+ *
+ * Jobs (runner/src/jobs.c, since #37) hold slots through hv_manager_slot_alloc,
+ * hv_manager_slot_free and hv_manager_slot_take, outside slots.c's release
+ * functions. Audited at 34c097b against both disciplines above:
+ *   - own slot, once, then forgotten: h_jobs allocates; a failed journal
+ *     write frees that local slot and the job is never created; job_finish
+ *     (returns at once for a terminal job, so it runs once) frees the slot
+ *     unless fenced and sets slot = -1; recovery takes a journalled slot
+ *     (hv_manager_slot_take: only if in range and free) and either frees it
+ *     after extraction (job_recover_live, VMM confirmed gone) or keeps it
+ *     fenced; hv_jobs_shutdown forgets without freeing (the table goes with
+ *     the runner, as for runs).
+ *   - never freed while the job's VMM is alive: job_finish is reached only
+ *     before hv_priv_start (no process), after it fails (no process, as
+ *     above), or after job_vm_exit (reaped); a stop (job_stop: cancel,
+ *     deadline, output cap) only kills, and the slot goes when the exit is
+ *     seen. A VMM not confirmed gone at recovery keeps its slot fenced.
+ *   Not modelled here: the jobs' sequence is checked by this review, not by
+ *   check_release_lifecycle (whose events are a run's). A fenced slot is
+ *   never released by any code path (no site clears fenced), across
+ *   restarts too; see docs/audits/2026-12-29-formal-reconciliation.md.
+ * source-map.json pins manager.c, jobs.c and the backends' start, so any
+ * change there needs this audit again. Not claimed: that a VMM eventually exits, or that
  * the exit event is delivered (liveness); the no-leak property holds once
  * those events have occurred.
  *
  * Event-loop ownership: the table is not synchronized. Every caller runs on
  * the manager's event loop thread (launch_done, build_prep_done, finalize,
- * on_vm_exit, build_cleanup_vm), so the harness's sequential model is the
+ * on_vm_exit, build_cleanup_vm; jobs.c's h_jobs, job_finish and its
+ * recovery, before the API serves), so the harness's sequential model is the
  * only interleaving.
  *
  * Bounds: SLOTS = 4 table entries (the production table has
