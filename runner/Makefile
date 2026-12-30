@@ -166,7 +166,13 @@ TEST_BINS  := $(TESTS:tests/%.c=$(BUILD)/%)
 test: $(TEST_BINS) $(BUILD)/hull-vm-runner
 	@sh tests/check_priv_boundary.sh
 	@sh tests/check_sandbox_ports.sh
+	@sh tests/check_fault_hooks.sh $(BUILD)/hull-vm-runner
 	@for t in $(TEST_BINS); do echo "== $$t"; $$t || exit 1; done
+
+# The ledger's files, with the fault hooks: built from the sources directly, so
+# the hooks exist only in this test (tests/check_fault_hooks.sh checks the runner).
+$(BUILD)/test_ledger_io: tests/test_ledger_io.c src/ledger_io.c src/ledger.c src/ledger_io.h src/ledger.h
+	$(CC) $(CFLAGS) -DHV_FAULT_HOOKS -Itests -Ithird_party/utest -o $@ tests/test_ledger_io.c src/ledger_io.c src/ledger.c $(SANFLAGS)
 
 $(BUILD)/test_%: tests/test_%.c $(LIB_OBJS) $(GLUE) $(LIBHULL) $(LIBKEEL)
 	$(CC) $(CFLAGS) -Itests -Ithird_party/utest -o $@ $< $(LIB_OBJS) $(LIBHULL) $(LIBKEEL) $(GLUE) $(LIBHULL) $(LDLIBS) $(SANFLAGS)
