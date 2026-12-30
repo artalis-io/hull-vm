@@ -87,7 +87,9 @@ Records are kept apart from CI results in `docs/qualification.md`, and are only 
 tree they name.
 
 CI does run the libc models' differential test against glibc 2.39 (the `libc-models` job,
-`formal/models/difftest.sh`; "Assumptions: models"). It takes seconds and runs no proof.
+`formal/models/difftest.sh`; "Assumptions: models"), and with it the glibc half of the
+built-in models' properties (`formal/models/builtins/props.c`). It takes under a minute and
+runs no proof.
 
 ## Pins
 
@@ -145,12 +147,12 @@ glibc 2.39, Hull's library, the kernel) on the inputs involved. A proof does not
 models. The differential test below checks the libc models against glibc, but over bounded
 inputs, so it raises confidence and is not a proof of equivalence.
 
-| Area | Hand-written models | CBMC's own library models it also relies on |
+| Area | Hand-written models | CBMC's own library models it also relies on (`models/builtins/inventory.sh`) |
 |---|---|---|
-| `guest-args` | `strtol` (`__isoc23_strtol`), `strtok`, `snprintf` `"%s"` | `strchr`, `strcmp`, `strncmp`, `strlen` |
-| `drive-label` | `snprintf` text plus `%s`, `strncmp`; the filesystem (`opendir`, `readdir`, `closedir`, `open`, `pread`, `close`) | `memcpy`, `strcmp` |
-| `admission` | `hv_err_set` | none |
-| `parse-worker` | `sh_json_type`, `sh_json_write_kv_string`, `sh_json_write_kv_null` | none |
+| `guest-args` | `strtol` (`__isoc23_strtol`), `strtok`, `snprintf` `"%s"` | `strchr`, `strcmp`, `strncmp` (the `parse_cmdline` checks); `strlen` (`check_num`'s harness); `__errno_location` |
+| `drive-label` | `snprintf` text plus `%s`, `strncmp`; the filesystem (`opendir`, `readdir`, `closedir`, `open`, `pread`, `close`) | `memcpy`, `strcmp`, `__errno_location` |
+| `admission` | `hv_err_set` | `strcmp` (`check_admit_limits`'s harness) |
+| `parse-worker` | `sh_json_type`, `sh_json_write_kv_string`, `sh_json_write_kv_null` | `strlen` (`plain()`: `check_plain`, `check_names_ok`, `check_kv_scalar`) |
 | `slots` | none | none |
 
 A function with no model at all fails its check, because CBMC reports `no-body`. So a missing
@@ -174,7 +176,7 @@ about a function glibc does not have.
 | `HVM_MODEL_STRTOK_R` (for `hvj_parse`, F3; no harness uses it yet) | The first call passes a string. | glibc 2.39's `strtok_r`, saveptr included: a non-NULL `s` ignores `*save`. With no token left, `*save` is the terminating NUL and the result NULL. After a token, `*save` is the byte after its NUL, or the terminating NUL at the end of the string. | `strtok_r(NULL, d, save)` with `*save == NULL` (asserted; glibc dereferences NULL). | None yet. |
 | `HVM_MODEL_SNPRINTF_S` | The format is `"%s"`. The argument is a string. `size` is at most the destination's writable room (asserted: `__CPROVER_w_ok`). | Copies at most `size - 1` bytes and terminates. With `size` 0, `dst` is not touched and may be NULL. Returns the string's length. | Any other format (asserted). A NULL argument: the model faults, and glibc prints `(null)` (C leaves it undefined). Outputs longer than `INT_MAX` bytes (not tested; the init's strings are at most 4095 bytes). | `guest-args`: `g_mode` NUL-terminated within its 16 bytes (`check_key_mode` and every `domains()`), and `mode=build` taken (`check_parse_cmdline_values`). |
 | `HVM_MODEL_SNPRINTF_LIT_S` | The format is literal text and exactly one `%s`. The argument is a string. `size` is at most the destination's writable room (asserted). | Writes at most `size - 1` bytes of the output and terminates. With `size` 0, nothing is written. Returns the full output length. | Any other conversion, `%%`, no `%s`, or two (asserted). A NULL argument, and outputs longer than `INT_MAX` bytes, as above. | `drive-label`: `dev` is exactly `/dev/<name>` (`check_find_label_1`); the bounds of `p` and `dev`. |
-| `HVM_MODEL_STRNCMP` (CBMC 6.11.0's own gives an impossible result here, see below) | `a` and `b` are readable up to `n` bytes or their first NUL. | Compares at most `n` bytes as `unsigned char` and stops after the first NUL. Returns -1, 0 or 1. glibc returns other values with the same sign, which is all the C standard gives. | None. | `drive-label`: `.*`, `loop*` and `ram*` are skipped (`check_find_label_1`). Mutant `label-no-skip-loop`. |
+| `HVM_MODEL_STRNCMP` (chosen because CBMC 6.11.0's own once gave an impossible result here; at the current checks it no longer does, see "CBMC's own library models", B4) | `a` and `b` are readable up to `n` bytes or their first NUL. | Compares at most `n` bytes as `unsigned char` and stops after the first NUL. Returns -1, 0 or 1. glibc returns other values with the same sign, which is all the C standard gives. | None. | `drive-label`: `.*`, `loop*` and `ram*` are skipped (`check_find_label_1`). Mutant `label-no-skip-loop`. |
 
 **Fortification.** The guest init is built with `-D_FORTIFY_SOURCE=3`, so its `snprintf` is
 glibc's `__snprintf_chk`. That aborts when `size` exceeds the destination's known size, which
@@ -207,6 +209,44 @@ Each model also gets 200,000 seeded random inputs of any bytes (seed `0x68756c6c
 `--seed` and `--random` change them, and both are printed). Results are recorded in
 `docs/qualification.md`. A mismatch is a finding: either the model is fixed and its areas are
 proved again, or the difference is put in the contract above.
+
+### CBMC's own library models
+
+The proofs also go through CBMC 6.11.0's own models of `strlen`, `strchr`, `strcmp`,
+`strncmp` and `memcpy` (and, for `hvj_parse`, `memset`). They were assessed in
+`docs/audits/2026-12-30-cbmc-builtin-models.md`, and each is **adequate** for the properties
+that depend on it. No custom model replaces them. The evidence comes in three kinds:
+
+- **Proved of CBMC's model** (`models/builtins/cbmc.sh`, manual, the pinned CBMC):
+  - the properties in `models/builtins/props.c` for every byte value and every `size_t`, at
+    lengths 4 and 8, with signed and unsigned `char`;
+  - CBMC reports the reads and writes glibc's contract forbids (`oob.c`): no terminator, NULL,
+    `n` past the object, overlapping or short `memcpy`, `memset` past the end;
+  - the edges the contract allows verify (`oob.c`);
+  - the models give the C result on `strtok`-cut tokens (`context.c`);
+  - wrong versions of each function fail their property (`mutants.c`).
+- **Tested of glibc 2.39** (`difftest.sh`, CI's `libc-models` job): the same properties on
+  every input over a small alphabet that includes `0x80` and `0xff`, 269,541,628 inputs. This
+  runs plain, with the guest init's flags, and against the guest's own `libc.a`.
+- **Trusted:** that the pinned binary embeds the library source at the `cbmc-6.11.0` tag, that
+  the properties are the ones the proofs need (by review), and glibc beyond the tested inputs.
+
+| Function | CBMC 6.11.0's model (`src/ansi-c/library/string.c`) | Call sites reached by a proof | Preconditions the proofs rely on |
+|---|---|---|---|
+| `strlen` | Counts to the first NUL; every read bounds-checked | `parse_worker.c` `plain()`; `guest-args` `check_num`'s harness | Arguments terminated (true at every site) |
+| `strchr` | `src[i] == (char)c`, then stops at NUL; `strchr(s, 0)` is the terminator | `hull-vm-init.c` `parse_cmdline` (`'='`) | Arguments terminated: a found byte ends the scan, so an unterminated array after it is not reported (B2) |
+| `strcmp` | Bytes as `unsigned char`; returns -1/0/1; stops at a difference or a common NUL | `parse_cmdline`'s keys and `"poweroff"`; `find_label`'s volume name; the `guest-args` and `admission` harnesses' assertions | Only zero or non-zero is used (glibc's magnitudes differ, B5); arguments terminated (B2) |
+| `strncmp` | `n == 0` reads nothing and returns 0; otherwise as `strcmp`, at most `n` bytes | `parse_cmdline`'s `"hullvm."` prefix (`drive-label` uses `HVM_MODEL_STRNCMP`) | As `strcmp`. No check that uses it runs with `--no-simplify` ([#9777](https://github.com/diffblue/cbmc/issues/9777)). |
+| `memcpy` | Asserts no overlap, `r_ok(src, n)` and `w_ok(dst, n)`; copies with array primitives | `find_label`'s `memcpy(vol, sb + 120, 16)` | Built with `_FORTIFY_SOURCE=0` (the plain model). It rejects `memcpy(NULL, NULL, 0)` and overlap, which is stricter than glibc's behaviour and as strict as its contract (B3). |
+| `memset` (`hvj_parse`, not yet proved) | Asserts `w_ok(s, n)`; sets `(unsigned char)c` | `hull-vm-job.c` `memset(s, 0, sizeof *s)` | None beyond that. A zeroed pointer member reads back as NULL (`ok_memset_struct`). |
+
+`__errno_location` (`errno.c`) returns one thread-local `int`. It was reviewed, not tested.
+
+**drive-label's `strncmp` (B4).** With CBMC's own `strncmp` in place of `HVM_MODEL_STRNCMP`,
+`check_find_label_0` and `_1` verify, and the `label-no-skip-loop` mutant is still rejected. At
+two devices, both models fail on the same assertions. So the hand-written model is not needed
+at the current checks, and it does not fix the 2-device fault. It stays until the next
+`drive-label` change, which should go back to CBMC's own and prove the area again.
 
 ### The other models (per harness)
 
@@ -244,7 +284,9 @@ The same CBMC fault blocks `drive-label` for two or more devices:
   `dev` equal to the expected path while it reports the comparison as failed.
 - `--no-simplify` aborts on an internal invariant violation.
 - An earlier symptom was `strncmp("", "loop", 4) == 0`; the harness now stubs `strncmp` to the C
-  standard.
+  standard. With CBMC's own `strncmp`, `check_find_label_2` fails on the same two assertions
+  as with the stub, so the fault is not in `strncmp`'s model (`models/builtins/cbmc.sh`;
+  "CBMC's own library models", B4).
 
 `check_find_label_2` and `check_find_label_3` stay in the harness but out of `checks.json` until
 a CBMC release checks them soundly. Uniqueness is therefore not proven. The `DUP_LABEL=1` KVM test
