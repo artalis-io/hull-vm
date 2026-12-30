@@ -1949,3 +1949,84 @@ DUP_LABEL=1`; production (`e0ad137`) restored and checked afterwards.
 A first window stopped before the suite: the window script expected production's `runner.json`,
 not one naming the new build image. The installed file was correct; the script was fixed and the
 window run again.
+
+## `hv_admit_limits` proved (A1); admission and slots reconciled with `jobs.c` (#63, `7a8c8a4`)
+
+These are formal results only, run manually and kept separate from CI and the KVM runs
+(`formal/README.md`, "Evidence"). #63 changed only `formal/` and `docs/audits/`, with no runtime,
+image or packaging file. The review behind it is in
+`docs/audits/2026-12-29-formal-reconciliation.md`.
+
+- **Tree:** `7a8c8a4`, the head of #63 and merged as `9f5aba1`. The input was a `git archive` of
+  the commit plus Keel `f3dc96c` (the submodule commit it names). Every harness and pinned
+  source recorded in `report.json` has the SHA-256 of that commit's file.
+- **Tool:** CBMC 6.11.0, pinned in `formal/tools.json`. Fetched with `tools/formal.py --fetch` and
+  checksum-verified. `admission` uses `--sat-solver cadical`.
+- **Host:** core-1, 2026-12-29 23:26 CET to 2026-12-30 about 01:20 CET. All five areas ran.
+
+| Area | Checks | Properties | Mutants |
+|---|---|---|---|
+| `admission` | 7 hold | 1021 | 16 of 16 rejected |
+| `drive-label` | 2 hold | 784 | 4 of 4 rejected |
+| `guest-args` | 11 hold | 4422 | 5 of 5 rejected |
+| `parse-worker` | 6 hold; the three `count_nodes` checks are **provisional** | 614 | 5 of 5 rejected |
+| `slots` | 4 hold, and both witnesses are reachable as required | 320 | 8 of 8 rejected |
+
+### New in `admission`: A1
+
+| Check | What it proves | Bound | Properties |
+|---|---|---|---|
+| `check_limit_enforcement` | `hv_limit_enforcement` is exactly its table for any host facts and any limit index, out-of-range ones included | any ints | 68 hold |
+| `check_admit_limits` | A mandatory limit the host does not enforce is refused as `limit_not_enforceable`, naming the lowest such limit, whatever the requested values, with `eff` untouched. Otherwise a requested value outside 1..max is refused as `limit_over_ceiling`, naming the lowest. Both are `HV_REFUSED`, return -1, and set the error exactly once. Otherwise every valued limit is the request or the table's default, with no error set. | any host facts, any table, any `int64` requests, any flags | 287 hold |
+
+| Mutant | Rejected by |
+|---|---|
+| `limits-ceiling-before-enforceable` (the two loops swapped) | `check_admit_limits.assertion.2`–`.4` |
+| `limits-lower-off-by-one` | `.5`–`.7` |
+| `limits-upper-off-by-one` | `.7`–`.9` |
+| `limits-default-is-ceiling` | `.9` |
+| `limits-guest-enforced-accepted` | `.1`–`.4` |
+| `limits-mandatory-valued-only` | `.1`–`.4` |
+| `limits-highest-refusal-named` | `.3` |
+| `enforcement-vmm-caps-from-vm` | `check_limit_enforcement.assertion.1` |
+
+The other five admission checks and the other four areas gave the same property counts and
+mutant verdicts as at `2ecd97b` (above).
+
+### What these results depend on
+
+These results are **conditional**. Each holds within its stated bound, and only as far as the
+models and assumptions below are faithful.
+
+- **`parse-worker`'s `count_nodes` checks stay provisional.** CBMC 6.11.0 reports a
+  counterexample that cannot happen. The checks pass only with `--no-simplify` and a recursion
+  bound (`formal/README.md`, "Known tool issues"). This run does not change that.
+- **Hand-written libc models.** None of these models has yet been validated against the guest's
+  libc. A result that goes through a model holds only if the model matches glibc for the inputs
+  involved.
+
+  | Area | Model | What it replaces |
+  |---|---|---|
+  | `guest-args` | `__isoc23_strtol` | base-10 `strtol`, which glibc calls `__isoc23_strtol` under `_GNU_SOURCE` and CBMC does not model |
+  | `guest-args` | `strtok` | strtok |
+  | `guest-args` | `snprintf` | snprintf for `"%s"` |
+  | `drive-label` | `snprintf` | snprintf for literal text plus one `%s` |
+  | `drive-label` | `strncmp` | strncmp, because CBMC's own gives an impossible result |
+  | `drive-label` | `opendir`, `readdir`, `closedir`, `open`, `pread`, `close` | the environment, by design |
+  | `admission` | `hv_err_set` | `util.c` (a recorder) |
+  | `parse-worker` | `sh_json_type` and two `sh_json` writers | the Hull library |
+
+  For F3, a probe confirmed that CBMC 6.11.0's own `snprintf` is unconstrained (it satisfies
+  neither exact copy nor the return value), and that `strtok_r` has no model at all. So the
+  `strtok`, `snprintf` and `strtol` models are load-bearing for `guest-args` and `drive-label`.
+  Validating them is tracked as its own work, after which those areas are qualified again.
+- **Lifecycle assumptions** (`formal/README.md`). The in-flight counters and the job slots follow
+  their acquire and release discipline, and `vm_gone` is set only when no VMM lives. These were
+  established by review at `34c097b`, not proved. The review found that fenced job slots are
+  never released, that fenced jobs and runs torn down while their VMM lives are not counted in
+  `max_runs`, and that termination is sometimes assumed without evidence. That is runtime work
+  (audit F1, F2), not a property these results cover.
+- **Bounds and liveness.** As in each harness header. No eventual reclamation is claimed.
+
+Evidence is kept outside the repository: the run's log, `report.json` and the input archives,
+with their SHA-256 sums.
