@@ -12,6 +12,8 @@ The layout is the same as in the sibling projects. There is one directory per ar
 | `checks.json` | CBMC flags, the checks (entry, string length `length`, optional `unwind`, `unwindset`, `flags`, `defines` for the check's own build of the harness, and `expect`: `reachable` for a witness, `covered` for a coverage check) and **mutants**: one-line edits to a copy of the sources, each of which must make its named check fail. A check that no mutant fails proves less than it seems to. |
 | `source-map.json` | The reviewed SHA-256 of each source file the area stands for, which includes every repository file the harness is built from (headers too), and the list of review entries that accepted those pins. Any change to those files fails CI and the run until someone reconciles the harness and runs `tools/formal_pins.py review` ("Pins" below). |
 
+`known-defects/` holds reproductions of known defects of the pinned CBMC, each classified in `defects.json` with the verdicts it gives today. `tools/formal.py` runs them before any area and fails if a verdict changes or the pin moves ("Known tool issues").
+
 `tools.json` pins each tool by version and SHA-256. Only CBMC is pinned today. Lean or TLA+
 areas, if added, belong in this tree and get pinned here.
 
@@ -56,7 +58,7 @@ These are covered by tests instead:
 | Duplicate-label refusal (`find_label` with two or more devices: `EEXIST`) | CBMC 6.11.0 is unsound there (see below) | The KVM regression test `DUP_LABEL=1` (`runner/tests/e2e_kvm.sh`): a run with two drives labelled `data` must be refused with `EEXIST` |
 | The ledger's duplicate-generation fence (two records with one generation: both fenced) | The model draws generations from a counter (the assumption that `getentropy` never repeats one), so a duplicate never arises and no check can depend on the fence | The runtime PR's unit tests, and the implementation-level proof of reconstruction |
 | `hvj_parse` on symbolic lines with the production 4096-byte copy | Out of memory beyond 4 bytes of input (`docs/audits/2026-12-30-hvj-parse.md`) | The 66-byte proofs, the generalization argument (the audit), and the native test `runner/tests/test_hvj.c` and fuzzer `runner/fuzz/fuzz_hvj.c` at 4096 bytes, against the same specification |
-| `hvj_parse` with `LC_ALL` or `TZ` on symbolic lines | CBMC 6.11.0 drops the value's write (see below) | The fixed lines `real_env_keys` and `real_dup_env` at 4096; the native test and fuzzer |
+| `hvj_parse` with `LC_ALL` or `TZ` on symbolic lines | CBMC 6.11.0 drops the value's write ([diffblue/cbmc#9925](https://github.com/diffblue/cbmc/issues/9925), see below) | The fixed lines `real_env_keys` and `real_dup_env` at 4096; the native test and fuzzer |
 
 ## Lifecycle assumptions (target 5)
 
@@ -300,41 +302,54 @@ The same CBMC fault blocks `drive-label` for two or more devices:
 a CBMC release checks them soundly. Uniqueness is therefore not proven. The `DUP_LABEL=1` KVM test
 covers it instead.
 
-**A dropped write through a pointer to a row (`hvj-parse`).** CBMC 6.11.0 loses a write through a
-pointer to row 1 or 2 of a char array of arrays when that array is a struct member at a nonzero
-offset and the row index is symbolic. This is `hvj_parse`'s `snprintf(s->env[i], ...)` for
-`LC_ALL` and `TZ`. The reduction fails on the pinned CBMC, with or without `--no-simplify`,
-field sensitivity, `--arrays-uf-*`, `--refine` and CaDiCaL:
+**A lost write through a row pointer: [diffblue/cbmc#9925](https://github.com/diffblue/cbmc/issues/9925)
+(`hvj-parse`).** CBMC 6.11.0 is unsound for one construct: a write through a pointer to a row of
+a two-dimensional `char` array that is a struct member at a nonzero offset, with a symbolic row
+index. The write is lost for every row but row 0, on the stack and on the heap. The SSA lowers
+it to updates of row 0, guarded by `i * stride == j`. So the fault is not only a false alarm: a
+false assertion can verify. In `hvj-parse`, this is `hvj_parse`'s `snprintf(s->env[i], ...)` for
+`LC_ALL` (row 1) and `TZ` (row 2).
 
-```c
-typedef struct { const char *sub; char env[3][33]; } S;
-int nondet_int(void);
-void check(void)
-{
-    S s;
-    int i = nondet_int();
-    __CPROVER_assume(i >= 0 && i < 3);
-    char *d = s.env[i];
-    d[0] = '@';
-    assert(s.env[i][0] == '@');        /* CBMC: FAILURE */
-}
-```
-
-The SSA shows the write lowered to updates of `s.env[0][j]` guarded by `i * 33 == j`. So only
-row 0 is ever written. These cases are correct:
+Every option tried keeps the fault: `--no-simplify`, field sensitivity, `--arrays-uf-*`,
+`--refine` and CaDiCaL. These forms are handled correctly:
+- a direct `s.rows[i][0] = ...`;
+- a constant row;
 - the array at offset 0;
 - a one-dimensional member;
-- a plain two-dimensional global;
-- a direct `s.env[i][0] = ...`;
-- a constant row.
+- a plain two-dimensional global.
 
-No other area writes through such a pointer (`hv.h`'s `drive_paths[4][512]` is outside them).
+- **Workaround.** `hvj-parse`'s symbolic checks assume that the line has no `LC_ALL=` or `TZ=`
+  token (`run()` in its harness), so only row 0 (`LANG`) is ever written through such a pointer.
+  `LC_ALL` and `TZ` are covered by:
+  - its fixed 4096-byte lines (`real_env_keys`, `real_dup_env`), where the row is a constant,
+    which CBMC handles;
+  - the native test and the fuzzer.
+- **Regression.** The reproduction filed upstream is kept as `formal/known-defects/cbmc-9925.c`
+  and classified in `formal/known-defects/defects.json`. Before any area, `tools/formal.py` runs
+  it and requires today's verdicts:
+  - `false_success` verifies (the defect);
+  - `row_pointer_write` fails;
+  - the three controls verify.
 
-The fault is not only a false alarm: a write that is lost can hide a defect. So `hvj-parse`'s
-symbolic checks assume that the line has no `LC_ALL=` or `TZ=` token (`run()`), where only row 0
-(`LANG`) is written. Its fixed 4096-byte lines (`real_env_keys`, `real_dup_env`) cover `LC_ALL` and
-`TZ` with a constant row, which CBMC handles. The native test and fuzzer cover them too. Not yet
-reported upstream.
+  A different verdict fails the run, and so does a pinned CBMC other than 6.11.0. When an
+  upstream fix flips the first two, flip their expectations and revisit the `LC_ALL`/`TZ`
+  exclusion.
+- **Where the construct occurs.** I audited 2026-12-30, by `tools/formal_pins.py`'s include
+  closure, the files compiled into each harness:
+  - `HvJobSpec.env` (`guest/build/hull-vm-job.c`) is the only array of this shape that code
+    compiled into a harness writes through a row pointer.
+  - `hvj-parse`'s own `spec.h` has one too, but writes it only by direct index.
+  - The declarations `hv.h` `drive_paths[4][512]` and `hv_cgroup_jailer_args(..., char
+    store[4][96], ...)`, and Keel's `http_cors.h` `allowed_origins`, are included in the
+    `admission`, `parse-worker` and `slots` harnesses. No code compiled into those harnesses
+    writes them; the writers, `backend_proc.c` and `cgroup.c`, are not compiled into any harness.
+  - `backend_fc.c`, `backend_vz.c` and `jobs.c` have two-dimensional `char` arrays. They are
+    pinned only for assumption review, not compiled into any harness.
+
+  A harness that adds such a write needs the same treatment.
+
+This is one known defect. It does not make the rest of the toolchain free of soundness defects:
+see the other faults in this section.
 
 ### Reported upstream
 
@@ -346,6 +361,7 @@ at `df49d430` (2026-12-14). Each report gives the command, the versions and the 
 | A wrong verdict under the default simplifier: a recursive walk of a tagged union reads a NULL child | [diffblue/cbmc#9776](https://github.com/diffblue/cbmc/issues/9776) |
 | A wrong verdict under `--no-simplify`: `strncmp` on a struct's `char[256]` member | [diffblue/cbmc#9777](https://github.com/diffblue/cbmc/issues/9777) |
 | `--no-simplify` aborts in `lower_byte_update` ("constant size-of should imply fixed bit width") | an existing issue, [diffblue/cbmc#7893](https://github.com/diffblue/cbmc/issues/7893); reproducer added |
+| A wrong verdict under any options: a write through a pointer to a row of a two-dimensional `char` struct member at a nonzero offset, symbolic row, is lost (`hvj-parse`) | [diffblue/cbmc#9925](https://github.com/diffblue/cbmc/issues/9925); kept as the regression `formal/known-defects/cbmc-9925.c` |
 
 **A caveat on the workaround.** The `count_nodes` checks rely on `--no-simplify`. In #7893, a
 maintainer notes that parts of CBMC assume the simplifier's normal form, so `--no-simplify` is not

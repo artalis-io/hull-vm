@@ -30,6 +30,10 @@ For each area:
    check's properties are not vacuous for any branch it claims.
 A check's "defines" are preprocessor definitions for its own build of the
 harness (-D).
+6. Before any area, each known defect of the pinned CBMC
+   (formal/known-defects/defects.json) must reproduce exactly as classified,
+   and must have been classified against the pinned version; otherwise the
+   run fails, so a CBMC upgrade cannot pass without evaluating it.
 A JSON report with tool, input and source hashes is written to the output
 directory. CBMC comes from HV_CBMC (default: cbmc on PATH), with goto-cc and
 goto-instrument beside it; its version must match formal/tools.json.
@@ -264,6 +268,50 @@ def check_cbmc(area, cfg, output, record):
     return results
 
 
+def known_defects(output):
+    """formal/known-defects/defects.json: each reproduction of a known defect of
+    the pinned CBMC must give exactly its classified verdicts, and must have been
+    classified against the CBMC that formal/tools.json pins. A changed verdict or
+    a new pin fails the run: the defect, its workaround and the proofs that
+    depend on it must be evaluated again (formal/README.md, "Known tool
+    issues")."""
+    path = FORMAL / 'known-defects' / 'defects.json'
+    if not path.is_file():
+        return []
+    cbmc, goto_cc, _ = cbmc_tools()
+    want = pins()['cbmc']['version']
+    out = output / 'known-defects'
+    shutil.rmtree(out, ignore_errors=True)
+    out.mkdir()
+    results = []
+    for d in json.loads(path.read_text())['defects']:
+        if d['cbmc'] != want:
+            fail('known defect %s was classified against CBMC %s, but %s is pinned: evaluate it again'
+                 % (d['name'], d['cbmc'], want))
+        source = FORMAL / 'known-defects' / d['file']
+        program = out / (d['name'] + '.gb')
+        r = run([goto_cc, source, '-o', program])
+        (out / (d['name'] + '-cc.log')).write_text(r.stdout + r.stderr)
+        if r.returncode:
+            fail('known defect %s: goto-cc failed' % d['name'], r.stdout + r.stderr)
+        got = {}
+        for fn_name, expect in sorted(d['expect'].items()):
+            r = run([cbmc, program, '--function', fn_name] + d.get('flags', []), timeout=600)
+            log = r.stdout + r.stderr
+            (out / ('%s-%s.log' % (d['name'], fn_name))).write_text(log)
+            verdict = ('verified' if 'VERIFICATION SUCCESSFUL' in log else
+                       'failed' if 'VERIFICATION FAILED' in log else 'error')
+            got[fn_name] = verdict
+            if verdict != expect:
+                fail('known defect %s (%s): %s gave %s, classified %s: the defect has changed; evaluate '
+                     'it, its workaround and the proofs that depend on it again'
+                     % (d['name'], d['issue'], fn_name, verdict, expect), log)
+        print('== known defect %s (%s): reproduced as classified: %s'
+              % (d['name'], d['issue'], ', '.join('%s %s' % kv for kv in sorted(got.items()))))
+        results.append({'name': d['name'], 'issue': d['issue'], 'sha256': sha256(source), 'verdicts': got})
+    return results
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--output')
@@ -277,6 +325,7 @@ def main():
     output = Path(a.output).resolve()
     output.mkdir(parents=True, exist_ok=True)
     report = {'tools': pins(), 'areas': {}}
+    report['known_defects'] = known_defects(output)
     for area in a.area or areas():
         print('== ' + area)
         source_check(area)

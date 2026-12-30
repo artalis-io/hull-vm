@@ -1,0 +1,23 @@
+{
+  "about": "Known defects of the pinned CBMC that a proof here works around. tools/formal.py runs each reproduction before any area and fails if a verdict differs from its expectation, or if formal/tools.json pins a CBMC other than the one the expectations were classified against. Either means the defect, its workaround and the proofs that depend on it must be evaluated again (formal/README.md, \"Known tool issues\").",
+  "defects": [
+    {
+      "name": "cbmc-9925",
+      "issue": "https://github.com/diffblue/cbmc/issues/9925",
+      "classification": "known-defect (unsound: a write is lost)",
+      "construct": "a write through a pointer to a row of a two-dimensional char array that is a struct member at a nonzero offset, with a symbolic row index; on the stack and on the heap",
+      "file": "cbmc-9925.c",
+      "cbmc": "6.11.0",
+      "flags": [],
+      "expect": {
+        "false_success": "verified",
+        "row_pointer_write": "failed",
+        "control_direct_index": "verified",
+        "control_constant_row": "verified",
+        "control_zero_offset": "verified"
+      },
+      "workaround": "formal/hvj-parse: the symbolic checks exclude every line with an LC_ALL= or TZ= token (run() in harness.c), where hvj_parse writes s->env[1] or s->env[2] through such a pointer; the fixed 4096-byte lines and the native tests cover those keys.",
+      "when_fixed": "false_success fails and row_pointer_write verifies on a new pinned CBMC: flip the expectations, then revisit the LC_ALL/TZ exclusion in formal/hvj-parse."
+    }
+  ]
+}

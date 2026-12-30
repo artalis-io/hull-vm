@@ -42,8 +42,9 @@
  * A CBMC fault limits the reduced checks to LANG. CBMC 6.11.0 drops a write
  * through a pointer to row 1 or 2 of a char array of arrays that does not
  * start its struct. That is hvj_parse's snprintf into s->env[i] for LC_ALL
- * (1) and TZ (2), with i symbolic. formal/README.md, "Known tool issues",
- * has a 20-line reduction. So run() assumes the line has no LC_ALL= or TZ=
+ * (1) and TZ (2), with i symbolic (diffblue/cbmc#9925; formal/README.md,
+ * "Known tool issues"; the reproduction is formal/known-defects/cbmc-9925.c,
+ * checked before every run). So run() assumes the line has no LC_ALL= or TZ=
  * token at all. Those keys are checked by real_env_keys and real_dup_env
  * (concrete lines, so the index is a constant, which CBMC handles) and by
  * the native tests. The code path is the same statement for every key.
