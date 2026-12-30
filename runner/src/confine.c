@@ -47,14 +47,18 @@ static int j_setup(HvConfig *c, HvErr *e)
 #endif
 }
 
+/* The jail's and the per-VM cgroup's name: the slot generation, or the run
+ * id for a VM recorded before the ledger. */
+static const char *jail_id(const HvVm *vm) { return vm->spec.instance[0] ? vm->spec.instance : vm->spec.run_id; }
+
 static int j_place(const HvConfig *c, HvVm *vm, const char *vmm, HvErr *e)
 {
     vm->be.jailed = 1;
     vm->be.confiner = "jailer";
     vm->be.uid = (uid_t)(c->vm.jail_uid_base + vm->spec.slot);
     vm->be.gid = (gid_t)(c->vm.jail_uid_base + vm->spec.slot);
-    if (snprintf(vm->be.root, sizeof vm->be.root, "%s/%s/%s/root", c->vm.jail_base, vmm,
-                 vm->spec.run_id) >= (int)sizeof vm->be.root) {
+    if (snprintf(vm->be.root, sizeof vm->be.root, "%s/%s/%s/root", c->vm.jail_base, vmm, jail_id(vm)) >=
+        (int)sizeof vm->be.root) {
         hv_err_set(e, HV_FAILED, "confine", "jail path too long");
         return -1;
     }
@@ -66,6 +70,9 @@ static int j_place(const HvConfig *c, HvVm *vm, const char *vmm, HvErr *e)
         hv_err_set(e, HV_FAILED, "confine", "cannot chown %s", vm->be.root);
         return -1;
     }
+    /* The per-VM cgroup, after T1 and before the only fork (slot-ledger
+     * proposal §6): the jailer uses it as it is (--parent-cgroup, --id). */
+    if (vm->spec.instance[0] && hv_cgroup_vm_create(c, vm->spec.instance, e) != 0) return -1;
     return 0;
 }
 
@@ -90,7 +97,7 @@ static int j_wrap(const HvConfig *c, HvVm *vm, const char *exec, const char **ar
     int k = 0;
     argv[k++] = c->vm.jailer;
     argv[k++] = "--id";
-    argv[k++] = vm->spec.run_id;
+    argv[k++] = jail_id(vm);
     argv[k++] = "--exec-file";
     argv[k++] = exec;
     argv[k++] = "--uid";
@@ -108,7 +115,7 @@ static int j_wrap(const HvConfig *c, HvVm *vm, const char *exec, const char **ar
 
 static void j_ready(const HvConfig *c, const HvVm *vm)
 {
-    hv_cgroup_expose(c, vm->spec.run_id);
+    hv_cgroup_expose(c, jail_id(vm));
 }
 
 /* The jail is <base>/<vmm>/<run>/root: remove its top, from the recorded root

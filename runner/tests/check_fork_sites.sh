@@ -15,10 +15,10 @@ set -eu
 cd "$(dirname "$0")/../src"
 fail=0
 
-# 1. Within 30 lines after each "= fork();", the child calls hv_close_from3.
+# 1. Within 30 lines after each fork() or hv_fork_into_cgroup(), the child calls hv_close_from3.
 for f in *.c; do
     awk -v F="$f" '
-        /= fork\(\);/ { pending = NR; next }
+        /= .*(fork\(\);|hv_fork_into_cgroup\()/ { pending = NR; next }
         pending && /hv_close_from3\(\);/ { pending = 0 }
         pending && NR > pending + 30 { printf "%s:%d: fork() child without hv_close_from3\n", F, pending; bad = 1; pending = 0 }
         END { if (pending) { printf "%s:%d: fork() child without hv_close_from3\n", F, pending; bad = 1 } exit bad }
@@ -28,7 +28,7 @@ done
 # 2. Each backend's fork child: hv_gate_child, then hv_close_from3.
 for f in backend_*.c; do
     awk -v F="$f" '
-        /= fork\(\);/ { inchild = NR; gate = 0; next }
+        /= .*(fork\(\);|hv_fork_into_cgroup\()/ { inchild = NR; gate = 0; next }
         inchild && /hv_gate_child\(vm\);/ { gate = 1 }
         inchild && /hv_close_from3\(\);/ {
             if (!gate) { printf "%s:%d: VMM child closes descriptors without waiting on the gate\n", F, NR; bad = 1 }
@@ -46,4 +46,4 @@ if grep -n 'gated = 1\|write(g\[1\], "g"' $(ls *.c | grep -v '^priv\.c$'); then
 fi
 
 [ "$fail" = 0 ] || { echo "check_fork_sites: FAILED" >&2; exit 1; }
-echo "check_fork_sites: ok ($(grep -l '= fork();' *.c | tr '\n' ' '))"
+echo "check_fork_sites: ok ($(grep -lE '= .*(fork\(\);|hv_fork_into_cgroup\()' *.c | tr '\n' ' '))"

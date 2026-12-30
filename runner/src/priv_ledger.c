@@ -187,8 +187,12 @@ int hv_ledger_pid_evidence(const HvSlotRec *r)
 
 static int evidence(const HvSlotRec *r)
 {
-    /* No record of this boot's can survive a reboot... but macOS's boot
-     * identity is not yet established (§10), so only the backend decides. */
+#ifdef __linux__
+    /* No process survives a reboot, and the kernel regenerates boot_id on
+     * every boot (§8, §10: trusted OS semantics). macOS's boot identity is
+     * not yet established (§12.4), so there only the backend decides. */
+    if (strcmp(r->boot_id, G.L.env.boot_id) != 0) return HV_EV_GONE;
+#endif
     if (!G.be->evidence) return HV_EV_UNKNOWN;
     return G.be->evidence(G.c, r);
 }

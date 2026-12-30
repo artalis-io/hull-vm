@@ -359,6 +359,9 @@ typedef struct {
     char kernel[512], rootfs[512];
     HvDrive drives[4]; int ndrives;
     int vcpus, mem_mib, slot;
+    /* The slot generation this VM runs under (the ledger's): names its jail
+     * and per-VM cgroup. Empty: the run id does (a pre-ledger record). */
+    char instance[HV_LEDGER_GEN_LEN + 1];
     char guest_args[256];                   /* "hullvm.mode=run hullvm.port=8080 ..." */
     char log_path[512];
 } HvVmSpec;
@@ -578,6 +581,17 @@ void hv_cgroup_remove(const HvConfig *c, const char *run_id);
  * remove the cgroups. Returns the cgroups that still held processes. */
 int  hv_cgroup_sweep(const HvConfig *c);
 void hv_cgroup_expose(const HvConfig *c, const char *run_id);
+/* The slot ledger's Linux evidence (proposal §6, §8): the per-VM cgroup
+ * <cgroup_vms>/<generation>, made after T1 (hv_cgroup_vm_create: refuses an
+ * existing one), the VMM forked straight into it (hv_fork_into_cgroup:
+ * clone3(CLONE_INTO_CGROUP), no fallback), and the predicate: gone iff the
+ * runner's current subtree is cgroup2 and <generation> is absent, or
+ * reports populated 0 and is removed, and no process has the slot's uid;
+ * alive iff populated 1 (cgroup.kill is written); unknown otherwise. */
+int  hv_cgroup_vm_create(const HvConfig *c, const char *instance, HvErr *e);
+int  hv_cgroup_vm_open(const HvConfig *c, const char *instance);
+pid_t hv_fork_into_cgroup(int cgfd);
+int  hv_cgroup_evidence(const HvConfig *c, const HvSlotRec *r);
 
 /* ── capped logs ────────────────────────────────────────────────────────── */
 

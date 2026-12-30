@@ -473,6 +473,13 @@ int hv_config_load(HvConfig *c, const char *path, HvErr *e)
         hv_err_set(e, HV_USAGE, "bad_backend", "the process backend is test-only (dev mode)");
         goto out;
     }
+    /* The slot ledger's Linux evidence is the per-VM cgroup (slot-ledger
+     * proposal §8): without it no slot could ever be released on evidence. */
+    if (c->system && !strcmp(c->vm.backend, "firecracker") && !strcmp(c->vm.cgroups, "off")) {
+        hv_err_set(e, HV_USAGE, "bad_value",
+                   "system mode requires vm.cgroups \"auto\" (the slot ledger's evidence is the per-VM cgroup)");
+        goto out;
+    }
     /* Base paths are capped so every path derived from them fits its buffer. */
     if (strlen(c->state_dir) > 200 || strlen(c->vm.jail_base) > 200 || strlen(c->socket) > 100 ||
         strlen(c->vm.sandbox_base) > 60) {

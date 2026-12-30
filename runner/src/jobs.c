@@ -1826,6 +1826,7 @@ static void job_prep_done(void *ud)
     if (j->cancel_requested) return job_finish(j, JS_CANCELLED, "cancelled before the VM started");
     HvVmSpec *sp = &j->spec;
     snprintf(sp->run_id, sizeof sp->run_id, "%s", j->id);
+    snprintf(sp->instance, sizeof sp->instance, "%s", j->hold.gen);
     snprintf(sp->kind, sizeof sp->kind, "job");
     snprintf(sp->kernel, sizeof sp->kernel, "%s", J.c->vm.kernel);
     snprintf(sp->rootfs, sizeof sp->rootfs, "%s", J.c->vm.build_rootfs);
@@ -3145,6 +3146,7 @@ static void job_recover_live(Job *j)
         sp->drives[0] = sp->drives[1];
         sp->ndrives = 1;
         snprintf(sp->run_id, sizeof sp->run_id, "%s", j->id);
+        snprintf(sp->instance, sizeof sp->instance, "%s", j->hold.gen);
         snprintf(sp->kind, sizeof sp->kind, "job");
         snprintf(sp->kernel, sizeof sp->kernel, "%s", J.c->vm.kernel);
         snprintf(sp->rootfs, sizeof sp->rootfs, "%s", J.c->vm.build_rootfs);

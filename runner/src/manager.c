@@ -1355,6 +1355,7 @@ static void launch_done(void *ud)
     r->slot = r->hold.slot;
     HvVmSpec *sp = &r->spec;
     snprintf(sp->run_id, sizeof sp->run_id, "%s", r->id);
+    snprintf(sp->instance, sizeof sp->instance, "%s", r->hold.gen);
     snprintf(sp->kind, sizeof sp->kind, "run");
     snprintf(sp->kernel, sizeof sp->kernel, "%s", m->c->vm.kernel);
     snprintf(sp->rootfs, sizeof sp->rootfs, "%s", m->c->vm.rootfs);
@@ -1767,6 +1768,7 @@ static void build_prep_done(void *ud)
     }
     HvVmSpec *sp = &b->spec;
     snprintf(sp->run_id, sizeof sp->run_id, "%s", b->id);
+    snprintf(sp->instance, sizeof sp->instance, "%s", b->hold.gen);
     snprintf(sp->kind, sizeof sp->kind, "build");
     snprintf(sp->kernel, sizeof sp->kernel, "%s", m->c->vm.kernel);
     snprintf(sp->rootfs, sizeof sp->rootfs, "%s", m->c->vm.build_rootfs);
