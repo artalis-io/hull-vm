@@ -375,6 +375,64 @@ sockets, host files, the runner's socket and the network, and to fork, exec and 
 - the install is for a single operator, with the pool size as the host's cap on concurrent VMs.
   It is not resource isolation between mutually untrusted tenants.
 
+## Slot ledger: operations, recovery and rollback
+
+The slot ledger (`state/slots/`, docs/proposals/2026-12-30-slot-ledger.md) owns every VM slot.
+A slot is reusable only after its VMM is proved gone. Until then it is **fenced**, counted
+against `max_runs`, and probed again with backoff (1 s, doubling, a 30 s cap).
+
+**Watch it:** `GET /v1/health` includes `ledger`:
+- every fenced slot, with its state, generation (or why the generation is unknown), age,
+  attempts, next attempt and last result;
+- probes in flight, `stale_results` and `write_failures`;
+- `orphans_unresolved` and `draining`.
+
+**Commands** (`sudo hull-vm-runner --config /etc/hull-vm/runner.json ledger ...`):
+
+| Command | Runner | What it does |
+|---|---|---|
+| `status` | running or stopped | Read-only: the marker and every slot not released. |
+| `probe SLOT` | running | Probe a fenced slot now (resets its backoff). It cannot release anything the evidence does not. |
+| `drain` | running | No new VM is admitted (`draining`). VMs already running finish normally. |
+| `release SLOT --generation G` | **stopped** | Release on the runner's own evidence; refused unless it is gone. |
+| `release SLOT --generation G --host-quiescent` | **stopped** | As above, or if the tool itself finds the host quiet: no runner process, no recorded VMM process, and on Linux no populated per-VM cgroup and no slot-uid process. On macOS it also needs no pool-uid process and every pool domain torn down. On macOS this cannot pass until the system-mode qualification pins bootout's "absent" result. |
+| `release SLOT --generation unknown --host-quiescent` | **stopped** | For a slot whose record is missing or unreadable. The file moves to `state/slots/quarantine/` (kept) and a fresh released record is written. |
+| `status --require-empty --operator-confirmed` | **stopped** | The rollback check (below). |
+
+There is no `--force`. Every `release` and every `status --require-empty` goes to
+`state/slots/ADMIN.log`.
+
+**Upgrade from a pre-ledger runner (d70b959).**
+- The first start migrates. Every slot is written fenced (reason `migration`) with a fresh
+  generation, and only then is the ledger initialized. A crash at any point resumes.
+- On Linux the startup probes release every migration slot whose cgroup is gone and whose uid
+  has no process.
+- On macOS, automatic reclamation is report-only until its qualification. Slots there are
+  released with `ledger release` (runner stopped) after the conditions above.
+
+**Rollback to a pre-ledger runner** (refused unless every step completes):
+1. `ledger drain`: no new VM is admitted.
+2. Wait until `ledger status` lists no slot, and every fence has been resolved by evidence.
+   Nothing is forced. Then stop the runner.
+3. `ledger status --require-empty --operator-confirmed`. It takes the lock, requires every slot
+   released, none unknown, and a quiet host. Only then does it write the marker `rolled_back`,
+   durably.
+4. Install the older runtime. Keep `state/slots/`, `ADMIN.log` and `quarantine/` where they
+   are; nothing there is deleted.
+5. The next ledger runner start migrates again (`after-rollback`): every slot is re-fenced with
+   a fresh generation and released only on evidence.
+
+If the older runtime was installed without this procedure, every start still re-checks the
+released slots and the per-VM cgroups. A slot whose identity is not quiet is fenced.
+
+**The runner refuses to serve when:**
+- the ledger cannot be opened: a missing marker with records present, an entry that is not the
+  ledger's, `LEDGER.lock` held by someone else, or an unreadable marker;
+- a per-VM cgroup, or a process on a pool account, outside the ledger cannot be ended
+  (`ledger_ambiguous`).
+
+Resolve the cause (see `ledger status` and the log), then start it again.
+
 ## Troubleshooting
 
 - `cannot reach the runner`: the service is down, or you are not in `hull-vm` yet (relog).

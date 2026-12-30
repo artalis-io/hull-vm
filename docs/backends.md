@@ -124,6 +124,35 @@ The `sandbox` provider (macOS):
 8. **Images.** Built with docker from a digest-pinned Ubuntu base. Signing and distributing image
    sets for other platforms is open.
 
+9. **Termination evidence (the slot ledger).** A slot is released only when the backend's
+   evidence for its generation is "gone" (`HvBackend.evidence`, or `reclaim` for a blocking
+   protocol). These are trusted OS semantics, not proved:
+   - **Linux (kernel-backed):**
+     - cgroup v2's `populated` and `rmdir` semantics, and `cgroup.kill`;
+     - `clone3(CLONE_INTO_CGROUP)` starts the child inside the cgroup;
+     - no other privileged actor moves processes into or out of the runner's delegated
+       subtree;
+     - the jailer and Firecracker stay inside `vms/<generation>`, as shown at jailer v1.18.0;
+     - systemd removes a unit's cgroup only when it is empty;
+     - `boot_id` is regenerated on every boot.
+   - **macOS (protocol-backed):** these behaviours were observed in the spikes and are not
+     documented by Apple:
+     - launchd tears down a host's process-scoped services when the host exits;
+     - it spawns none into a dead host's domain;
+     - with no process of uid U left and the domain torn down, nothing re-creates a uid-U process
+       unless a uid-U process or a request on U's behalf asks for it;
+     - an XPC service runs as the requesting uid.
+
+     `kern.bootsessionuuid` is not yet established as a boot identity. All of these are
+     checked by the macOS system-mode qualification.
+   - **Development (the process backend, and Firecracker without cgroups):** the recorded pid
+     and start time, documented as weaker. System mode refuses this evidence.
+   - **Durability:** the ledger relies on "what was acknowledged is durable" and on atomic
+     rename, for ext4 (Linux qualification hosts) and APFS with `F_FULLFSYNC`. Other
+     filesystems are not qualified.
+
+   A new backend supplies its own evidence predicate and states its assumptions here.
+
 ## Roadmap
 
 1. **Linux x86-64 (done).**
