@@ -182,6 +182,10 @@ LEDGER_HOOKED := $(BUILD)/ledger_io.o $(BUILD)/ledger_store.o
 $(BUILD)/test_ledger_store: tests/test_ledger_store.c src/ledger_store.c src/ledger_io.c src/ledger_store.h src/ledger_io.h $(LIB_OBJS) $(GLUE) $(LIBHULL) $(LIBKEEL)
 	$(CC) $(CFLAGS) -DHV_FAULT_HOOKS -Itests -Ithird_party/utest -o $@ tests/test_ledger_store.c src/ledger_store.c src/ledger_io.c $(filter-out $(LEDGER_HOOKED),$(LIB_OBJS)) $(LIBHULL) $(LIBKEEL) $(GLUE) $(LIBHULL) $(LDLIBS) $(SANFLAGS)
 
+# The macOS termination protocol's sequence, with the pool fault hooks.
+$(BUILD)/test_pool_reclaim: tests/test_pool_reclaim.c src/pool_reclaim.c $(LIB_OBJS) $(GLUE) $(LIBHULL) $(LIBKEEL)
+	$(CC) $(CFLAGS) -DHV_FAULT_HOOKS -Itests -Ithird_party/utest -o $@ tests/test_pool_reclaim.c src/pool_reclaim.c $(filter-out $(BUILD)/pool_reclaim.o,$(LIB_OBJS)) $(LIBHULL) $(LIBKEEL) $(GLUE) $(LIBHULL) $(LDLIBS) $(SANFLAGS)
+
 $(BUILD)/test_%: tests/test_%.c $(LIB_OBJS) $(GLUE) $(LIBHULL) $(LIBKEEL)
 	$(CC) $(CFLAGS) -DHV_TEST_BUILD='"$(BUILD)"' -Itests -Ithird_party/utest -o $@ $< $(LIB_OBJS) $(LIBHULL) $(LIBKEEL) $(GLUE) $(LIBHULL) $(LDLIBS) $(SANFLAGS)
 

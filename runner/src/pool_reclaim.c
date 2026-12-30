@@ -30,6 +30,16 @@
 #endif
 
 #define HV_POOL_RECLAIM_AUTO 0   /* §12.3: report-only until §12.4 is accepted */
+
+#ifdef HV_FAULT_HOOKS
+/* Test builds only (tests/check_fault_hooks.sh checks the runner has none):
+ * §12.4's "failed bootout" and "incomplete enumeration" cases. A hook that
+ * returns >= 0 replaces the teardown's classification, or the snapshot's
+ * count; -1 from the snapshot hook makes the enumeration incomplete; -2
+ * from either leaves the real call in place. */
+int (*hv_pool_fault_bootout)(int slot);
+int (*hv_pool_fault_snapshot)(uid_t u);
+#endif
 #define POOL_PREFIX "_hullvm"
 
 /* ── U: only from configuration and the record (§12.2) ──────────────────── */
@@ -82,6 +92,15 @@ static const char *const BOOTOUT_NAME[] = {"torn_down", "absent", "failed"};
 
 int hv_pool_bootout(const HvConfig *c, int slot, const char *gen, uint32_t rec_uid, const char *caller)
 {
+#ifdef HV_FAULT_HOOKS
+    if (hv_pool_fault_bootout) {
+        int f = hv_pool_fault_bootout(slot);
+        if (f >= 0) {
+            hv_log("pool teardown (fault hook)", "\"slot\":%d,\"result\":%d", slot, f);
+            return f;
+        }
+    }
+#endif
     char why[200] = "";
     if (hv_pool_uid_ok(c, slot, rec_uid, why, sizeof why) != 0) {
         hv_log("pool teardown refused", "\"slot\":%d,\"generation\":\"%s\",\"caller\":\"%s\",\"why\":\"%s\"", slot,
@@ -120,6 +139,16 @@ int hv_pool_bootout(const HvConfig *c, int slot, const char *gen, uint32_t rec_u
 
 int hv_pool_snapshot(uid_t u, pid_t *pids, int cap, int *count)
 {
+#ifdef HV_FAULT_HOOKS
+    if (hv_pool_fault_snapshot) {
+        int f = hv_pool_fault_snapshot(u);
+        if (f == -1) return -1;
+        if (f >= 0) {
+            *count = f;
+            return 0;
+        }
+    }
+#endif
 #ifdef __APPLE__
     /* Complete only if a call returned fewer pids than the buffer holds. */
     int size = 64;
@@ -160,9 +189,11 @@ static void kill_uid(uid_t u)
 {
 #ifdef __APPLE__
     pid_t pids[512];
+    memset(pids, 0, sizeof pids);         /* only pids the snapshot filled are ever signalled */
     int n = 0;
     if (hv_pool_snapshot(u, pids, 512, &n) != 0) return;
     for (int i = 0; i < n && i < 512; i++) {
+        if (pids[i] <= 0) continue;
         struct proc_bsdinfo bi;
         if (proc_pidinfo(pids[i], PROC_PIDTBSDINFO, 0, &bi, sizeof bi) != (int)sizeof bi) continue;
         if (bi.pbi_uid == u || bi.pbi_ruid == u) (void)kill(pids[i], SIGKILL);
@@ -174,7 +205,7 @@ static void kill_uid(uid_t u)
 
 /* ── the sequencer (§12.3) ──────────────────────────────────────────────── */
 
-int hv_pool_reclaim(const HvConfig *c, const HvSlotRec *r, const char *caller)
+int hv_pool_reclaim_decide(const HvConfig *c, const HvSlotRec *r, const char *caller, const char **step_out)
 {
     const char *step = "helper", *detail = "";
     int decision = HV_EV_UNKNOWN;
@@ -220,7 +251,14 @@ report:
            "\"detail\":\"%s\"",
            r->slot, r->generation, (unsigned)r->uid, caller, step,
            decision == HV_EV_GONE ? "release" : "keep the fence", detail);
-    if (!HV_POOL_RECLAIM_AUTO) return HV_EV_UNKNOWN;
+    if (step_out) *step_out = step;
+    return decision;
+}
+
+int hv_pool_reclaim(const HvConfig *c, const HvSlotRec *r, const char *caller)
+{
+    int decision = hv_pool_reclaim_decide(c, r, caller, NULL);
+    if (!HV_POOL_RECLAIM_AUTO) return HV_EV_UNKNOWN;   /* report-only (§12.3) */
     return decision;
 }
 
