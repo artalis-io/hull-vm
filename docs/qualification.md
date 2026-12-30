@@ -2287,3 +2287,112 @@ This is not a new record for `ledger` or `guest-args`. Their own records stand f
 Evidence is kept outside the repository, with a `MANIFEST.sha256` (the `a6543e9` evidence is
 kept as history): the run's log and `report.json`, every CBMC log, the known-defect logs, the
 native test and fuzz logs, the smoke run, and the scripts.
+
+## `hvj_parse` after the parser hardening (#72, `0ddc351`): hvj-parse, guest-args and drive-label proved again
+
+#72 changes the guest's boot-line parsing:
+- `hvj_parse` refuses a second `hullvm.job`;
+- every refusal clears `*s`;
+- both copies are guarded by `hvj_fits` (`r >= 0 && r < size`);
+- `read_cmdline` reads the whole line or none of it (`hvj_read_all`).
+
+`formal/hvj-parse` follows the new behaviour (audit, section 7). Its proof boundaries, the 66-byte
+configuration and the `LC_ALL`/`TZ` exclusion are unchanged. The earlier records (`a6543e9`,
+`cbc31b7`) are history: they do not cover the changed parser.
+
+- **Tree:** `0ddc351`, the head of `guest-parser-hardening`: `9c51899` (the parser), `b0653fb`
+  (the guest-args and drive-label pin reviews), `0ddc351` (this area).
+  - Fresh clones with Keel at `f3dc96c`; one ran the proofs, the other the native tests.
+  - The proof clone was still clean after the runs.
+- **Host and tools:** core-1, 2026-12-30. The pinned CBMC 6.11.0 ran with MiniSat, each process
+  under `nice 10` with a 32 GiB address-space limit. Hull `v0.30.3`, gcc 13.3.0, clang 18.1.3.
+- **Before the run:** `formal_pins.py check` passed (7 areas), and `test_formal_pins.py` passed
+  22 tests.
+- **Every run started with the known defect:** `cbmc-9925` reproduced as classified.
+- **Runs:** three `tools/formal.py --area` runs, one per area, side by side, 19:13–20:41 UTC.
+
+### hvj-parse: 33 checks, 10259 properties; 17 of 17 mutants rejected (1 h 10 min, peak 8.5 GB)
+
+| Kind | Results |
+|---|---|
+| `real_*` (4096) | `null_and_empty` 371, `fits_4094` 380, `fits_4095` 380, `refused_4096` 393, `refused_4097` 393, `env_keys` 382, `dup_env` 389 |
+| Reduced (66) | `any_line` 877, `job_value` 891, `env_value` 891, `env_key` 891, `env_dup` 893, `job_dup` 893, `value_max` 907, `boundary` 891, `long` 389 |
+| New unit checks | `check_fits` 2 (any `int r`, any `size_t size`); `check_value_ok` 46 |
+| Witnesses (7, all reachable) | `job_value_build`, `job_value_test`, `env_value_set`, `env_key_set`, `job_dup_refused_after_valid`, `value_max_32`, `boundary_longest_accepted` |
+| Coverage (8, all pass) | `any_line` 47, `job_value` 37, `env_value` 65, `env_key` 67, `job_dup` 35, `env_dup` 63, `boundary` 65, `long` 10 goals reached. Every unreached block is listed with its reason in `checks.json`. |
+
+**Coverage across all constructions.** Every block of `hvj_parse`, `hvj_value_ok` and `hvj_fits` is
+reached by some construction, apart from:
+- NULL, reached by the fixed `real_null_and_empty`;
+- the copy into `env[i]` not fitting (`116/53`), which is unreachable after `hvj_value_ok`;
+- two compiled fall-throughs after `goto bad` (`115/48`, `116/54`).
+
+The property counts are higher than at `cbc31b7` because of the new assertions (the clear on
+refusal) and the new `hvj_fits` calls.
+
+**Mutants and the checks that rejected them:**
+- `no-memset` and `no-job-required`: `check_any_line`;
+- `no-clear-on-refusal`, `no-equals-ignored` and `key-prefix-match`: `check_env_key`;
+- `truncated-accepted` and `copy-one-short`: `check_boundary`;
+- `truncated-accepted-4096`: `real_refused_4096`;
+- `negative-accepted`: `check_fits`;
+- `any-job-value` and `space-only-first-delim`: `check_job_value`;
+- `dup-job-accepted`: `check_job_dup`;
+- `dup-env-accepted`: `check_env_dup`;
+- `value-33-accepted`: `check_value_ok`;
+- `empty-value-accepted` and `no-charset-check`: `check_env_value`;
+- `value-copy-short`: `check_value_max`.
+
+**The negative `snprintf` branch.** `hvj_parse` cannot reach it through the snprintf model: the
+model returns the string's length, and glibc returns -1 only for an output over `INT_MAX` bytes.
+So it is proved on `hvj_fits` alone, for every argument (`check_fits`), and `negative-accepted`
+is rejected there.
+
+### guest-args: 11 checks, 4482 properties; 5 of 5 mutants rejected (1 h 27 min, peak 4.1 GB)
+
+The checks hold with #68's counts:
+- `check_num` 149;
+- `check_parse_cmdline_bytes` 411;
+- the eight `check_key_*` 441 each;
+- `check_parse_cmdline_values` 394.
+
+The mutants are rejected as before:
+- `num-no-end-check` and `num-no-lower-bound` by `check_num`;
+- `port-lower-bound` by `check_key_port`;
+- `input-range` by `check_key_input`;
+- `port-ignored` by `check_parse_cmdline_values`.
+
+`parse_cmdline` is unchanged. `read_cmdline` (`hvj_read_all`) stays outside the area, covered by
+#72's unit tests.
+
+### drive-label: 2 checks, 794 properties; 4 of 4 mutants rejected
+
+- The checks hold with #68's counts: `check_find_label_0` 396 and `check_find_label_1` 398.
+- `label-no-magic`, `label-short-read`, `label-no-skip-loop` and `label-fd-leak` are rejected by
+  `check_find_label_1`.
+
+### Native tests and fuzzing at 4096 (not proofs)
+
+- `make -C runner test`, from the second clone, passes every suite. That includes `test_hvj`
+  (7 tests, now also checking the clear on refusal and the refused duplicate job) and #72's
+  `test_units` (45 tests).
+- `fuzz_hvj` ran 600 s with `-seed=1`: 29,750,693 executions and 5,011 new units, with no crash
+  and no divergence from `spec.h` (the clear on refusal included).
+
+### What these results depend on
+
+As in the `a6543e9` record:
+- the bounds;
+- the generalization argument;
+- the CBMC fault [diffblue/cbmc#9925](https://github.com/diffblue/cbmc/issues/9925) and the
+  `LC_ALL`/`TZ` exclusion;
+- the shared libc models, differentially validated against glibc 2.39;
+- CBMC's own models, assessed in #70.
+
+`hvj_parse` is not fully verified.
+
+Evidence is kept outside the repository, with a `MANIFEST.sha256`:
+- the three runs' logs and `report.json`, and every CBMC log;
+- the native test and fuzz logs, and the fuzz corpus;
+- the scripts;
+- the preflight, which is not a record.
