@@ -118,7 +118,7 @@ UTEST(ledger, encode_refuses_a_small_buffer_and_invalid_records)
     char b[HV_LEDGER_BYTES_MAX + 1];
     int k = hv_ledger_rec_encode(&r, b, sizeof b);
     ASSERT_GT(k, 0);
-    char small[64];
+    char small[HV_LEDGER_BYTES_MAX + 1];                           /* a real k-byte buffer */
     EXPECT_EQ(-1, hv_ledger_rec_encode(&r, small, (size_t)k));      /* no room for the NUL */
     EXPECT_EQ(k, hv_ledger_rec_encode(&r, b, (size_t)k + 1));
     r.seq = 0;
