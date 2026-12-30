@@ -2117,3 +2117,119 @@ include the library and were not run again. Their #63 results stand.
 Evidence is kept outside the repository, with a `MANIFEST.sha256`: the run's logs, each
 `report.json`, the difftest output (including the run against the models as first moved), the
 run scripts, and the `01ade27` run.
+
+## `hvj_parse` checked: bounded proofs at 4096 and 66 bytes, native tests at 4096 (F3, `a6543e9`)
+
+These are formal results and native tests, run manually on core-1 and kept separate from the KVM
+runs. The branch adds `formal/hvj-parse/`, a native test and a fuzzer, two `tools/formal.py`
+features and documentation. Its only guest change is #71's `HVJ_LINE_MAX` (the init binary is
+byte-identical; #71 has the digests). The review is in `docs/audits/2026-12-30-hvj-parse.md`.
+**This is not a full verification of `hvj_parse`.** The audit separates what each result
+establishes.
+
+- **Tree:** `a6543e9`, the head of `formal-hvj-parse`, stacked on #71 (`835a571`) on `main` after
+  #68. It was a fresh clone of the pushed branch, with Keel at `f3dc96c`, and the clone was still
+  clean after the run. The harness's SHA-256 in `report.json` is that commit's
+  (`27404f7e…`), and so is every pinned source's.
+- **Host:** core-1, 2026-12-30. Linux 7.2.15 x86-64, glibc `2.39-0ubuntu8.12`, gcc 13.3.0,
+  clang 18.1.3, Python 3.12.3.
+- **Tools:** CBMC 6.11.0, pinned in `formal/tools.json`, run with its default MiniSat. Hull
+  `v0.30.3` (`HULL_VERSION`), for `make -C runner test`.
+- **Before the run:** `formal_pins.py check` passed (6 areas), and `test_formal_pins.py` passed
+  22 tests.
+- **Proofs:** `tools/formal.py --area hvj-parse`, 15:15–16:22 UTC: 1 h 07 min, peak 8.5 GB.
+  Every check ran under `nice 10` with a 32 GiB address-space limit.
+- **Costs:** a second pass, 16:23–17:40 UTC, ran each check with `--verbosity 8` under
+  `/usr/bin/time -v` from the same clone (`metrics/`). The verdicts were the same.
+
+### Proofs
+
+| Check | Copy | Properties | Variables / clauses | Symex / solver | Peak RSS | Wall |
+|---|---|---|---|---|---|---|
+| `real_null_and_empty` | 4096 | 364 | — (constant) | 0.1 s / — | 44 MB | 0:00 |
+| `real_fits_4094` | 4096 | 373 | — | 77 s / — | 229 MB | 1:17 |
+| `real_fits_4095` | 4096 | 373 | — | 77 s / — | 229 MB | 1:17 |
+| `real_refused_4096` | 4096 | 375 | — | 34 s / — | 122 MB | 0:34 |
+| `real_refused_4097` | 4096 | 375 | — | 34 s / — | 122 MB | 0:35 |
+| `real_env_keys` | 4096 | 375 | — | 82 s / — | 231 MB | 1:23 |
+| `real_dup_env` | 4096 | 370 | — | 3 s / — | 53 MB | 0:03 |
+| `check_any_line` (12 bytes) | 66 | 853 | 3.0M / 13.5M | 5 s / 47 s | 2.1 GB | 0:56 |
+| `check_job_value` (6) | 66 | 867 | 3.5M / 11.8M | 7 s / 24 s | 2.0 GB | 0:35 |
+| `check_env_value` (4) | 66 | 867 | 7.4M / 17.2M | 16 s / 29 s | 3.4 GB | 0:52 |
+| `check_env_key` (8) | 66 | 867 | 7.8M / 25.6M | 16 s / 54 s | 4.5 GB | 1:18 |
+| `check_env_dup` (2 + 2) | 66 | 869 | 11.0M / 30.5M | 24 s / 51 s | 5.7 GB | 1:26 |
+| `check_job_dup` (5 + 5) | 66 | 874 | 7.4M / 27.6M | 15 s / 59 s | 4.6 GB | 1:23 |
+| `check_value_max` (31–33) | 66 | 883 | 11.3M / 34.6M | 28 s / 58 s | 6.1 GB | 1:37 |
+| `check_boundary` (63 + 4) | 66 | 867 | 13.8M / 35.5M | 32 s / 58 s | 7.0 GB | 1:44 |
+| `check_long` (68) | 66 | 382 | 0.8M / 3.9M | 1 s / 6 s | 0.7 GB | 0:08 |
+
+All 16 checks hold, 9934 properties in all. Every loop bound is proven sufficient
+(`--unwinding-assertions`), including the token-loop bound `hvj_parse.1` of each check. The
+`real_*` lines are constant, so CBMC decides them during symbolic execution, and no SAT formula
+is built.
+
+**Witnesses** (each refutes exactly its own assertion): `job_value_build`, `job_value_test`,
+`env_value_set`, `env_key_set`, `job_dup_last_build`, `job_dup_last_test`, `value_max_32` (a
+32-byte value taken) and `boundary_longest_accepted` (a 65-byte line accepted). They cost the same
+as their checks: 0:35–1:50 and 2.0–7.0 GB.
+
+**Coverage** (`--cover location` on the checks' own constructions; every block of `hvj_parse` and
+`hvj_value_ok`, apart from the listed blocks, which checks.json gives with reasons):
+
+| Check | Reached | Allowed unreached | Wall, peak |
+|---|---|---|---|
+| `cover_any_line` | 40 | 22 | 1:25, 2.2 GB |
+| `cover_job_value` | 29 | 33 | 1:12, 2.1 GB |
+| `cover_env_value` | 53 | 9 | 1:58, 3.7 GB |
+| `cover_env_key` | 55 | 7 | 4:54, 5.2 GB |
+| `cover_env_dup` | 51 | 11 | 4:02, 6.3 GB |
+| `cover_boundary` | 53 | 9 | 8:19, 8.5 GB |
+| `cover_long` | 8 | 54 | 0:18, 0.8 GB |
+
+Together, the reduced constructions reach every block apart from NULL (`91/4`). The fixed
+`real_null_and_empty` reaches that one.
+
+**Mutants:** 15 of 15 are rejected, each by its named check:
+
+| Mutant | Check |
+|---|---|
+| `no-memset`, `no-job-required` | `check_any_line` |
+| `truncated-accepted`, `copy-one-short` | `check_boundary` |
+| `truncated-accepted-4096` | `real_refused_4096` |
+| `any-job-value`, `space-only-first-delim` | `check_job_value` |
+| `first-job-wins` | `check_job_dup` |
+| `dup-env-accepted` | `check_env_dup` |
+| `no-equals-ignored`, `key-prefix-match` | `check_env_key` |
+| `value-33-accepted`, `value-copy-short` | `check_value_max` |
+| `empty-value-accepted`, `no-charset-check` | `check_env_value` |
+
+### Native tests and fuzzing (the production 4096-byte copy; not proofs)
+
+- `make -C runner test`, from a second fresh clone of `a6543e9`, with gcc 13.3.0. All suites pass,
+  `test_hvj` included (7 tests: the cases in the audit, section 4, and 200,000 seeded random lines
+  of 0–4200 bytes against `spec.h`). `test_hvj.c` builds without warnings. It also passes on
+  macOS (clang, Apple arm64).
+- `fuzz_hvj`, built with clang 18 (`-fsanitize=fuzzer,address,undefined`) from the same sources,
+  ran 600 s with `-seed=1`: 30,607,499 executions, 6,166 new units, no crash, no divergence from
+  `spec.h`. ASan reserves more address space than the 32 GiB limit allows, so the fuzzer ran
+  without it, with `-rss_limit_mb=4096`; it peaked at 489 MB. On this macOS host, ASan hangs in
+  its initialization for every fuzz target, which is an environment problem. CI's
+  `fuzz-smoke` job runs `fuzz_hvj` with the others.
+
+### What these results depend on
+
+- **The bounds.** The 66-byte copy is a verification build (`HVJ_VERIFY`); its proofs do not
+  establish correctness at 4096. At 4096, only the seven fixed lines are proved.
+- **The generalization argument** (audit, section 3) carries the reduced results towards 4096. It
+  is an argument, not a proof.
+- **A CBMC 6.11.0 fault** drops writes into `s->env[1]` and `s->env[2]` at a symbolic row
+  (`formal/README.md`, "Known tool issues"). So the symbolic checks exclude `LC_ALL` and `TZ`.
+- **The trusted models:**
+  - the shared libc models (`strtok_r`, `snprintf "%s"`) are checked against glibc 2.39, over
+    bounded inputs (#68), not proved;
+  - CBMC's own `strncmp`, `strcmp`, `strchr`, `strlen` and `memset` are trusted (assessed in #70);
+  - the specification `spec.h` is trusted as the statement of intent.
+
+Evidence is kept outside the repository, with a `MANIFEST.sha256`: the run's log and
+`report.json`, every CBMC log, the cost pass, the native test and fuzz logs, the run scripts, and
+the CBMC fault's reductions.
