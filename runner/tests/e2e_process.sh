@@ -271,6 +271,42 @@ grep 'previous runner' "$W/runner.out" | tail -1 | grep -q '"vmms_killed":1' && 
     || bad "restart: reaper report" "$(grep 'previous runner' "$W/runner.out" | tail -1)"
 curl -s --max-time 2 "$URL" >/dev/null && bad "restart: loopback gone" || ok "restart: loopback gone"
 
+echo "== slot ledger: a slot fenced at recovery, released by the scheduler (proposal §7 step 4, §8)"
+# The runner dies with a VM live, and the run's record is lost while it is down: recovery has
+# nothing to reap, so the VMM outlives the restart. The ledger still names it: its slot is
+# fenced, never handed out, and probed by the schedule until the VMM is proved gone, then
+# released without an operator.
+lh() { api http://x/v1/health | jq -c "$1"; }
+stage "$W/pkg"; launch
+RID=$(jq -r .run.run_id "$W/run.json")
+pid=$(jq -r .backend.pid "$W/state/runs/$RID/state.json"); FS=$(jq -r .slot "$W/state/runs/$RID/state.json")
+kill -9 "$RPID"; wait "$RPID" 2>/dev/null; RPID=""
+rm -f "$W/state/runs/$RID/state.json"
+start_runner
+kill -0 "$pid" 2>/dev/null && ok "ledger: the VMM outlived a restart that had no record of it" || bad "ledger: setup (VMM gone)"
+[ "$(lh "[.ledger.fenced[] | select(.slot == $FS) | .state] == [\"fenced\"]")" = true ] \
+    && ok "ledger: slot $FS fenced at recovery" || bad "ledger: fenced at recovery" "$(lh .ledger)"
+[ "$(lh .ledger.used)" -ge 1 ] && ok "ledger: the fenced slot counts as used" || bad "ledger: used" "$(lh .ledger)"
+grep -q 'slot fenced until its VMM is proved gone' "$W/runner.out" && ok "ledger: the fence is logged" || bad "ledger: fence log"
+for _ in $(seq 100); do [ "$(lh "[.ledger.fenced[] | select(.slot == $FS) | .attempts >= 2 and .last == \"alive\"] == [true]")" = true ] && break; sleep 0.1; done
+[ "$(lh "[.ledger.fenced[] | select(.slot == $FS) | .attempts >= 2 and .last == \"alive\"] == [true]")" = true ] \
+    && ok "ledger: the schedule keeps probing; alive keeps it fenced" || bad "ledger: probing while alive" "$(lh .ledger)"
+stage "$W/pkg"; launch; NR=$(jq -r '.run.run_id // empty' "$W/run.json")
+ns=$([ -n "$NR" ] && jq -r .slot "$W/state/runs/$NR/state.json")
+[ -n "$NR" ] && [ "$ns" != "$FS" ] && ok "ledger: a new run starts on another slot ($ns)" || bad "ledger: new run" "$(jq -c . "$W/run.json")"
+[ -n "$NR" ] && api -X POST -d '{}' "http://x/v1/runs/$NR/stop" >/dev/null
+p=$(api -d "{\"slot\":$ns}" http://x/v1/ledger/probe)
+[ "$(echo "$p" | jq -r .reason)" = not_fenced ] && ok "ledger probe: a released slot is refused (not_fenced)" || bad "ledger probe released" "$p"
+kill -9 "$pid" 2>/dev/null
+for _ in $(seq 400); do [ "$(lh "[.ledger.fenced[] | select(.slot == $FS)] | length")" = 0 ] && break; sleep 0.1; done
+[ "$(lh "[.ledger.fenced[] | select(.slot == $FS)] | length")" = 0 ] \
+    && ok "ledger: the scheduler released slot $FS once its VMM was gone" || bad "ledger: scheduler release" "$(lh .ledger)"
+[ "$(lh '.ledger | .used == 0 and .write_failures == 0 and .in_flight == 0')" = true ] \
+    && ok "ledger: nothing used, no write failure, nothing in flight" || bad "ledger: after release" "$(lh .ledger)"
+stage "$W/pkg"; launch; NR=$(jq -r '.run.run_id // empty' "$W/run.json")
+[ "$(jq -r '.run.status // empty' "$W/run.json")" = ready ] && ok "ledger: runs start after the release" || bad "ledger: run after release" "$(jq -c . "$W/run.json")"
+[ -n "$NR" ] && api -X POST -d '{}' "http://x/v1/runs/$NR/stop" >/dev/null
+
 echo "== hull-vm-jobs/1: capabilities, operations, inputs (docs/jobs.md)"
 JH="Hull-VM-Protocol: hull-vm-jobs/1"
 japi() { api -H "$JH" "$@"; }
