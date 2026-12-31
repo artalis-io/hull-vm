@@ -32,10 +32,11 @@
  *                        parser that never takes anything (which the
  *                        domain checks alone would accept).
  *
- * Not covered: read_cmdline itself (open, one read of at most 4095 bytes,
- * the terminator, then parse_cmdline). With its 4 KiB buffer CBMC runs out of
- * memory even on a fixed line; it is covered by review and by every boot in
- * the KVM acceptance suite.
+ * Not covered: read_cmdline itself (open, hvj_read_all to the end into
+ * 4096 bytes, then parse_cmdline only on a whole line of at most 4095 bytes).
+ * With its 4 KiB buffer CBMC runs out of memory even on a fixed line; it is
+ * covered by review, by unit tests of hvj_read_all (runner/tests/test_units.c)
+ * and by every boot in the KVM acceptance suite.
  *
  * Environment (stubs, each with its contract; the libc models are shared,
  * formal/models/libc_models.c, inventoried and validated against glibc in
@@ -60,8 +61,8 @@
  *                        (asserted). CBMC's vsnprintf model makes the
  *                        formula too large.
  *   strchr, strcmp, strncmp: CBMC's library models.
- * Bounds: lines of HV_CBMC_LEN bytes (checks.json "length"). The kernel's
- * limit is 4095 bytes (read_cmdline reads at most that), so this is a bounded
+ * Bounds: lines of HV_CBMC_LEN bytes (checks.json "length"). read_cmdline
+ * passes at most 4095 bytes (the kernel's own limit is 2047), so this is a bounded
  * proof: the loops scan the line byte by byte and keep no state between
  * tokens other than the settings, but that general argument is not itself
  * checked.

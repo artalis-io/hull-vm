@@ -12,9 +12,8 @@
  *     parser's copy) is refused;
  *   - tokens are the maximal runs of bytes other than ' ', '\n' and NUL;
  *   - a token starting "hullvm.job=" must continue with exactly "test" or
- *     "build", or the line is refused; the last such token gives the job
- *     (current behaviour: the last valid one wins, and an invalid one
- *     anywhere refuses);
+ *     "build", or the line is refused; there is at most one such token: a
+ *     second one refuses the line, whatever its value (#72);
  *   - a token starting "hullvm.env." must continue KEY=VALUE, cut at the
  *     first '=': KEY one of LANG, LC_ALL, TZ, not seen before on the line,
  *     VALUE 1..32 bytes of [A-Za-z0-9._+/@:-]; anything else refuses;
@@ -22,7 +21,8 @@
  *   - the line is accepted exactly when nothing refused it and some
  *     hullvm.job token was seen.
  * On acceptance, job is 1 (test) or 2 (build), and env[i] is the value of
- * key i, or "" if the key did not appear.
+ * key i, or "" if the key did not appear. On refusal the parser's *s is
+ * all zero (#72); the spec's own fields are then not meaningful.
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
@@ -92,6 +92,7 @@ static int hvj_spec_end(const HvjSpecTok *k, HvjSpecResult *r)
 {
     if (k->p >= 11 && k->job) {
         size_t q = k->p - 11;
+        if (r->job) return 0;                     /* a second hullvm.job */
         if (k->t && q == 4) r->job = 1;
         else if (k->b && q == 5) r->job = 2;
         else return 0;

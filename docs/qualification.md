@@ -2287,3 +2287,164 @@ This is not a new record for `ledger` or `guest-args`. Their own records stand f
 Evidence is kept outside the repository, with a `MANIFEST.sha256` (the `a6543e9` evidence is
 kept as history): the run's log and `report.json`, every CBMC log, the known-defect logs, the
 native test and fuzz logs, the smoke run, and the scripts.
+
+## `hvj_parse` after the parser hardening (#72, `0ddc351`): hvj-parse, guest-args and drive-label proved again
+
+#72 changes the guest's boot-line parsing:
+- `hvj_parse` refuses a second `hullvm.job`;
+- every refusal clears `*s`;
+- both copies are guarded by `hvj_fits` (`r >= 0 && r < size`);
+- `read_cmdline` reads the whole line or none of it (`hvj_read_all`).
+
+`formal/hvj-parse` follows the new behaviour (audit, section 7). Its proof boundaries, the 66-byte
+configuration and the `LC_ALL`/`TZ` exclusion are unchanged. The earlier records (`a6543e9`,
+`cbc31b7`) are history: they do not cover the changed parser.
+
+- **Tree:** `0ddc351`, the head of `guest-parser-hardening`: `9c51899` (the parser), `b0653fb`
+  (the guest-args and drive-label pin reviews), `0ddc351` (this area).
+  - Fresh clones with Keel at `f3dc96c`; one ran the proofs, the other the native tests.
+  - The proof clone was still clean after the runs.
+- **Host and tools:** core-1, 2026-12-30. The pinned CBMC 6.11.0 ran with MiniSat, each process
+  under `nice 10` with a 32 GiB address-space limit. Hull `v0.30.3`, gcc 13.3.0, clang 18.1.3.
+- **Before the run:** `formal_pins.py check` passed (7 areas), and `test_formal_pins.py` passed
+  22 tests.
+- **Every run started with the known defect:** `cbmc-9925` reproduced as classified.
+- **Runs:** three `tools/formal.py --area` runs, one per area, side by side, 19:13–20:41 UTC.
+
+### hvj-parse: 33 checks, 10259 properties; 17 of 17 mutants rejected (1 h 10 min, peak 8.5 GB)
+
+| Kind | Results |
+|---|---|
+| `real_*` (4096) | `null_and_empty` 371, `fits_4094` 380, `fits_4095` 380, `refused_4096` 393, `refused_4097` 393, `env_keys` 382, `dup_env` 389 |
+| Reduced (66) | `any_line` 877, `job_value` 891, `env_value` 891, `env_key` 891, `env_dup` 893, `job_dup` 893, `value_max` 907, `boundary` 891, `long` 389 |
+| New unit checks | `check_fits` 2 (any `int r`, any `size_t size`); `check_value_ok` 46 |
+| Witnesses (7, all reachable) | `job_value_build`, `job_value_test`, `env_value_set`, `env_key_set`, `job_dup_refused_after_valid`, `value_max_32`, `boundary_longest_accepted` |
+| Coverage (8, all pass) | `any_line` 47, `job_value` 37, `env_value` 65, `env_key` 67, `job_dup` 35, `env_dup` 63, `boundary` 65, `long` 10 goals reached. Every unreached block is listed with its reason in `checks.json`. |
+
+**Coverage across all constructions.** Every block of `hvj_parse`, `hvj_value_ok` and `hvj_fits` is
+reached by some construction, apart from:
+- NULL, reached by the fixed `real_null_and_empty`;
+- the copy into `env[i]` not fitting (`116/53`), which is unreachable after `hvj_value_ok`;
+- two compiled fall-throughs after `goto bad` (`115/48`, `116/54`).
+
+The property counts are higher than at `cbc31b7` because of the new assertions (the clear on
+refusal) and the new `hvj_fits` calls.
+
+**Mutants and the checks that rejected them:**
+- `no-memset` and `no-job-required`: `check_any_line`;
+- `no-clear-on-refusal`, `no-equals-ignored` and `key-prefix-match`: `check_env_key`;
+- `truncated-accepted` and `copy-one-short`: `check_boundary`;
+- `truncated-accepted-4096`: `real_refused_4096`;
+- `negative-accepted`: `check_fits`;
+- `any-job-value` and `space-only-first-delim`: `check_job_value`;
+- `dup-job-accepted`: `check_job_dup`;
+- `dup-env-accepted`: `check_env_dup`;
+- `value-33-accepted`: `check_value_ok`;
+- `empty-value-accepted` and `no-charset-check`: `check_env_value`;
+- `value-copy-short`: `check_value_max`.
+
+**The negative `snprintf` branch.** `hvj_parse` cannot reach it through the snprintf model: the
+model returns the string's length, and glibc returns -1 only for an output over `INT_MAX` bytes.
+So it is proved on `hvj_fits` alone, for every argument (`check_fits`), and `negative-accepted`
+is rejected there.
+
+### guest-args: 11 checks, 4482 properties; 5 of 5 mutants rejected (1 h 27 min, peak 4.1 GB)
+
+The checks hold with #68's counts:
+- `check_num` 149;
+- `check_parse_cmdline_bytes` 411;
+- the eight `check_key_*` 441 each;
+- `check_parse_cmdline_values` 394.
+
+The mutants are rejected as before:
+- `num-no-end-check` and `num-no-lower-bound` by `check_num`;
+- `port-lower-bound` by `check_key_port`;
+- `input-range` by `check_key_input`;
+- `port-ignored` by `check_parse_cmdline_values`.
+
+`parse_cmdline` is unchanged. `read_cmdline` (`hvj_read_all`) stays outside the area, covered by
+#72's unit tests.
+
+### drive-label: 2 checks, 794 properties; 4 of 4 mutants rejected
+
+- The checks hold with #68's counts: `check_find_label_0` 396 and `check_find_label_1` 398.
+- `label-no-magic`, `label-short-read`, `label-no-skip-loop` and `label-fd-leak` are rejected by
+  `check_find_label_1`.
+
+### Native tests and fuzzing at 4096 (not proofs)
+
+- `make -C runner test`, from the second clone, passes every suite. That includes `test_hvj`
+  (7 tests, now also checking the clear on refusal and the refused duplicate job) and #72's
+  `test_units` (45 tests).
+- `fuzz_hvj` ran 600 s with `-seed=1`: 29,750,693 executions and 5,011 new units, with no crash
+  and no divergence from `spec.h` (the clear on refusal included).
+
+### What these results depend on
+
+As in the `a6543e9` record:
+- the bounds;
+- the generalization argument;
+- the CBMC fault [diffblue/cbmc#9925](https://github.com/diffblue/cbmc/issues/9925) and the
+  `LC_ALL`/`TZ` exclusion;
+- the shared libc models, differentially validated against glibc 2.39;
+- CBMC's own models, assessed in #70.
+
+`hvj_parse` is not fully verified.
+
+Evidence is kept outside the repository, with a `MANIFEST.sha256`:
+- the three runs' logs and `report.json`, and every CBMC log;
+- the native test and fuzz logs, and the fuzz corpus;
+- the scripts;
+- the preflight, which is not a record.
+
+## The guest parser hardening, qualified (#72, `0002a4c`)
+
+**Candidate:** `0002a4c` (branch `guest-parser-hardening`), release run 52852374421, attested by
+`release.yml`. Its tree is `4ed0f7e` plus the three pin files' new root filesystem digests. It
+changes the guest init (a second `hullvm.job` refused; the boot line read whole or not at all;
+`snprintf` results checked) and therefore the two root filesystems. The runner, helper, wrapper,
+CLI, Hull, e2fsprogs and `vmlinux` are byte-identical to d70b959's on every platform.
+
+**A void candidate first.** `e27b07b` (release run 52845485998) is void. Its pin commit
+`91034d8` was made from a worktree whose index still held older versions of nine files, and so
+reverted the hvj-parse area, `test_hvj.c`, `fuzz_hvj.c` and three records. The macOS release job
+failed on it. `0002a4c` restored the nine files exactly. Nothing from `e27b07b` is used here.
+
+**Images.** Release run 52842739940 (`4ed0f7e`) gave the new digests: `rootfs.ext4` and
+`build-rootfs.ext4` changed, and nothing else.
+- aarch64 and macOS: `93708afd…`, `1d3f036f…`. An independent build on spark (`git archive` of
+  `4ed0f7e`, `guest/images/build-images.sh`) reproduced all six files.
+- x86-64: `171b6050…`, `f882d24b…`. They were not reproduced on a second x86-64 host. The
+  candidate run rebuilt both sets and matched them before bundling.
+
+**The formal record applies by equivalence, not by a run on this commit.** The hvj-parse,
+guest-args and drive-label record above ran at `0ddc351`. Every file in those areas' proof
+dependency closure is identical at `0002a4c`: 60 blob comparisons, 0 differences, Keel
+`f3dc96c5` at both commits. That is why it applies.
+
+| | core-1 (x86-64) | spark (aarch64) | control-mac (arm64, macOS 26.6.2) |
+|---|---|---|---|
+| Run | kvm-qual 52861578577 | kvm-qual 52861578577 | `macos-system` window, 2026-12-31 01:20–01:23 |
+| Attestations | bundle and `install.sh` verified | same | same, checked before staging |
+| Installed files | 11 of 11 equal to the bundle | 11 of 11 | 12 by digest; `runner.json` is production's with only `vm.build_rootfs_sha256` = `1d3f036f…` |
+| Runner | `f8f122a4…` (= d70b959) | `bce01f3c…` (= d70b959) | `1089b8e2…` (= d70b959) |
+| Suite | **110 passed, 0 failed** | **110 passed, 0 failed** | **131 passed, 0 failed**, 3 not applicable (Linux cgroups, the jailer's cgroup removal, systemd `KillMode`) |
+| Syscall denials | 0 | 0 | — |
+
+**On the Mac**, the window staged every input root-owned in `/Library/Hull-VM-Qual/0002a4c` and
+checked each by full digest there. The suite ran with `RESTART=1 CRASH=1 GUEST_EXIT=1
+DUP_LABEL=1` and the confinement probe (`4b8123b2…`, built from `0002a4c`).
+
+A first window at 00:58 stopped at the install, and the suite did not run. The runner refused
+the work directory's `trust.json`, whose local-dev key was empty. The key had not been created
+because the CLI refused a state directory under a group-writable parent on the preparing host.
+That was a preparation fault. The work directory was prepared again, and the second window is
+the result above.
+
+**Production restored and verified on all three hosts.**
+- **Linux:** kvm-qual 52864701464 on d70b959's own attested release run 52497603025. Each host
+  got 11 of 11 files and 110 passed, 0 failed. Afterwards both had the d70b959 runner and image
+  digests, no VMM or jailer process, and no per-VM cgroup.
+- **The Mac:** after each window, d70b959 was restored from `/Library/Hull-VM-Qual/d70b959-prod`.
+  All 13 production digests and the health check passed. No helper, Virtualization process or
+  pool-uid process remained.

@@ -4,8 +4,8 @@
     "formal/models/libc_models.c": "60e8a419bdca8cde4701e255f952ddec69f55b55172cc4bbc7d03b829287c6b2",
     "formal/models/libc_models.h": "357cbe47b32926a4a2c789e010fcd7e7580413cb45b2284faeba2d0f71f8c71e",
     "guest/build/hull-vm-build.c": "5e31acb175d08b3496ec06efdbfb1f6e72cca063785d69f9dedf89ec15fb60bb",
-    "guest/build/hull-vm-job.c": "053174345e4304dcc9a68a8d9913ad4caed35216c7fb759b64656bc0dfdb46f9",
-    "guest/init/hull-vm-init.c": "df83a17226468eab99ff43eb89f761de67024e3ead0a2d330dc5e3859433bc0a"
+    "guest/build/hull-vm-job.c": "ca7e06aa4d7fb15d5153cc7961940a3eddca78f4cc61f18e4d112ca2577fdd1b",
+    "guest/init/hull-vm-init.c": "2b97d144db801ce16a9817a83d7e50d4cabb09c0ddc3503ee0d3a6aca27569b3"
   },
   "reviews": [
     {
@@ -49,6 +49,17 @@
         "guest/init/hull-vm-init.c": "df83a17226468eab99ff43eb89f761de67024e3ead0a2d330dc5e3859433bc0a"
       },
       "note": "hull-vm-job.c: hvj_parse's line buffer is now HVJ_LINE_MAX, 4096 unless HVJ_VERIFY is defined in an unoptimized, unfortified build (F3, option C). This area defines neither, so its build is unchanged, and no checked entry reaches hvj_parse. The default init binary is byte-identical (x86_64 and aarch64)."
+    },
+    {
+      "date": "2026-12-30",
+      "files": {
+        "formal/models/libc_models.c": "60e8a419bdca8cde4701e255f952ddec69f55b55172cc4bbc7d03b829287c6b2",
+        "formal/models/libc_models.h": "357cbe47b32926a4a2c789e010fcd7e7580413cb45b2284faeba2d0f71f8c71e",
+        "guest/build/hull-vm-build.c": "5e31acb175d08b3496ec06efdbfb1f6e72cca063785d69f9dedf89ec15fb60bb",
+        "guest/build/hull-vm-job.c": "ca7e06aa4d7fb15d5153cc7961940a3eddca78f4cc61f18e4d112ca2577fdd1b",
+        "guest/init/hull-vm-init.c": "2b97d144db801ce16a9817a83d7e50d4cabb09c0ddc3503ee0d3a6aca27569b3"
+      },
+      "note": "guest/build/hull-vm-job.c, guest/init/hull-vm-init.c: #72 rebased onto #71 and #73; the changes are in hvj_parse and read_cmdline. find_label and its readers, the code this area proves, are unchanged."
     }
   ]
 }

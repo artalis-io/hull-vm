@@ -25,6 +25,12 @@ static int both(HvJobSpec *s)
     HvjSpecResult w;
     hvj_spec(buf, LINE, &w);
     if ((r == 0) != (w.accept == 1)) return 99;
+    if (r != 0) {                              /* every refusal clears *s (#72) */
+        if (s->sub) return 95;
+        for (int i = 0; i < 3; i++)
+            for (size_t j = 0; j < sizeof s->env[i]; j++)
+                if (s->env[i][j]) return 95;
+    }
     for (int i = 0; i < 3; i++)
         if (!memchr(s->env[i], 0, sizeof s->env[i])) return 98;
     if (r == 0) {
@@ -53,6 +59,7 @@ UTEST(hvj, empty_and_malformed)
     (void)hv_job_steps;
     (void)hv_build_steps;
     (void)hvj_open;
+    (void)hvj_read_all;
     HvJobSpec s;
     const char *bad[] = {
         "", " ", "\n", " \n \n", "hullvm.job=", "hullvm.job", "hullvm.job=tests", "hullvm.job=Test",
@@ -62,7 +69,8 @@ UTEST(hvj, empty_and_malformed)
         "hullvm.job=test hullvm.env.LANG=a=b", "hullvm.job=test hullvm.env.LANG=a\tb",
         "hullvm.job=test hullvm.env.LC_ALLX=C", "hullvm.job=test hullvm.env.PATH=/bin",
         "hullvm.job=test hullvm.env.TZ=\x80", "hullvm.job=sh", "hullvm.job=test hullvm.job=x",
-        "hullvm.job=x hullvm.job=test",
+        "hullvm.job=x hullvm.job=test", "hullvm.job=test hullvm.job=build", "hullvm.job=test hullvm.job=test",
+        "hullvm.job=build hullvm.env.LANG=C hullvm.job=build", "hullvm.job=test hullvm.env.TZ=UTC hullvm.env.TZ=UTC",
     };
     for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
         snprintf(buf, sizeof buf, "%s", bad[i]);
@@ -81,9 +89,6 @@ UTEST(hvj, accepted_lines)
     snprintf(buf, sizeof buf, "%s", "hullvm.jobs=x hullvm.env=y hullvm.envx.LANG=z hullvm.job=build");
     EXPECT_EQ(0, both(&s));                    /* look-alike tokens are ignored */
     EXPECT_STREQ("build", s.sub);
-    snprintf(buf, sizeof buf, "%s", "hullvm.job=test hullvm.job=build");
-    EXPECT_EQ(0, both(&s));
-    EXPECT_STREQ("build", s.sub);              /* current behaviour: the last valid one */
     snprintf(buf, sizeof buf, "%s", "hullvm.env.TZ=UTC hullvm.env.LC_ALL=C hullvm.env.LANG=en hullvm.job=test");
     EXPECT_EQ(0, both(&s));
     EXPECT_STREQ("en", s.env[0]);

@@ -1,11 +1,11 @@
 {
   "scope": "hvj_parse and hvj_value_ok in guest/build/hull-vm-job.c: how the job guest reads hullvm.job and hullvm.env.* from its command line (F3). The rest of the file (the job steps) and hull-vm-build.c, which it includes, are not covered.",
   "files": {
-    "formal/hvj-parse/spec.h": "3fda0c8eb80300510a77fdcdb0560ad68e525f27cbef64b548ba7f528161e917",
+    "formal/hvj-parse/spec.h": "58227cfc0fe237a605d51b7617db0d614bbf06edb40a989f0efeac60a683b596",
     "formal/models/libc_models.c": "60e8a419bdca8cde4701e255f952ddec69f55b55172cc4bbc7d03b829287c6b2",
     "formal/models/libc_models.h": "357cbe47b32926a4a2c789e010fcd7e7580413cb45b2284faeba2d0f71f8c71e",
     "guest/build/hull-vm-build.c": "5e31acb175d08b3496ec06efdbfb1f6e72cca063785d69f9dedf89ec15fb60bb",
-    "guest/build/hull-vm-job.c": "053174345e4304dcc9a68a8d9913ad4caed35216c7fb759b64656bc0dfdb46f9"
+    "guest/build/hull-vm-job.c": "ca7e06aa4d7fb15d5153cc7961940a3eddca78f4cc61f18e4d112ca2577fdd1b"
   },
   "reviews": [
     {
@@ -18,6 +18,17 @@
         "guest/build/hull-vm-job.c": "053174345e4304dcc9a68a8d9913ad4caed35216c7fb759b64656bc0dfdb46f9"
       },
       "note": "New area (F3, option C). Pinned: guest/build/hull-vm-job.c (hvj_parse, hvj_value_ok; HVJ_LINE_MAX from #71) and guest/build/hull-vm-build.c, which it includes; the shared models formal/models/libc_models.c and formal/models/libc_models.h (HVM_MODEL_STRTOK_R, HVM_MODEL_SNPRINTF_S); the independent specification formal/hvj-parse/spec.h. Harness reconciled against hull-vm-job.c at this pin."
+    },
+    {
+      "date": "2026-12-30",
+      "files": {
+        "formal/hvj-parse/spec.h": "58227cfc0fe237a605d51b7617db0d614bbf06edb40a989f0efeac60a683b596",
+        "formal/models/libc_models.c": "60e8a419bdca8cde4701e255f952ddec69f55b55172cc4bbc7d03b829287c6b2",
+        "formal/models/libc_models.h": "357cbe47b32926a4a2c789e010fcd7e7580413cb45b2284faeba2d0f71f8c71e",
+        "guest/build/hull-vm-build.c": "5e31acb175d08b3496ec06efdbfb1f6e72cca063785d69f9dedf89ec15fb60bb",
+        "guest/build/hull-vm-job.c": "ca7e06aa4d7fb15d5153cc7961940a3eddca78f4cc61f18e4d112ca2577fdd1b"
+      },
+      "note": "Reconciled with #72 (9c51899): hull-vm-job.c's hvj_parse refuses a second hullvm.job, clears *s on every refusal (goto bad), and guards both copies with hvj_fits (r >= 0 && r < size); hvj_read_all is new there and outside the area. spec.h now refuses a second hullvm.job. The harness checks the clear on refusal, hvj_fits for any int and size (check_fits) and hvj_value_ok alone (check_value_ok); mutants dup-job-accepted, no-clear-on-refusal and negative-accepted are new, and first-job-wins is gone. Proof boundaries and the LC_ALL/TZ exclusion are unchanged."
     }
   ]
 }
