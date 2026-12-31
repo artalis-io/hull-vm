@@ -34,6 +34,11 @@
         "function": "check_path_bound",
         "length": 1,
         "unwind": 515
+      },
+      {
+        "function": "check_bootout_classify",
+        "length": 1,
+        "unwind": 6
       }
     ],
     "mutants": [
@@ -141,6 +146,27 @@
         "from": "        if (r->state == HV_LS_FENCED && r->fence == HV_LF_MIGRATION) return fail(why, n, \"a migration fence with an owner\");\n",
         "to": "",
         "check": "check_valid_sound"
+      },
+      {
+        "name": "bootout-any-exit-torn-down",
+        "file": "runner/src/ledger.c",
+        "from": "    if ((status & 0x7f) == 0 && ((status >> 8) & 0xff) == 0) return HV_BOOTOUT_TORN_DOWN;\n",
+        "to": "    if ((status & 0x7f) == 0) return HV_BOOTOUT_TORN_DOWN;\n",
+        "check": "check_bootout_classify"
+      },
+      {
+        "name": "bootout-ignores-ran",
+        "file": "runner/src/ledger.c",
+        "from": "    if (!ran) return HV_BOOTOUT_FAILED;\n",
+        "to": "",
+        "check": "check_bootout_classify"
+      },
+      {
+        "name": "bootout-unpinned-absent",
+        "file": "runner/src/ledger.c",
+        "from": "    return HV_BOOTOUT_FAILED;\n}\n",
+        "to": "    return ((status >> 8) & 0xff) == 3 ? HV_BOOTOUT_ABSENT : HV_BOOTOUT_FAILED;\n}\n",
+        "check": "check_bootout_classify"
       }
     ]
   }

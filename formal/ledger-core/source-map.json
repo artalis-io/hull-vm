@@ -1,8 +1,8 @@
 {
   "scope": "runner/src/ledger.c and ledger.h: the slot ledger's pure core (implementation-level proofs of the transition table and the record validator). The encoder and hv_ledger_accept are not covered until the snprintf model is validated.",
   "files": {
-    "runner/src/ledger.c": "560af546ead50b4e6705c6fa6161ecdcc6643a93ae9dc91df2cb47839fb1a915",
-    "runner/src/ledger.h": "989640c928b4c9f280e8bb311476db52f1ff5c1fd57aa052fe57fffbb65e0c26"
+    "runner/src/ledger.c": "8e98082979471720b1b2660c2b5a4488c2004d26ae244aa9b5730882ffd38b06",
+    "runner/src/ledger.h": "e1ebe288905a4b2b01e27d8268b89501c11d66ffe8bf27ca14478950d223b2d6"
   },
   "reviews": [
     {
@@ -28,6 +28,14 @@
         "runner/src/ledger.h": "989640c928b4c9f280e8bb311476db52f1ff5c1fd57aa052fe57fffbb65e0c26"
       },
       "note": "runner/src/ledger.c: unowned generations (migration, REFENCE) have no owner; the validator and the harness's independent spec_valid gain the same rule (no owner => not reserved/launched, no process, fence only recovery or migration; a migration fence is never owned); the encoder omits the owner key. New mutant unowned-launch-accepted. runner/src/ledger.h: HV_LO_NONE = 0 added; other enum values unchanged."
+    },
+    {
+      "date": "2026-12-31",
+      "files": {
+        "runner/src/ledger.c": "8e98082979471720b1b2660c2b5a4488c2004d26ae244aa9b5730882ffd38b06",
+        "runner/src/ledger.h": "e1ebe288905a4b2b01e27d8268b89501c11d66ffe8bf27ca14478950d223b2d6"
+      },
+      "note": "runner/src/ledger.c: hv_ledger_bootout_classify moved here from pool_reclaim.c (pure: the \u00a712.2 classification; the wait status decoded explicitly, bits 0..6 and 8..15), now proved by the new check_bootout_classify against an independent spec using the system's WIFEXITED/WEXITSTATUS; three new mutants. runner/src/ledger.h: its declaration and the HV_BOOTOUT_* constants (moved from hv.h)."
     }
   ]
 }

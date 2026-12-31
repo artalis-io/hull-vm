@@ -662,10 +662,10 @@ UTEST(ledger, uid_has_process)
  * macOS system-mode qualification. */
 UTEST(pool, bootout_classification)
 {
-    ASSERT_EQ(HV_BOOTOUT_FAILED, hv_pool_bootout_classify(0, 0, ""));        /* did not run */
-    ASSERT_EQ(HV_BOOTOUT_TORN_DOWN, hv_pool_bootout_classify(1, 0, ""));     /* exit 0 */
-    ASSERT_EQ(HV_BOOTOUT_FAILED, hv_pool_bootout_classify(1, 3 << 8, "Boot-out failed: 3: No such process"));
-    ASSERT_EQ(HV_BOOTOUT_FAILED, hv_pool_bootout_classify(1, 9, ""));         /* killed (timeout) */
+    ASSERT_EQ(HV_BOOTOUT_FAILED, hv_ledger_bootout_classify(0, 0, ""));        /* did not run */
+    ASSERT_EQ(HV_BOOTOUT_TORN_DOWN, hv_ledger_bootout_classify(1, 0, ""));     /* exit 0 */
+    ASSERT_EQ(HV_BOOTOUT_FAILED, hv_ledger_bootout_classify(1, 3 << 8, "Boot-out failed: 3: No such process"));
+    ASSERT_EQ(HV_BOOTOUT_FAILED, hv_ledger_bootout_classify(1, 9, ""));         /* killed (timeout) */
 }
 
 UTEST(pool, uid_only_from_configuration_and_record)

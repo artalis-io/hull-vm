@@ -19,6 +19,11 @@
  *                        hv_ledger_rec_valid accepts it.
  *   check_path_bound     paths of exactly 512 and 513 bytes: accepted and
  *                        refused.
+ *   check_bootout_classify
+ *                        hv_ledger_bootout_classify (§12.2) for any `ran` and
+ *                        wait status: torn_down iff it ran and exited 0 (the
+ *                        spec uses the system's WIFEXITED/WEXITSTATUS), never
+ *                        absent while no result is pinned, failed otherwise.
  * Memory safety throughout.
  *
  * Not here: the encoder and hv_ledger_accept call snprintf, which CBMC
@@ -33,6 +38,7 @@
  */
 #include <assert.h>
 #include <string.h>
+#include <sys/wait.h>
 
 #include "ledger.c"
 
@@ -252,4 +258,20 @@ void check_path_bound(void)
     assert(!path_ok(big));
     big[512] = 0;
     assert(path_ok(big));
+}
+
+/* check_bootout_classify: hv_ledger_bootout_classify (§12.2) for any `ran`
+ * and any wait status, against the specification written with the system's
+ * own wait macros: torn_down iff the command ran and exited with 0; never
+ * absent (no result is pinned yet); failed otherwise. */
+void check_bootout_classify(void)
+{
+    int ran = nondet_int(), status = nondet_int();
+    char out[5];
+    for (int i = 0; i < 4; i++) out[i] = (char)nondet_uchar();
+    out[4] = 0;
+    int got = hv_ledger_bootout_classify(ran, status, out);
+    int want = (ran && WIFEXITED(status) && WEXITSTATUS(status) == 0) ? HV_BOOTOUT_TORN_DOWN : HV_BOOTOUT_FAILED;
+    assert(got == want);
+    assert(got != HV_BOOTOUT_ABSENT);
 }

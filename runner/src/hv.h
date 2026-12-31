@@ -615,11 +615,8 @@ int  hv_cgroup_orphans(const HvConfig *c, int (*named)(void *ctx, const char *na
 
 /* pool_reclaim.c: the macOS termination protocol (slot-ledger proposal §12.2,
  * §12.3), report-only until §12.4 is accepted. */
-enum { HV_BOOTOUT_TORN_DOWN = 0, HV_BOOTOUT_ABSENT = 1, HV_BOOTOUT_FAILED = 2 };
 /* U from configuration and the record only, every check of §12.2: 0 or -1 (why). */
 int hv_pool_uid_ok(const HvConfig *c, int slot, uint32_t rec_uid, char *why, size_t n);
-/* §12.2's classification of a bootout's result (pure). */
-int hv_pool_bootout_classify(int ran, int status, const char *out);
 /* `launchctl bootout user/U` for slot and generation, validated, bounded,
  * classified and audited (the event log). HV_BOOTOUT_*. */
 int hv_pool_bootout(const HvConfig *c, int slot, const char *gen, uint32_t rec_uid, const char *caller);

@@ -78,16 +78,6 @@ int hv_pool_uid_ok(const HvConfig *c, int slot, uint32_t rec_uid, char *why, siz
 
 /* ── the teardown and its classification ────────────────────────────────── */
 
-/* §12.2: torn_down on exit 0; absent only for a result pinned by the
- * qualification (none is pinned yet: §12.4 item 5); failed otherwise. */
-int hv_pool_bootout_classify(int ran, int status, const char *out)
-{
-    (void)out;   /* the absent pin will match the exact code and message here */
-    if (!ran) return HV_BOOTOUT_FAILED;
-    if (WIFEXITED(status) && WEXITSTATUS(status) == 0) return HV_BOOTOUT_TORN_DOWN;
-    return HV_BOOTOUT_FAILED;
-}
-
 static const char *const BOOTOUT_NAME[] = {"torn_down", "absent", "failed"};
 
 int hv_pool_bootout(const HvConfig *c, int slot, const char *gen, uint32_t rec_uid, const char *caller)
@@ -117,7 +107,7 @@ int hv_pool_bootout(const HvConfig *c, int slot, const char *gen, uint32_t rec_u
     size_t on = 0;
     double t0 = hv_wall();
     int ran = hv_run(&sp, &st, &out, &on) == 0;
-    int cls = hv_pool_bootout_classify(ran, st, out ? out : "");
+    int cls = hv_ledger_bootout_classify(ran, st, out ? out : "");
     char esc[600];
     size_t k = 0;
     for (size_t i = 0; out && i < on && k + 2 < sizeof esc; i++) {
