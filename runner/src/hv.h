@@ -101,6 +101,8 @@ int  hv_check_host_file(const char *path, int system, HvErr *e);
  * on the way to it, before and after resolving links, owned by root (or by
  * `owner`) and not writable by group or others. 0, or -1 with insecure_path. */
 int  hv_check_trusted_path(const char *path, uid_t owner, HvErr *e);
+/* The same walk to a directory, which must itself be one (not a link). */
+int  hv_check_trusted_dir(const char *path, uid_t owner, HvErr *e);
 /* Whether code acting for `uid` (an extracting or caller uid) must drop to
  * it: whenever this runner is root and `uid` is not (system mode, or a root
  * dev runner whose VMs run as their own accounts). */

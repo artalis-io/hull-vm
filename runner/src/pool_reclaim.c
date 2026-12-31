@@ -44,13 +44,12 @@ int (*hv_pool_fault_snapshot)(uid_t u);
 
 /* ── U: only from configuration and the record (§12.2) ──────────────────── */
 
-int hv_pool_uid_ok(const HvConfig *c, int slot, uint32_t rec_uid, char *why, size_t n)
+/* §12.2's account checks, whatever the range: uid u is a dedicated pool
+ * account (nonzero, _hullvm*, shell /usr/bin/false, primary gid = uid), not
+ * an interactive user (no staff or admin membership, not the console). */
+static int pool_account_ok(uid_t u, char *why, size_t n)
 {
-    uint64_t u64 = (uint64_t)c->vm.sandbox_uid_base + (uint64_t)slot;
-    if (slot < 0 || slot >= c->vm.sandbox_uid_count || u64 == 0 || u64 > 0x7fffffffu)
-        return snprintf(why, n, "slot %d is outside the pool", slot), -1;
-    uid_t u = (uid_t)u64;
-    if (rec_uid != (uint32_t)u) return snprintf(why, n, "the record's uid %u is not uid_base + slot", rec_uid), -1;
+    if (u == 0) return snprintf(why, n, "uid 0 is not a pool account"), -1;
     struct passwd *pw = getpwuid(u);
     if (!pw) return snprintf(why, n, "uid %u has no account", (unsigned)u), -1;
     if (strncmp(pw->pw_name, POOL_PREFIX, strlen(POOL_PREFIX)) || strcmp(pw->pw_shell, "/usr/bin/false") ||
@@ -74,6 +73,16 @@ int hv_pool_uid_ok(const HvConfig *c, int slot, uint32_t rec_uid, char *why, siz
     if (stat("/dev/console", &st) == 0 && st.st_uid == u)
         return snprintf(why, n, "uid %u is the console user", (unsigned)u), -1;
     return 0;
+}
+
+int hv_pool_uid_ok(const HvConfig *c, int slot, uint32_t rec_uid, char *why, size_t n)
+{
+    uint64_t u64 = (uint64_t)c->vm.sandbox_uid_base + (uint64_t)slot;
+    if (slot < 0 || slot >= c->vm.sandbox_uid_count || u64 == 0 || u64 > 0x7fffffffu)
+        return snprintf(why, n, "slot %d is outside the pool", slot), -1;
+    uid_t u = (uid_t)u64;
+    if (rec_uid != (uint32_t)u) return snprintf(why, n, "the record's uid %u is not uid_base + slot", rec_uid), -1;
+    return pool_account_ok(u, why, n);
 }
 
 /* ── the teardown and its classification ────────────────────────────────── */
@@ -266,6 +275,16 @@ int hv_pool_orphans(const HvConfig *c)
         if (strncmp(pw->pw_name, POOL_PREFIX, strlen(POOL_PREFIX))) continue;
         long u = (long)pw->pw_uid;
         if (u >= c->vm.sandbox_uid_base && u < (long)c->vm.sandbox_uid_base + c->vm.sandbox_uid_count) continue;
+        /* Only a dedicated pool account's processes are ever killed: an
+         * account named like one that fails §12.2's checks is left alone and
+         * refuses service instead. */
+        char why[160];
+        if (pool_account_ok(pw->pw_uid, why, sizeof why) != 0) {
+            hv_log("slot ledger: an account outside the range is named like a pool account but is not one",
+                   "\"account\":\"%s\",\"uid\":%ld,\"why\":\"%s\"", pw->pw_name, u, why);
+            left++;
+            continue;
+        }
         int n = 0;
         if (hv_pool_snapshot(pw->pw_uid, NULL, 0, &n) != 0) {
             left++;

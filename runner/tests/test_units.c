@@ -606,6 +606,9 @@ UTEST(ledger, pid_evidence)
     HvSlotRec other = r;
     other.starttime = r.starttime + 1;                           /* the pid, another process */
     EXPECT_EQ(HV_EV_GONE, hv_ledger_pid_evidence(&other));
+    HvSlotRec nostart = r;
+    nostart.starttime = 0;                                      /* no identity: never "another process" */
+    EXPECT_EQ(HV_EV_UNKNOWN, hv_ledger_pid_evidence(&nostart));
     kill(p, SIGKILL);
     int st;
     waitpid(p, &st, 0);
@@ -810,6 +813,62 @@ UTEST(trusted, paths_and_parents)
     EXPECT_EQ(-1, hv_check_trusted_path(p, me, &e));
     if (safe) EXPECT_STREQ("missing_file", e.reason);   /* else an unsafe directory comes first */
 
+    hv_rmtree(base);
+}
+
+/* hv_check_trusted_dir (the ledger's state_dir, proposal §3.1): the same
+ * walk, ending in a directory that is not a link. */
+UTEST(trusted, directories)
+{
+    char cwd[1024], base[1200], p[1400], q[1400];
+    ASSERT_TRUE(getcwd(cwd, sizeof cwd) != NULL);
+    snprintf(base, sizeof base, "%s/build/trustdir.XXXXXX", cwd);
+    ASSERT_TRUE(mkdtemp(base) != NULL);
+    ASSERT_EQ(0, chmod(base, 0755));
+    uid_t me = getuid();
+    HvErr e = {0};
+    snprintf(p, sizeof p, "%s/Makefile", cwd);
+    int safe = hv_check_trusted_path(p, me, &e) == 0;
+
+    snprintf(p, sizeof p, "%s/state", base);
+    ASSERT_EQ(0, mkdir(p, 0711));
+    ASSERT_EQ(0, chmod(p, 0711));
+    memset(&e, 0, sizeof e);
+    if (safe) EXPECT_EQ(0, hv_check_trusted_dir(p, me, &e));
+    else printf("# trusted: %s is not safe for this uid: refusals only\n", cwd);
+    memset(&e, 0, sizeof e);
+    EXPECT_EQ(-1, hv_check_trusted_path(p, me, &e));   /* the file check refuses a directory */
+
+    /* The directory itself group- or world-writable. */
+    ASSERT_EQ(0, chmod(p, 0775));
+    memset(&e, 0, sizeof e);
+    EXPECT_EQ(-1, hv_check_trusted_dir(p, me, &e));
+    EXPECT_STREQ("insecure_path", e.reason);
+    ASSERT_EQ(0, chmod(p, 0711));
+
+    /* A link as the last entry, even to a safe directory. */
+    snprintf(q, sizeof q, "%s/state-link", base);
+    ASSERT_EQ(0, symlink("state", q));
+    memset(&e, 0, sizeof e);
+    EXPECT_EQ(-1, hv_check_trusted_dir(q, me, &e));
+    EXPECT_STREQ("insecure_path", e.reason);
+
+    /* A regular file; a group-writable parent; not absolute; missing. */
+    snprintf(q, sizeof q, "%s/file", base);
+    mkfile(q, 0644);
+    memset(&e, 0, sizeof e);
+    EXPECT_EQ(-1, hv_check_trusted_dir(q, me, &e));
+    ASSERT_EQ(0, chmod(base, 0775));
+    memset(&e, 0, sizeof e);
+    EXPECT_EQ(-1, hv_check_trusted_dir(p, me, &e));
+    EXPECT_STREQ("insecure_path", e.reason);
+    ASSERT_EQ(0, chmod(base, 0755));
+    memset(&e, 0, sizeof e);
+    EXPECT_EQ(-1, hv_check_trusted_dir("relative/state", me, &e));
+    snprintf(q, sizeof q, "%s/absent", base);
+    memset(&e, 0, sizeof e);
+    EXPECT_EQ(-1, hv_check_trusted_dir(q, me, &e));
+    if (safe) EXPECT_STREQ("missing_file", e.reason);
     hv_rmtree(base);
 }
 

@@ -105,6 +105,25 @@ static int api_post(const HvConfig *c, const char *path, const char *body)
     return !strncmp(resp, "HTTP/1.1 200", 12) ? 0 : HV_REFUSED;
 }
 
+/* A relative cgroup path of plain components: no empty, "." or ".."
+ * component, no leading or trailing slash. */
+static int cgroup_rel_ok(const char *p, size_t n)
+{
+    if (n == 0 || p[0] == '/' || p[n - 1] == '/') return 0;
+    size_t comp = 0, dots = 0;
+    for (size_t i = 0; i <= n; i++) {
+        char ch = i < n ? p[i] : '/';
+        if (ch == '/') {
+            if (comp == 0 || (comp == dots && comp <= 2)) return 0;
+            comp = dots = 0;
+            continue;
+        }
+        comp++;
+        dots += ch == '.';
+    }
+    return 1;
+}
+
 static int ledger_main(HvConfig *c, const HvBackend *be, int argc, char **argv)
 {
     HvErr e = {0};
@@ -126,11 +145,21 @@ static int ledger_main(HvConfig *c, const HvBackend *be, int argc, char **argv)
     size_t tn = 0;
     hv_state(c, cg, sizeof cg, "runner.cgroup", NULL);
     if (hv_read_file(cg, sizeof c->cgroup_vms - 1, &t, &tn) == 0 && tn > 0 && tn < sizeof c->cgroup_vms &&
-        strspn(t, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._@:+-/") == tn) {
+        strspn(t, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._@:+-/") == tn &&
+        cgroup_rel_ok(t, tn)) {
         memcpy(c->cgroup_vms, t, tn);
         c->cgroup_vms[tn] = 0;
     }
     free(t);
+#ifdef __linux__
+    /* System mode always runs with per-VM cgroups: without the subtree the
+     * commands would weigh less evidence than §10 requires. */
+    if (c->system && !c->cgroup_vms[0]) {
+        hv_err_set(&e, HV_DEPENDENCY, "ledger",
+                   "cannot learn the per-VM cgroup subtree from %s (start the runner once to record it)", cg);
+        return fail(&e);
+    }
+#endif
     hv_priv_init(c, be);
     if (hv_priv_ledger_admin(argc, argv, stdout, &e) != 0) return fail(&e);
     return 0;

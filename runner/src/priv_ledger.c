@@ -135,6 +135,11 @@ static int ledger_open_mode(int mode, HvErr *e)
 {
     G.c = hv_priv_config();
     G.be = hv_priv_backend();
+    /* §3.1, §7 step 1: the ledger is opened under the trusted-path walk. In
+     * system mode every directory to state_dir is root's and not writable by
+     * group or others (state/slots/ itself is checked on its descriptor):
+     * otherwise whoever can write there could swap in an older ledger. */
+    if (G.c->system && hv_check_trusted_dir(G.c->state_dir, 0, e) != 0) return -1;
     char dir[700];
     hv_state(G.c, dir, sizeof dir, "slots", NULL);
     HvLedgerEnv env = {.parse = parse, .parse_many = parse_many, .digest = digest, .entropy = entropy, .now = now};
@@ -171,8 +176,15 @@ static int ledger_open_mode(int mode, HvErr *e)
      * and cannot learn its cgroup from their own (§10). */
     char cg[700];
     hv_state(G.c, cg, sizeof cg, "runner.cgroup", NULL);
-    if (G.c->cgroup_vms[0]) (void)hv_write_file(cg, G.c->cgroup_vms, strlen(G.c->cgroup_vms), 0600);
-    else unlink(cg);
+    if (G.c->cgroup_vms[0]) {
+        if (hv_write_file(cg, G.c->cgroup_vms, strlen(G.c->cgroup_vms), 0600) != 0) {
+            hv_err_set(e, HV_FAILED, "ledger", "cannot record the per-VM cgroup subtree for the admin commands (%s)", cg);
+            return -1;
+        }
+    } else if (unlink(cg) != 0 && errno != ENOENT) {
+        hv_err_set(e, HV_FAILED, "ledger", "cannot remove a stale %s", cg);
+        return -1;
+    }
     hv_log("slot ledger", "\"slot_count\":%d,\"used\":%d,\"ambiguous\":%d,\"migrated\":%d,\"stale_tmp\":%d",
            G.L.m.slot_count, hv_ledger_used(&G.L), hv_ledger_ambiguous(&G.L), G.L.migrated, G.L.stale_tmp);
     return 0;
@@ -189,6 +201,7 @@ int hv_priv_ledger_open(HvErr *e) { return ledger_open_mode(0, e); }
 int hv_ledger_pid_evidence(const HvSlotRec *r)
 {
     if (!r->has_process) return HV_EV_GONE;
+    if (r->starttime == 0) return HV_EV_UNKNOWN;   /* no identity recorded: never "another process" */
     pid_t pid = (pid_t)r->pid;
     if (kill(pid, 0) != 0) return errno == ESRCH ? HV_EV_GONE : HV_EV_UNKNOWN;
     uint64_t st = hv_proc_starttime(pid);
@@ -358,8 +371,17 @@ int hv_priv_slot_launched(const HvSlotHold *h, pid_t pid, HvErr *e)
         n.state = HV_LS_LAUNCHED;
         n.pid = pid;
         n.starttime = hv_proc_starttime(pid);
-        rc = hv_ledger_commit(&G.L, h->slot, HV_LT_LAUNCH, &n, why, sizeof why);
-        if (rc == -2) rc = 0;   /* in memory: launched, the conservative of the two */
+        if (n.starttime == 0) {
+            /* No identity to record: a later live VMM would read as another
+             * process (pid alone). Refused; the slot stays reserved. */
+            snprintf(why, sizeof why, "cannot read the VMM's start time");
+        } else {
+            rc = hv_ledger_commit(&G.L, h->slot, HV_LT_LAUNCH, &n, why, sizeof why);
+            /* Durability unknown: in memory launched (the conservative of the
+             * two), retried once; the exec is authorized only once T2 is
+             * durable (§4, §5 step 5), else the gate closes without the byte. */
+            if (rc == -2) rc = hv_ledger_rewrite(&G.L, h->slot, why, sizeof why) == 0 ? 0 : -1;
+        }
     }
     pthread_mutex_unlock(&LL);
     if (rc != 0) hv_err_set(e, HV_FAILED, "ledger_write", "cannot record the VMM durably: %s", why);
@@ -710,6 +732,8 @@ static int host_quiescent(char *why, size_t n)
             return snprintf(why, n, "slot %d's recorded process may still exist", s), 0;
     }
 #ifdef __linux__
+    if (G.c->system && !G.c->cgroup_vms[0])
+        return snprintf(why, n, "the per-VM cgroup subtree is unknown: cannot check it is empty"), 0;
     if (G.c->cgroup_vms[0]) {
         char vms[700];
         snprintf(vms, sizeof vms, "/sys/fs/cgroup/%s", G.c->cgroup_vms);

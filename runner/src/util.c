@@ -603,6 +603,39 @@ int hv_check_trusted_path(const char *path, uid_t owner, HvErr *e)
     return trusted_chain(path, real, owner, 1, e);
 }
 
+/* The directory itself: not a link, a directory, root's (or owner's), not
+ * writable by group or others. */
+static int trusted_dir_entry(const char *what, const char *p, uid_t owner, HvErr *e)
+{
+    struct stat st;
+    if (lstat(p, &st) != 0) {
+        hv_err_set(e, HV_DEPENDENCY, "missing_file", "%s: %s: %s", what, p, strerror(errno));
+        return -1;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        hv_err_set(e, HV_REFUSED, "insecure_path", "%s: %s is not a directory", what, p);
+        return -1;
+    }
+    return trusted_entry(what, p, &st, owner, 0, e);
+}
+
+int hv_check_trusted_dir(const char *path, uid_t owner, HvErr *e)
+{
+    if (!path || path[0] != '/') {
+        hv_err_set(e, HV_REFUSED, "insecure_path", "%s: not an absolute path", path ? path : "(null)");
+        return -1;
+    }
+    /* As configured (a link as the last entry is refused: the ledger's
+     * directory is named, not redirected), then as resolved. */
+    if (trusted_chain(path, path, owner, 0, e) != 0 || trusted_dir_entry(path, path, owner, e) != 0) return -1;
+    char real[PATH_MAX];
+    if (!realpath(path, real)) {
+        hv_err_set(e, HV_DEPENDENCY, "missing_file", "%s: %s", path, strerror(errno));
+        return -1;
+    }
+    return trusted_chain(path, real, owner, 0, e) != 0 ? -1 : trusted_dir_entry(path, real, owner, e);
+}
+
 int hv_drop_for(uid_t uid) { return geteuid() == 0 && uid != 0; }
 
 /* A host-controlled file (config, trust, policy) must not be writable by
