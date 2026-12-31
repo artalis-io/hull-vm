@@ -2396,3 +2396,55 @@ Evidence is kept outside the repository, with a `MANIFEST.sha256`:
 - the native test and fuzz logs, and the fuzz corpus;
 - the scripts;
 - the preflight, which is not a record.
+
+## The guest parser hardening, qualified (#72, `0002a4c`)
+
+**Candidate:** `0002a4c` (branch `guest-parser-hardening`), release run 52852374421, attested by
+`release.yml`. Its tree is `4ed0f7e` plus the three pin files' new root filesystem digests. It
+changes the guest init (a second `hullvm.job` refused; the boot line read whole or not at all;
+`snprintf` results checked) and therefore the two root filesystems. The runner, helper, wrapper,
+CLI, Hull, e2fsprogs and `vmlinux` are byte-identical to d70b959's on every platform.
+
+**A void candidate first.** `e27b07b` (release run 52845485998) is void. Its pin commit
+`91034d8` was made from a worktree whose index still held older versions of nine files, and so
+reverted the hvj-parse area, `test_hvj.c`, `fuzz_hvj.c` and three records. The macOS release job
+failed on it. `0002a4c` restored the nine files exactly. Nothing from `e27b07b` is used here.
+
+**Images.** Release run 52842739940 (`4ed0f7e`) gave the new digests: `rootfs.ext4` and
+`build-rootfs.ext4` changed, and nothing else.
+- aarch64 and macOS: `93708afd…`, `1d3f036f…`. An independent build on spark (`git archive` of
+  `4ed0f7e`, `guest/images/build-images.sh`) reproduced all six files.
+- x86-64: `171b6050…`, `f882d24b…`. They were not reproduced on a second x86-64 host. The
+  candidate run rebuilt both sets and matched them before bundling.
+
+**The formal record applies by equivalence, not by a run on this commit.** The hvj-parse,
+guest-args and drive-label record above ran at `0ddc351`. Every file in those areas' proof
+dependency closure is identical at `0002a4c`: 60 blob comparisons, 0 differences, Keel
+`f3dc96c5` at both commits. That is why it applies.
+
+| | core-1 (x86-64) | spark (aarch64) | control-mac (arm64, macOS 26.6.2) |
+|---|---|---|---|
+| Run | kvm-qual 52861578577 | kvm-qual 52861578577 | `macos-system` window, 2026-12-31 01:20–01:23 |
+| Attestations | bundle and `install.sh` verified | same | same, checked before staging |
+| Installed files | 11 of 11 equal to the bundle | 11 of 11 | 12 by digest; `runner.json` is production's with only `vm.build_rootfs_sha256` = `1d3f036f…` |
+| Runner | `f8f122a4…` (= d70b959) | `bce01f3c…` (= d70b959) | `1089b8e2…` (= d70b959) |
+| Suite | **110 passed, 0 failed** | **110 passed, 0 failed** | **131 passed, 0 failed**, 3 not applicable (Linux cgroups, the jailer's cgroup removal, systemd `KillMode`) |
+| Syscall denials | 0 | 0 | — |
+
+**On the Mac**, the window staged every input root-owned in `/Library/Hull-VM-Qual/0002a4c` and
+checked each by full digest there. The suite ran with `RESTART=1 CRASH=1 GUEST_EXIT=1
+DUP_LABEL=1` and the confinement probe (`4b8123b2…`, built from `0002a4c`).
+
+A first window at 00:58 stopped at the install, and the suite did not run. The runner refused
+the work directory's `trust.json`, whose local-dev key was empty. The key had not been created
+because the CLI refused a state directory under a group-writable parent on the preparing host.
+That was a preparation fault. The work directory was prepared again, and the second window is
+the result above.
+
+**Production restored and verified on all three hosts.**
+- **Linux:** kvm-qual 52864701464 on d70b959's own attested release run 52497603025. Each host
+  got 11 of 11 files and 110 passed, 0 failed. Afterwards both had the d70b959 runner and image
+  digests, no VMM or jailer process, and no per-VM cgroup.
+- **The Mac:** after each window, d70b959 was restored from `/Library/Hull-VM-Qual/d70b959-prod`.
+  All 13 production digests and the health check passed. No helper, Virtualization process or
+  pool-uid process remained.

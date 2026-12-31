@@ -2,7 +2,7 @@
 # by install-system.sh before anything is installed; a file that does not match
 # is refused. Update only with a qualification record naming the new digests.
 # The two root filesystems: the aarch64 set of the init with #72's parser
-# hardening, pending a qualification record.
+# hardening, qualified at 0002a4c (#72, docs/qualification.md).
 #
 # Guest images: the Linux-built arm64 set (guest/images/build-images.sh on an
 # aarch64 host, reproducible since 044ccab; the same bytes as Milestone 2).
