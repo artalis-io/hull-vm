@@ -460,12 +460,14 @@ int hv_priv_ledger_ok(HvErr *e)
 
 typedef struct {
     int inflight;
+    uint64_t attempt;          /* the id of the attempt in flight, or of the last one */
     uint64_t next_ms, backoff_ms, since_ms;
     uint32_t attempts;
     int last;                  /* HV_EV_*, or 2: none yet */
 } Sched;
 static Sched *SCH;
 static int NSCH;
+static uint64_t attempt_seq;   /* attempt ids: never reused (the formal/ledger model's binding) */
 
 static Sched *sched(int s)
 {
@@ -514,6 +516,8 @@ int hv_priv_ledger_due(uint64_t now_ms, HvProbe *out, int max)
          * to the same generation and seq. */
         k->inflight = 1;
         k->attempts++;
+        k->attempt = ++attempt_seq;
+        out[n].attempt = k->attempt;
         out[n].slot = s;
         out[n].rec = x->rec;
         out[n].ev = HV_EV_UNKNOWN;
@@ -530,9 +534,12 @@ void hv_priv_ledger_probe_done(HvProbe *p, uint64_t now_ms)
     pthread_mutex_lock(&LL);
     int s = p->slot;
     Sched *k = s >= 0 && s < G.L.m.slot_count ? sched(s) : NULL;
-    if (k) k->inflight = 0;
+    /* Bound to its attempt, and to the generation and seq it probed: a
+     * result for any other is stale and discarded. */
+    int current = k && k->inflight && k->attempt == p->attempt;
+    if (current) k->inflight = 0;
     HvLedgerSlot *x = k ? &G.L.slot[s] : NULL;
-    if (!x || !x->known || strcmp(x->rec.generation, p->rec.generation) || x->rec.seq != p->rec.seq) {
+    if (!current || !x || !x->known || strcmp(x->rec.generation, p->rec.generation) || x->rec.seq != p->rec.seq) {
         stale_results++;           /* another generation or write since: discarded */
     } else {
         k->last = p->ev;

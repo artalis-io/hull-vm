@@ -797,7 +797,7 @@ int  hv_ledger_pid_evidence(const HvSlotRec *r);   /* the development evidence (
  * may block) and is applied on the loop (hv_priv_ledger_probe_done: only to
  * the same generation and seq, else discarded as stale). Backoff 1 s,
  * doubling, 30 s cap, never stopping. */
-typedef struct { int slot; HvSlotRec rec; int ev; } HvProbe;
+typedef struct { int slot; uint64_t attempt; HvSlotRec rec; int ev; } HvProbe;
 int  hv_priv_ledger_due(uint64_t now_ms, HvProbe *out, int max);
 void hv_priv_ledger_probe_run(HvProbe *p);
 void hv_priv_ledger_probe_done(HvProbe *p, uint64_t now_ms);
