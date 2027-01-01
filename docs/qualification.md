@@ -2448,3 +2448,74 @@ the result above.
 - **The Mac:** after each window, d70b959 was restored from `/Library/Hull-VM-Qual/d70b959-prod`.
   All 13 production digests and the health check passed. No helper, Virtualization process or
   pool-uid process remained.
+
+## The slot ledger, qualified on Linux (#74, `3bf4335`)
+
+**Candidate:** `3bf4335` (branch `slot-ledger`), release run 53196472427, attested by
+`release.yml`. Only the runner differs from the production baseline 0002a4c: aarch64 `16c502f4…`,
+x86-64 `ae7be57e…`. The CLI, unit, uninstaller, Firecracker, jailer, Hull and images are
+0002a4c's. macOS is not qualified here: it needs the §12.4 system-mode window, and automatic
+reclamation there stays report-only until that evidence is reviewed and accepted.
+
+**Two void candidates first.**
+- **`673ed05`** (kvm-qual 53073129635): 97 passed, 24 failed on core-1; 98 passed, 23 failed on
+  spark.
+  - Runner defect: at startup the quiet check read every `/proc/N/status` once per released
+    slot, so each start took slots × processes reads. That was 2–5 s without a socket; 0002a4c
+    serves in about 0.1 s. Fixed in `b12971a`: one process-table pass for every slot.
+  - Suite defects, fixed in `72c9c13`:
+    - the suite waited 2 s after a restart, and not at all after the install;
+    - it looked VMMs and jails up by run id, while the ledger names them by the slot's
+      generation.
+- **`72c9c13`** (kvm-qual 53180710300): core-1 passed (120, 0); spark failed 2.
+  - The faster restarts put a job crash's automatic restart at a sixth start within 10 s.
+    systemd's default start limit refused it ("Start request repeated too quickly").
+  - Fixed in the suite only, in `3bf4335`: a deliberate crash waits until the last start is
+    10.5 s old. The shipped unit is unchanged.
+
+| | core-1 (x86-64) | spark (aarch64) |
+|---|---|---|
+| Run | kvm-qual 53203006890 | kvm-qual 53203006890 |
+| Attestations | bundle and `install.sh` verified | same |
+| Installed files | 11 of 11 equal to the bundle | 11 of 11 |
+| Suite | **120 passed, 0 failed**, 10 not applicable | **120 passed, 0 failed**, 10 not applicable |
+| Upgrade from 0002a4c | migration ran (1000 slots) | same |
+| Restarts (recovery twice) | serving in 886 ms, 870 ms; no migration, nothing ambiguous | 1096 ms, 878 ms; same |
+| Syscall denials | 0 | 0 |
+
+**The ledger checks** (`e2e_kvm.sh`):
+- each VMM runs in `vms/<generation>`, and its jailer `--id` is that generation;
+- the live slot is used, not fenced;
+- after every VM end, the crash cases and recovery, no per-VM cgroup is left and the ledger is
+  quiet: nothing used or fenced, no write failure, no unresolved orphan;
+- recovery run twice leaves the same ledger.
+
+**Not applicable, 10 per host.**
+- Eight are "jails removed". The jail base is `root:root 0700`, and kvm-qual runs the suite as
+  `hvqual`, which cannot list it. The VMM and per-VM cgroup checks stand in for them.
+- The ledger admin commands and the §9 rollback: root-only, and `qual-root.sh` has no ledger
+  command. They are covered by the restore below.
+- The fault-injected cases (uncertain or failed termination, unavailable probes, stale
+  completions, write failures): the hooks are test-only, so the unit tests and `e2e_process.sh`
+  cover them.
+
+**The earlier records' jail checks never looked.** Before `72c9c13`, the suite checked for a jail
+with `[ -e /srv/hull-vm/jail/firecracker/$RUN ]`. As `hvqual` that test is false whatever exists.
+So the "jail removed" lines in every kvm-qual run, including the d70b959 and 0002a4c records
+above, passed without looking. The "no VMM left" and "per-VM cgroup removed" checks in those
+runs were real, and so were the root-run promote scripts' "no jail left" checks.
+
+**The §9 rollback, then production restored.** Mark ran `restore-linux.sh` on each host with
+sudo, one host at a time, from the qualified candidate (sha256 `2d2176ca…`). Both were ACCEPTED,
+53 PASS each:
+- spark at 23:14 CET, core-1 at 23:37 CET on 2027-01-01;
+- `ledger drain`, then nothing used or fenced;
+- the runner stopped;
+- `ledger status --require-empty --operator-confirmed` printed the `rolled_back` marker, and
+  `ADMIN.log` recorded it as uid 0;
+- 0002a4c installed, with the promotion's acceptance: VM and job smoke tests under a one-use
+  signer, then the exact production trust file;
+- `state/slots` and `ADMIN.log` preserved.
+
+Afterwards each host has 0002a4c's digests, its production trust (spark `c795495b…`, core-1
+`1cfc5e24…`) and runner.json, no VMM and no drop-ins. Evidence: `hvq-evidence/qual-74-3bf4335/`.
