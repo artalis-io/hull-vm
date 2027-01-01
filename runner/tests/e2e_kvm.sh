@@ -115,6 +115,7 @@ qroot() { # restart | crash | journal SINCE | dropin ARGS... | as UID GID -- CMD
 # Interrupted: leave through the EXIT traps (they stop a dev runner, put the
 # plist or drop-ins back), which bash skips on a fatal signal.
 trap 'exit 130' INT; trap 'exit 143' TERM; trap 'exit 129' HUP
+start_gap() { :; }   # linux-system: see there
 case "$TARGET" in
     linux-system)
         VMM=firecracker; STATE=/var/lib/hull-vm; SOCK=/run/hull-vm/runner.sock
@@ -125,6 +126,19 @@ case "$TARGET" in
         # serves: the runner reconciles its slot ledger first (§7).
         up() { for _ in $(seq 1 300); do apix http://x/v1/health 2>/dev/null | grep -q '"ok":true' && return 0; sleep 0.2; done; return 1; }
         runner_restart() { qroot restart; up; }
+        # Before a deliberate crash: the shipped unit restarts the runner only
+        # within systemd's start limit (5 starts in 10 s), and the suite's own
+        # restarts now serve in well under a second. So the crash waits until
+        # the last start is 10.5 s old: systemd's restart is then never
+        # refused (kvm-qual 53180710300 on spark: a sixth start in 10 s was).
+        start_gap() {
+            local t now w
+            t=$(systemctl show -p ExecMainStartTimestampMonotonic --value hull-vm-runner)
+            now=$(awk '{printf "%d", $1 * 1000000}' /proc/uptime)
+            w=$(( ${t:-0} + 10500000 - now ))
+            [ "$w" -gt 0 ] && sleep "$(awk -v w="$w" 'BEGIN {printf "%.2f", w / 1000000}')"
+            return 0
+        }
         svc_pid() { local p; p=$(systemctl show -p MainPID --value hull-vm-runner); [ "${p:-0}" != 0 ] && echo "$p"; }
         ;;
     macos-dev|macos-sandbox)
@@ -858,6 +872,7 @@ if [ -n "${CRASH:-}" ]; then
         echo "runner pid $old, VMM pids $vmm, run $R" >> "$LOG"
         t0=$(date '+%Y-%m-%d %H:%M:%S')
         KILL="systemctl kill --kill-whom=main --signal=SIGKILL hull-vm-runner"
+        start_gap
         if ! qroot crash 2>/dev/null; then
             echo "  >> operator: run now on this host:  sudo $KILL" | tee -a "$LOG"
         fi
@@ -996,7 +1011,7 @@ if [ -n "${CRASH:-}" ]; then
         local old new
         case "$TARGET" in
             linux-system)
-                old=$(svc_pid)
+                old=$(svc_pid); start_gap
                 qroot crash 2>/dev/null || echo "  >> operator: run now on this host:  sudo systemctl kill --kill-whom=main --signal=SIGKILL hull-vm-runner" >> "$LOG" ;;
             macos-system) old=$(svc_pid); launchctl kill SIGKILL "system/$LABEL" ;;
             *) old=$(cat "$W/runner.pid"); kill -KILL "$old"; sleep 1; runner_start; echo "started again (pid $(cat "$W/runner.pid"))"; return 0 ;;
