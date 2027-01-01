@@ -445,11 +445,19 @@ int hv_priv_ledger_reconcile(void)
     may_block = 1;   /* startup, before serving: nothing else is waiting */
     orphans_left = G.open && G.be->orphans ? G.be->orphans(G.c, named, NULL) : 0;
     int fenced = 0;
+    for (int s = 0; G.open && s < G.L.m.slot_count; s++)
+        if (G.L.slot[s].known && G.L.slot[s].rec.state != HV_LS_RELEASED) settle(s, 0, HV_LF_RECOVERY);
+    /* Step 5 from one process-table snapshot, taken after step 4: a scan per
+     * slot made the start O(slots x processes) (seconds before serving on a
+     * busy host). Nothing runs as a slot identity in between that a later
+     * scan would see and this one not: no VM starts before serving. */
+    int nq = G.open && G.be->quiet ? (G.L.m.slot_count < G.c->vm.slots ? G.L.m.slot_count : G.c->vm.slots) : 0;
+    signed char *qs = nq > 0 ? malloc((size_t)nq) : NULL;
+    if (qs) G.be->quiet(G.c, nq, qs);
     for (int s = 0; G.open && s < G.L.m.slot_count; s++) {
         HvLedgerSlot *x = &G.L.slot[s];
-        if (x->known && x->rec.state != HV_LS_RELEASED) settle(s, 0, HV_LF_RECOVERY);
-        if (x->known && x->rec.state == HV_LS_RELEASED && G.be->quiet && s < G.c->vm.slots) {
-            int q = G.be->quiet(G.c, s);
+        if (x->known && x->rec.state == HV_LS_RELEASED && s < nq) {
+            int q = qs ? qs[s] : -1;           /* no memory for the snapshot: unknown, fenced */
             if (q != 1) {
                 HvSlotRec n = x->rec;
                 n.state = HV_LS_FENCED;
@@ -464,6 +472,7 @@ int hv_priv_ledger_reconcile(void)
         if (x->known && x->uncertain) (void)hv_ledger_rewrite(&G.L, s, NULL, 0);
         fenced += !x->known || !hv_ledger_allocatable(x->rec.state) || x->uncertain;
     }
+    free(qs);
     may_block = 0;
     pthread_mutex_unlock(&LL);
     return fenced;
@@ -757,9 +766,19 @@ static int host_quiescent(char *why, size_t n)
         }
         if (d) closedir(d);
     }
-    for (int i = 0; !strcmp(G.c->vm.isolation, "jailer") && i < G.c->vm.jail_uid_count; i++)
-        if (hv_uid_has_process((uid_t)(G.c->vm.jail_uid_base + i)))
-            return snprintf(why, n, "a process runs as slot uid %d", G.c->vm.jail_uid_base + i), 0;
+    if (!strcmp(G.c->vm.isolation, "jailer") && G.c->vm.jail_uid_count > 0) {
+        int nu = G.c->vm.jail_uid_count;
+        signed char *q = malloc((size_t)nu);
+        if (!q) return snprintf(why, n, "out of memory checking the slot uids"), 0;
+        hv_uids_quiet((uid_t)G.c->vm.jail_uid_base, nu, q);
+        for (int i = 0; i < nu; i++)
+            if (q[i] != 1) {
+                snprintf(why, n, "%s slot uid %d", q[i] == 0 ? "a process runs as" : "cannot check", G.c->vm.jail_uid_base + i);
+                free(q);
+                return 0;
+            }
+        free(q);
+    }
 #endif
 #ifdef __APPLE__
     /* Only for the sandbox's pool: a dev runner (isolation none) never

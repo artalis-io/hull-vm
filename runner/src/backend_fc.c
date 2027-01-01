@@ -383,10 +383,13 @@ static int fc_evidence(const HvConfig *c, const HvSlotRec *r)
 }
 /* §7 step 5: no process with the slot's jail uid (without the jailer the
  * VMM runs as the runner: nothing to check per slot). */
-static int fc_quiet(const HvConfig *c, int slot)
+static void fc_quiet(const HvConfig *c, int n, signed char *q)
 {
-    if (strcmp(c->vm.isolation, "jailer")) return 1;
-    return !hv_uid_has_process((uid_t)(c->vm.jail_uid_base + slot));
+    if (strcmp(c->vm.isolation, "jailer")) {
+        memset(q, 1, (size_t)n);
+        return;
+    }
+    hv_uids_quiet((uid_t)c->vm.jail_uid_base, n, q);
 }
 static int fc_orphans(const HvConfig *c, int (*named)(void *ctx, const char *name), void *ctx)
 {

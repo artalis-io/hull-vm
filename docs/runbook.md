@@ -407,6 +407,10 @@ There is no `--force`. Every `release` and every `status --require-empty` goes t
   generation, and only then is the ledger initialized. A crash at any point resumes.
 - On Linux the startup probes release every migration slot whose cgroup is gone and whose uid
   has no process.
+- That first start does not serve until every slot is settled. Each release is two durable
+  commits, so with 1000 slots expect 15-25 s without the socket (kvm-qual 53073129635: 14 s
+  on core-1, 22 s on spark). Later starts check every released slot against one process-table
+  snapshot and serve within about a second.
 - On macOS, automatic reclamation is report-only until its qualification. The runner only
   observes fenced slots (no teardown, no kill: the `pool reclamation` log lines show what it
   would do). Slots there are released with `ledger release` (runner stopped) after the

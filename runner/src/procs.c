@@ -60,3 +60,55 @@ int hv_uid_has_process(uid_t u)
     return found;
 #endif
 }
+
+/* Every uid in [base, base + n) at once: busy[i] = 1 if uid base + i has a
+ * process (the same uids as hv_uid_has_process), else 0. Linux reads /proc
+ * once, not once per uid: the ledger checks every released slot at startup,
+ * and a scan per slot made the start O(slots x processes), seconds on a busy
+ * host. Returns 0, or -1 (busy undefined) when the table cannot be read:
+ * the caller counts every uid as unknown. */
+int hv_uids_busy(uid_t base, int n, unsigned char *busy)
+{
+    if (n < 0 || (n > 0 && !busy)) return -1;
+    if (n == 0) return 0;
+    memset(busy, 0, (size_t)n);
+#ifdef __APPLE__
+    /* The kernel filters by uid: one sysctl pair per uid is already cheap. */
+    for (int i = 0; i < n; i++) busy[i] = (unsigned char)(hv_uid_has_process((uid_t)(base + (uid_t)i)) != 0);
+    return 0;
+#else
+    DIR *d = opendir("/proc");
+    if (!d) return -1;
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        if (de->d_name[0] < '1' || de->d_name[0] > '9') continue;
+        char p[64], buf[2048];
+        snprintf(p, sizeof p, "/proc/%s/status", de->d_name);
+        int fd = open(p, O_RDONLY | O_CLOEXEC);
+        if (fd < 0) continue;                       /* exited meanwhile */
+        ssize_t r = read(fd, buf, sizeof buf - 1);
+        close(fd);
+        if (r <= 0) continue;
+        buf[r] = 0;
+        char *l = strstr(buf, "\nUid:");
+        unsigned long id[3];
+        if (!l || sscanf(l + 5, "%lu %lu %lu", &id[0], &id[1], &id[2]) != 3) continue;
+        for (int k = 0; k < 3; k++)
+            if (id[k] >= (unsigned long)base && id[k] - (unsigned long)base < (unsigned long)n)
+                busy[id[k] - (unsigned long)base] = 1;
+    }
+    closedir(d);
+    return 0;
+#endif
+}
+
+/* The ledger's quiet answer for n slots whose identities are uids base..:
+ * q[s] = 1 no process, 0 a process, -1 unknown (the table or the memory). */
+void hv_uids_quiet(uid_t base, int n, signed char *q)
+{
+    if (n <= 0 || !q) return;
+    unsigned char *busy = malloc((size_t)n);
+    int ok = busy && hv_uids_busy(base, n, busy) == 0;
+    for (int s = 0; s < n; s++) q[s] = (signed char)(!ok ? -1 : busy[s] ? 0 : 1);
+    free(busy);
+}

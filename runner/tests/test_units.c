@@ -660,6 +660,27 @@ UTEST(ledger, uid_has_process)
     ASSERT_EQ(0, hv_uid_has_process((uid_t)63987));
 }
 
+/* The one-pass form the ledger's startup uses: the same answer per uid as
+ * hv_uid_has_process, for a range holding this test's uid and unused uids. */
+UTEST(ledger, uids_busy_one_pass)
+{
+    uid_t me = getuid(), base = me > 2 ? me - 2 : 0;
+    unsigned char busy[5];
+    ASSERT_EQ(0, hv_uids_busy(base, 5, busy));
+    for (int i = 0; i < 5; i++) ASSERT_EQ(hv_uid_has_process(base + (uid_t)i), (int)busy[i]);
+    ASSERT_EQ(1, (int)busy[me - base]);
+    ASSERT_EQ(0, hv_uids_busy((uid_t)63987, 3, busy));
+    ASSERT_EQ(0, busy[0] | busy[1] | busy[2]);
+    ASSERT_EQ(0, hv_uids_busy(base, 0, NULL));
+    ASSERT_EQ(-1, hv_uids_busy(base, -1, busy));
+    ASSERT_EQ(-1, hv_uids_busy(base, 2, NULL));
+    signed char q[3];
+    hv_uids_quiet(me, 3, q);
+    ASSERT_EQ(0, (int)q[0]);                  /* this process: not quiet */
+    hv_uids_quiet((uid_t)63987, 3, q);
+    ASSERT_EQ(1, q[0] + q[1] + q[2] == 3);    /* nothing runs there: quiet */
+}
+
 /* The macOS termination protocol's pure and local parts (pool_reclaim.c,
  * proposal §12.2, §12.3). The privileged teardown itself runs only in the
  * macOS system-mode qualification. */

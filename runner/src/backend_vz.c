@@ -315,10 +315,13 @@ static int vz_reclaim(const HvConfig *c, const HvSlotRec *r, const char *caller)
     if (strcmp(c->vm.isolation, "sandbox") || r->evidence != HV_LE_POOL) return HV_EV_UNKNOWN;
     return hv_pool_reclaim(c, r, caller);
 }
-static int vz_quiet(const HvConfig *c, int slot)
+static void vz_quiet(const HvConfig *c, int n, signed char *q)
 {
-    if (strcmp(c->vm.isolation, "sandbox")) return 1;
-    return !hv_uid_has_process((uid_t)(c->vm.sandbox_uid_base + slot));
+    if (strcmp(c->vm.isolation, "sandbox")) {
+        memset(q, 1, (size_t)n);
+        return;
+    }
+    hv_uids_quiet((uid_t)c->vm.sandbox_uid_base, n, q);
 }
 
 static const HvBackend VZ = {

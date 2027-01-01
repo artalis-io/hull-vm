@@ -155,6 +155,13 @@ uint64_t hv_proc_starttime(pid_t pid);
 /* Whether any process has uid u (Linux: real, effective or saved, /proc;
  * macOS: effective or real, sysctl). Errors count as yes. */
 int hv_uid_has_process(uid_t u);
+/* The same for every uid in [base, base + n) in one pass: busy[i] = 1 if
+ * uid base + i has a process. 0, or -1 if the table cannot be read (every
+ * uid unknown). */
+int hv_uids_busy(uid_t base, int n, unsigned char *busy);
+/* The ledger's quiet answer (HvBackend.quiet) for n slots with uids base..:
+ * q[s] = 1 no process, 0 a process, -1 unknown. */
+void hv_uids_quiet(uid_t base, int n, signed char *q);
 
 
 /* ── config / trust / policy ────────────────────────────────────────────── */
@@ -502,9 +509,10 @@ typedef struct HvBackend {
      * state only. NULL evidence: always unknown (the slot stays fenced). */
     HvLedgerEvidence (*evidence_kind)(const HvConfig *c);
     int  (*evidence)(const HvConfig *c, const HvSlotRec *r);
-    /* §7 step 5: 1 if slot's identity has no process (its jail or pool
-     * uid), 0 if one does, -1 unknown. NULL: quiet (no separate identity). */
-    int  (*quiet)(const HvConfig *c, int slot);
+    /* §7 step 5, for slots 0..n-1 at once (one process-table pass, not one
+     * per slot): q[s] = 1 if slot s's identity (its jail or pool uid) has no
+     * process, 0 if one does, -1 unknown. NULL: quiet (no separate identity). */
+    void (*quiet)(const HvConfig *c, int n, signed char *q);
     /* §7 step 6: end every per-VM resource that `named` does not claim
      * (named(ctx, name) != 0: an outstanding generation's). Returns the
      * ones that could not be ended. NULL: none to check. */
