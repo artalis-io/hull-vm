@@ -121,7 +121,10 @@ case "$TARGET" in
         clix() { sg hull-vm -c "$(printf '%q ' "$CLI" "$@")"; }
         apix() { sg hull-vm -c "curl -s --unix-socket $SOCK $(printf '%q ' "$@")"; }
         nonloop() { ss -ltn | awk '{print $4}' | grep ":$1\$" | grep -v '^127.0.0.1:'; }
-        runner_restart() { qroot restart; sleep 2; }
+        # A restart returns when systemd has started the process, not when it
+        # serves: the runner reconciles its slot ledger first (§7).
+        up() { for _ in $(seq 1 300); do apix http://x/v1/health 2>/dev/null | grep -q '"ok":true' && return 0; sleep 0.2; done; return 1; }
+        runner_restart() { qroot restart; up; }
         svc_pid() { local p; p=$(systemctl show -p MainPID --value hull-vm-runner); [ "${p:-0}" != 0 ] && echo "$p"; }
         ;;
     macos-dev|macos-sandbox)
@@ -212,6 +215,18 @@ sha256_of() { if command -v sha256sum >/dev/null; then sha256sum < "$1"; else sh
 bytes_of() { stat -c %s "$1" 2>/dev/null || stat -f %z "$1"; }
 vm_root() { # a VM's root: the jail (Firecracker), or the backend's work directory (vz)
     if [ "$TARGET" = linux-system ]; then echo "/srv/hull-vm/jail/firecracker/$1"; else echo "$VMROOTS/$1"; fi; }
+# Firecracker jails are named by the slot's generation (#74), not the run, and
+# the jail base is root's (0700): a lookup by run id would pass without looking.
+# So: no jail left at all, where this account can list the base; N/A otherwise.
+JAILS=/srv/hull-vm/jail/firecracker
+jails_gone() { # what
+    if [ -r "$JAILS" ] && [ -x "$JAILS" ]; then
+        local n; n=$(find "$JAILS" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')
+        [ "$n" = 0 ] && ok "$1: jails removed (none left under $JAILS)" || bad "$1: jails left" "$(ls "$JAILS" | tr '\n' ' ')"
+    else
+        na "$1: jails removed" "$JAILS is root's (0700); this account cannot list it (the VMM and its per-VM cgroup are checked)"
+    fi
+}
 hv()  { echo "\$ hull-vm $*" >>"$LOG"; clix "$@"; }
 hvy() { echo "\$ hull-vm $* (approved: y)" >>"$LOG"; printf 'y\ny\n' | clix "$@"; }
 field() { awk -v k="$1" '$1==k{print $2}' "$2"; }
@@ -324,6 +339,9 @@ if [ "$TARGET" = linux-system ]; then
     # The first start after the install: on a host whose state a pre-ledger runner
     # wrote, the ledger migrates (every slot fenced, reason migration), and the
     # startup probes release each slot whose cgroup is gone and whose uid is quiet.
+    # The installer returns once systemd started the runner; a migrating start
+    # commits two records per slot before serving (about 20 s for 1000 slots).
+    up && ok "the runner serves after the install" || bad "the runner does not answer after the install (60 s)"
     INST=$(date -d "@$(stat -c %Z /usr/local/lib/hull-vm/hull-vm-runner)" '+%Y-%m-%d %H:%M:%S')
     LJ=$(qroot journal "$INST" 2>/dev/null | grep -E '^slot ledger|"slot_count"' | head -1)
     echo "first ledger start since the install ($INST): $LJ" >> "$LOG"
@@ -362,12 +380,16 @@ if [ -n "$SBX" ]; then
 elif [ "$TARGET" != linux-system ]; then
     na "per-VM cgroup with limits" "backend-specific: Linux jailer cgroups; the vz backend in dev mode has no confinement"
 else
-FCP=$(pgrep -f "firecracker --id $R1" | head -1)
+# $R1 is the only run: its VMM is the only one. The jail id is the slot's
+# generation (#74), which also names its cgroup.
+[ "$(vmm_count)" = 1 ] || bad "one VMM for the one live run" "$(vmm_count)"
+FCP=$(pgrep -x firecracker | head -1)
 CG=$(sed -n 's/^0:://p' /proc/$FCP/cgroup 2>/dev/null)
 G1=${CG##*/}
 case "$CG" in */hull-vm-runner.service/vms/*)
-    [[ "$G1" =~ ^[0-9a-f]{32}$ ]] && ok "VMM in its own cgroup, named by its slot's generation ($CG)" \
-        || bad "per-VM cgroup name" "$CG"
+    [[ "$G1" =~ ^[0-9a-f]{32}$ ]] && tr '\0' ' ' < /proc/$FCP/cmdline | grep -q -- "--id $G1 " \
+        && ok "VMM in its own cgroup, named by its slot's generation, its jail id ($CG)" \
+        || bad "per-VM cgroup name or jail id" "$CG: $(tr '\0' ' ' < /proc/$FCP/cmdline | cut -c1-200)"
     [ "$(ledger '.ledger.used')" -ge 1 ] && [ "$(ledger "[.ledger.fenced[] | select(.generation == \"$G1\")] | length")" = 0 ] \
         && ok "slot ledger: the live VM's slot is used, not fenced" || bad "slot ledger while live" "$(ledger)"
     MM=$(cat /sys/fs/cgroup$CG/memory.max); CM=$(cat /sys/fs/cgroup$CG/cpu.max); PM=$(cat /sys/fs/cgroup$CG/pids.max)
@@ -533,8 +555,7 @@ hv logs "$R1" --tail 60 | grep -q 'stop requested by the host (control port)' \
 [ "$(vmm_count)" = 0 ] && ok "no VMM left" || bad "VMMs left" "$(vmm_count)"
 for u in "$U1" "$U2" "$U3" "$U4"; do curl -s --max-time 2 "$u" >/dev/null && bad "listener still up: $u"; done; ok "all loopback listeners closed"
 if [ "$TARGET" = linux-system ]; then
-    left=0; for r in $R1 $R2 $R3 $R4; do [ -e "/srv/hull-vm/jail/firecracker/$r" ] && left=1; done
-    [ $left = 0 ] && ok "jails removed" || bad "jails left"
+    jails_gone "teardown"
     [ "$(vm_cgroups)" = 0 ] && ok "per-VM cgroups removed (none left under vms/)" || bad "cgroups left" "$(ls "$VMSCG")"
     ledger_quiet "after teardown"
 else
@@ -689,8 +710,9 @@ caps=$(japix http://x/v1/jobs/capabilities)
     [ "$(jq -r .state "$W/job.json")" = cancelled ] && ok "jobs: cancelled while running: cancelled" || bad "jobs: cancel" "$r $(cat "$W/job.json")"
 
     [ "$(vmm_count)" = 0 ] && ok "jobs: no VMM left after the jobs" || bad "jobs: VMMs left" "$(vmm_count)"
+    if [ "$TARGET" = linux-system ]; then jails_gone "jobs"; else
     left=0; for j in $JA $JB $JC $JD; do [ -e "$(vm_root "$j")" ] && left=1; done
-    [ $left = 0 ] && ok "jobs: their VM roots removed ($(vm_root '<job>'))" || bad "jobs: VM roots left"
+    [ $left = 0 ] && ok "jobs: their VM roots removed ($(vm_root '<job>'))" || bad "jobs: VM roots left"; fi
 }
 
 if [ -n "${RESTART:-}" ]; then
@@ -708,7 +730,7 @@ fi
 DROPINS=""
 undrop() {
     [ -n "$DROPINS" ] || return 0
-    qroot dropin reset >> "$LOG" 2>&1; qroot restart; sleep 2; DROPINS=""
+    qroot dropin reset >> "$LOG" 2>&1; qroot restart; up; DROPINS=""
 }
 [ "$TARGET" = linux-system ] && trap undrop EXIT
 hook_gone() { # a macOS runner restarted without its test variables
@@ -725,7 +747,7 @@ gone_checks() { # run url vmm-pids what
     [ $left = 0 ] && [ "$(vmm_count)" = 0 ] && ok "$4: VMM gone" || bad "$4: VMM left" "$(pgrep -x "$VMM" | tr '\n' ' ')"
     curl -s --max-time 2 "$2" >/dev/null && bad "$4: loopback still up" || ok "$4: loopback gone"
     if [ "$TARGET" = linux-system ]; then
-        [ ! -e "/srv/hull-vm/jail/firecracker/$1" ] && ok "$4: jail removed" || bad "$4: jail left"
+        jails_gone "$4"
         [ "$(vm_cgroups)" = 0 ] && ok "$4: per-VM cgroup removed (none left under vms/)" || bad "$4: cgroup left" "$(ls "$VMSCG")"
         ledger_quiet "$4"
     else
@@ -739,7 +761,7 @@ if [ -n "${GUEST_EXIT:-}" ]; then
     if [ "$TARGET" != linux-system ]; then
         runner_restart HULL_VM_TEST_GUEST_EXIT_S="$GE"; hooked=1
     elif qroot dropin guest-exit "$GE" >> "$LOG" 2>&1; then
-        DROPINS=1; qroot restart; sleep 2; hooked=1
+        DROPINS=1; qroot restart; up; hooked=1
     else
         hooked=0
     fi
@@ -781,7 +803,7 @@ if [ -n "${DUP_LABEL:-}" ]; then
             && ok "the runner announces the hook at startup" || bad "hook not announced"
     elif qroot dropin dup-label >> "$LOG" 2>&1; then
         t0=$(date '+%Y-%m-%d %H:%M:%S')
-        DROPINS=1; qroot restart; sleep 2; hooked=1
+        DROPINS=1; qroot restart; up; hooked=1
         qroot journal "$t0" 2>/dev/null | grep -q 'TEST HOOK: run guests get two drives' \
             && ok "the runner announces the hook at startup" || bad "hook not announced"
     else
@@ -803,7 +825,7 @@ if [ -n "${DUP_LABEL:-}" ]; then
         RD=$(comm -13 <(tr ' ' '\n' <<<"$before" | sort) <(failed_ids | tr ' ' '\n' | sort) | head -1)
         [ -n "$RD" ] && ok "the runner recorded the run as failed ($RD)" || bad "no failed run recorded"
         if [ "$TARGET" = linux-system ]; then
-            [ -n "$RD" ] && [ ! -e "/srv/hull-vm/jail/firecracker/$RD" ] && ok "after the refusal: jail removed" || bad "jail left" "$RD"
+            jails_gone "after the refusal"
             [ "$(vm_cgroups)" = 0 ] && ok "after the refusal: per-VM cgroup removed (none left under vms/)" \
                 || bad "cgroup left" "$(ls "$VMSCG")"
             ledger_quiet "after the refusal"
@@ -929,7 +951,11 @@ if [ -n "${CRASH:-}" ]; then
         # nothing migrates again, nothing is fenced, nothing is released twice.
         before=$(ledger '.ledger | {slot_count, used, ambiguous, fenced}')
         for i in 1 2; do
-            t=$(date '+%Y-%m-%d %H:%M:%S'); qroot restart; sleep 2
+            t=$(date '+%Y-%m-%d %H:%M:%S'); t0=$(date +%s%N); qroot restart; up; el=$(( ($(date +%s%N) - t0) / 1000000 ))
+            # The reconcile reads the process table once, not once per slot
+            # (O(slots x processes) took 2-5 s here before it served).
+            [ "$el" -le 3000 ] && ok "restart $i: serving $el ms after the restart (the ledger reconciled)" \
+                || bad "restart $i: slow to serve" "$el ms"
             for _ in $(seq 1 30); do hv status >/dev/null 2>&1 && break; sleep 1; done
             lj=$(qroot journal "$t" 2>/dev/null | grep -E '"slot_count"' | tail -1)
             echo "restart $i: $lj" >> "$LOG"
@@ -953,7 +979,7 @@ if [ -n "${CRASH:-}" ]; then
         local v=HULL_VM_TEST_JOB_HOLD_S; [ "$1" = export-hold ] && v=HULL_VM_TEST_EXPORT_HOLD_S
         if [ "$TARGET" = linux-system ]; then
             qroot dropin "$1" 40 >> "$LOG" 2>&1 || return 1
-            DROPINS=1; qroot restart; sleep 2
+            DROPINS=1; qroot restart; up
         else
             runner_restart "$v=40"
         fi
@@ -1028,7 +1054,11 @@ if [ -n "${CRASH:-}" ]; then
         fi
         jr=$(jlog_since "$t0")
         echo "$jr" | grep -q 'out drive was not kept' && bad "jobs: the runner logged a drive not kept" || ok "jobs: no drive left unkept"
-        [ "$(vmm_count)" = 0 ] && [ ! -e "$(vm_root "$id")" ] && ok "jobs: no VMM, its VM root removed" || bad "jobs: VMM or VM root left"
+        if [ "$TARGET" = linux-system ]; then
+            [ "$(vmm_count)" = 0 ] && ok "jobs: no VMM" || bad "jobs: VMM left"; jails_gone "jobs (recovered)"
+        else
+            [ "$(vmm_count)" = 0 ] && [ ! -e "$(vm_root "$id")" ] && ok "jobs: no VMM, its VM root removed" || bad "jobs: VMM or VM root left"
+        fi
         echo "$jr" | grep -E 'previous runner|out drive|result' >> "$LOG"
         jhook_off
     }
