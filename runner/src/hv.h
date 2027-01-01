@@ -629,8 +629,13 @@ int hv_pool_snapshot(uid_t u, pid_t *pids, int cap, int *count);
 /* §12.3's sequence for one generation: helper gone, domain torn down,
  * complete empty snapshot. Report-only: logs the decision, returns UNKNOWN. */
 /* The decision §12.3's steps reach (HV_EV_*), logged, with the step it
- * stopped at; hv_pool_reclaim applies report-only on top of it. */
-int hv_pool_reclaim_decide(const HvConfig *c, const HvSlotRec *r, const char *caller, const char **step);
+ * stopped at; hv_pool_reclaim applies report-only on top of it. act 0:
+ * observe only (the helper's identity and a snapshot; no teardown, no kill,
+ * never "gone"). */
+int hv_pool_reclaim_decide(const HvConfig *c, const HvSlotRec *r, const char *caller, int act, const char **step);
+/* The caller of an operator's `ledger release`: the only one that acts while
+ * reclamation is report-only. The scheduler is "probe", startup "reconcile". */
+#define HV_RECLAIM_OPERATOR "operator"
 int hv_pool_reclaim(const HvConfig *c, const HvSlotRec *r, const char *caller);
 /* §7 step 6 on macOS: processes on _hullvm* accounts outside the configured
  * range, ended; returns the accounts left with one (or not enumerable). */

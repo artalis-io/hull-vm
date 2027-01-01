@@ -54,7 +54,7 @@ UTEST(pool_reclaim, helper_alive_keeps_the_fence_first)
     setup();
     HvSlotRec r = rec(1);
     const char *step = NULL;
-    EXPECT_EQ(HV_EV_ALIVE, hv_pool_reclaim_decide(&c, &r, "test", &step));
+    EXPECT_EQ(HV_EV_ALIVE, hv_pool_reclaim_decide(&c, &r, "test", 1, &step));
     EXPECT_STREQ("helper", step);
     EXPECT_EQ(0, boot_calls);                     /* no teardown before the helper is gone */
 }
@@ -65,7 +65,7 @@ UTEST(pool_reclaim, failed_teardown_keeps_the_fence)
     boot_result = HV_BOOTOUT_FAILED;
     HvSlotRec r = rec(0);
     const char *step = NULL;
-    EXPECT_EQ(HV_EV_UNKNOWN, hv_pool_reclaim_decide(&c, &r, "test", &step));
+    EXPECT_EQ(HV_EV_UNKNOWN, hv_pool_reclaim_decide(&c, &r, "test", 1, &step));
     EXPECT_STREQ("domain", step);
     EXPECT_EQ(0, snap_calls);
 }
@@ -77,7 +77,7 @@ UTEST(pool_reclaim, incomplete_enumeration_keeps_the_fence)
     snap_result = -1;
     HvSlotRec r = rec(0);
     const char *step = NULL;
-    EXPECT_EQ(HV_EV_UNKNOWN, hv_pool_reclaim_decide(&c, &r, "test", &step));
+    EXPECT_EQ(HV_EV_UNKNOWN, hv_pool_reclaim_decide(&c, &r, "test", 1, &step));
     EXPECT_STREQ("snapshot", step);
 }
 
@@ -87,7 +87,7 @@ UTEST(pool_reclaim, a_remaining_process_is_alive_after_bounded_rounds)
     boot_result = HV_BOOTOUT_TORN_DOWN;
     snap_result = 1;
     HvSlotRec r = rec(0);
-    EXPECT_EQ(HV_EV_ALIVE, hv_pool_reclaim_decide(&c, &r, "test", NULL));
+    EXPECT_EQ(HV_EV_ALIVE, hv_pool_reclaim_decide(&c, &r, "test", 1, NULL));
     EXPECT_EQ(3, boot_calls);                     /* step 2 again after each kill, bounded */
 }
 
@@ -98,9 +98,45 @@ UTEST(pool_reclaim, every_step_held_but_report_only_releases_nothing)
     snap_result = 0;
     HvSlotRec r = rec(0);
     const char *step = NULL;
-    EXPECT_EQ(HV_EV_GONE, hv_pool_reclaim_decide(&c, &r, "test", &step));
+    EXPECT_EQ(HV_EV_GONE, hv_pool_reclaim_decide(&c, &r, "test", 1, &step));
     EXPECT_STREQ("complete", step);
     EXPECT_EQ(HV_EV_UNKNOWN, hv_pool_reclaim(&c, &r, "test"));   /* §12.3: report-only */
+}
+
+/* Observe only (the scheduler and startup while report-only, M5): the
+ * read-only steps, no teardown and no kill, and never "gone". */
+UTEST(pool_reclaim, observe_only_never_tears_down_or_kills)
+{
+    setup();
+    boot_result = HV_BOOTOUT_ABSENT;
+    HvSlotRec r = rec(0);
+    const char *step = NULL;
+    snap_result = 0;
+    EXPECT_EQ(HV_EV_UNKNOWN, hv_pool_reclaim_decide(&c, &r, "probe", 0, &step));   /* not proved without teardown */
+    EXPECT_STREQ("snapshot", step);
+    snap_result = 2;
+    EXPECT_EQ(HV_EV_ALIVE, hv_pool_reclaim_decide(&c, &r, "probe", 0, &step));
+    snap_result = -1;
+    EXPECT_EQ(HV_EV_UNKNOWN, hv_pool_reclaim_decide(&c, &r, "probe", 0, &step));
+    EXPECT_EQ(0, boot_calls);                      /* never a teardown (and so never a kill) */
+    EXPECT_EQ(3, snap_calls);
+    HvSlotRec live = rec(1);
+    EXPECT_EQ(HV_EV_ALIVE, hv_pool_reclaim_decide(&c, &live, "probe", 0, &step));
+    EXPECT_STREQ("helper", step);
+}
+
+/* hv_pool_reclaim: the scheduler and startup observe; only the operator acts. */
+UTEST(pool_reclaim, only_the_operator_acts_while_report_only)
+{
+    setup();
+    boot_result = HV_BOOTOUT_ABSENT;
+    snap_result = 0;
+    HvSlotRec r = rec(0);
+    EXPECT_EQ(HV_EV_UNKNOWN, hv_pool_reclaim(&c, &r, "probe"));
+    EXPECT_EQ(HV_EV_UNKNOWN, hv_pool_reclaim(&c, &r, "reconcile"));
+    EXPECT_EQ(0, boot_calls);
+    EXPECT_EQ(HV_EV_UNKNOWN, hv_pool_reclaim(&c, &r, HV_RECLAIM_OPERATOR));   /* acts, still releases nothing */
+    EXPECT_EQ(1, boot_calls);
 }
 
 UTEST_MAIN();

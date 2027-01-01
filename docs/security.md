@@ -133,7 +133,14 @@ subtree, and no process has the slot's uid.
     status, output, classification and caller.
 - **Report-only:** automatic macOS reclamation stays disabled (`HV_POOL_RECLAIM_AUTO 0`) until
   the macOS system-mode qualification has passed and been accepted. Turning it on is a reviewed
-  code change, not a setting.
+  code change, not a setting. Until then:
+  - the re-probe schedule and the startup pass **observe only**. They check the helper's
+    identity and take a snapshot of the pool uid's processes, and log what reclamation would
+    tear down or kill (with the pids). They never run `launchctl bootout` and never kill a
+    process, and no slot is released;
+  - the teardown and the kills run only for an operator's `ledger release`, with the runner
+    stopped (caller `operator` in the audit log). Even then nothing is released on that
+    evidence while report-only holds.
 - **Option A:** the gated child itself drops to the pool uid before it execs `hull-vm-sandbox
   --no-root`. The wrapper requires that identity, and that no supplementary groups remain.
 

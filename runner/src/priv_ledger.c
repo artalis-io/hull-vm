@@ -210,6 +210,7 @@ int hv_ledger_pid_evidence(const HvSlotRec *r)
 }
 
 static int may_block;   /* the current caller may block (startup, workers) */
+static int operator_call;   /* an operator's `ledger release` (the runner stopped) */
 static uint64_t write_failures, stale_results;
 
 /* The evidence for a record copy: reads only the immutable configuration,
@@ -222,7 +223,8 @@ static int evidence_for(const HvSlotRec *r, int block)
      * not yet established (§12.4), so there only the backend decides. */
     if (strcmp(r->boot_id, G.L.env.boot_id) != 0) return HV_EV_GONE;
 #endif
-    if (block && G.be->reclaim) return G.be->reclaim(G.c, r, may_block ? "reconcile" : "probe");
+    if (block && G.be->reclaim)
+        return G.be->reclaim(G.c, r, operator_call ? HV_RECLAIM_OPERATOR : may_block ? "reconcile" : "probe");
     if (!G.be->evidence) return HV_EV_UNKNOWN;
     return G.be->evidence(G.c, r);
 }
@@ -861,7 +863,9 @@ int hv_priv_ledger_admin(int argc, char **argv, FILE *out, HvErr *e)
         } else if (G.L.slot[slot].rec.state == HV_LS_RELEASED && !G.L.slot[slot].uncertain) {
             rc = 0, snprintf(why, sizeof why, "already released");
         } else {
+            operator_call = 1;
             int ev = evidence_for(&G.L.slot[slot].rec, 1);
+            operator_call = 0;
             if (ev != HV_EV_GONE && quiescent && host_quiescent(why, sizeof why)) ev = HV_EV_GONE;
             else if (ev != HV_EV_GONE && !why[0])
                 snprintf(why, sizeof why, "the evidence is %s", ev == HV_EV_ALIVE ? "alive" : "unknown");

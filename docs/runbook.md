@@ -407,8 +407,11 @@ There is no `--force`. Every `release` and every `status --require-empty` goes t
   generation, and only then is the ledger initialized. A crash at any point resumes.
 - On Linux the startup probes release every migration slot whose cgroup is gone and whose uid
   has no process.
-- On macOS, automatic reclamation is report-only until its qualification. Slots there are
-  released with `ledger release` (runner stopped) after the conditions above.
+- On macOS, automatic reclamation is report-only until its qualification. The runner only
+  observes fenced slots (no teardown, no kill: the `pool reclamation` log lines show what it
+  would do). Slots there are released with `ledger release` (runner stopped) after the
+  conditions above. That command is the only one that tears down a pool domain or kills a
+  pool uid's processes.
 
 **Rollback to a pre-ledger runner** (refused unless every step completes):
 1. `ledger drain`: no new VM is admitted.

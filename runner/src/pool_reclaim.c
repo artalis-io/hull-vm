@@ -5,9 +5,13 @@
  * steps resting on trusted launchd behaviour (§12.1), not kernel-backed.
  *
  * REPORT-ONLY. Until the macOS system-mode qualification (§12.4) has passed
- * and its evidence has been reviewed and accepted, hv_pool_reclaim runs every
- * step and logs what reclamation would decide, but never returns "gone": no
- * VZ slot is released automatically. Enabling it is a reviewed code change
+ * and its evidence has been reviewed and accepted, hv_pool_reclaim never
+ * returns "gone": no VZ slot is released automatically. It also acts only for
+ * an operator (`ledger release`, with the runner stopped): for the scheduler
+ * and the startup pass it observes only, running the read-only steps (the
+ * helper's identity, a snapshot of the pool uid) and logging what it would
+ * tear down or kill, and never boots out or kills anything itself (Mark,
+ * 2027-01-01, the c-audit's M5). Enabling it is a reviewed code change
  * (HV_POOL_RECLAIM_AUTO below), not a configuration setting.
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
@@ -204,16 +208,37 @@ static void kill_uid(uid_t u)
 
 /* ── the sequencer (§12.3) ──────────────────────────────────────────────── */
 
-int hv_pool_reclaim_decide(const HvConfig *c, const HvSlotRec *r, const char *caller, const char **step_out)
+int hv_pool_reclaim_decide(const HvConfig *c, const HvSlotRec *r, const char *caller, int act,
+                           const char **step_out)
 {
-    const char *step = "helper", *detail = "";
+    const char *step = "helper", *detail = "", *would = NULL;
     int decision = HV_EV_UNKNOWN;
+    pid_t seen[8] = {0};
+    int nseen = 0;
     /* 1. The helper of g terminated: its T2 identity observed gone; reserved
      *    without T2 has none (the gate allows no exec without T2). */
     int h = hv_ledger_pid_evidence(r);
     if (h != HV_EV_GONE) {
         detail = h == HV_EV_ALIVE ? "the helper is alive" : "the helper's identity is ambiguous";
         decision = h;
+        goto report;
+    }
+    if (!act) {
+        /* Observe only: no teardown, no kill. The domain is not torn down, so
+         * "gone" is never reached here. */
+        step = "snapshot";
+        if (hv_pool_snapshot((uid_t)r->uid, seen, (int)(sizeof seen / sizeof seen[0]), &nseen) != 0) {
+            detail = "the process enumeration was incomplete";
+            decision = HV_EV_UNKNOWN;
+        } else if (nseen == 0) {
+            detail = "no process of the pool uid; the domain is not torn down (observe only)";
+            would = "tear down the pool domain";
+            decision = HV_EV_UNKNOWN;
+        } else {
+            detail = "a process of the pool uid remains; nothing is killed (observe only)";
+            would = "tear down the pool domain and kill the pool uid's processes";
+            decision = HV_EV_ALIVE;
+        }
         goto report;
     }
     for (int round = 0; round < 3; round++) {
@@ -227,13 +252,13 @@ int hv_pool_reclaim_decide(const HvConfig *c, const HvSlotRec *r, const char *ca
         }
         /* 3. A complete snapshot with no process of U. */
         step = "snapshot";
-        int n = 0;
-        if (hv_pool_snapshot((uid_t)r->uid, NULL, 0, &n) != 0) {
+        nseen = 0;
+        if (hv_pool_snapshot((uid_t)r->uid, seen, (int)(sizeof seen / sizeof seen[0]), &nseen) != 0) {
             detail = "the process enumeration was incomplete";
             decision = HV_EV_UNKNOWN;
             goto report;
         }
-        if (n == 0) {
+        if (nseen == 0) {
             step = "complete";
             detail = "every step held";
             decision = HV_EV_GONE;
@@ -244,19 +269,24 @@ int hv_pool_reclaim_decide(const HvConfig *c, const HvSlotRec *r, const char *ca
         decision = HV_EV_ALIVE;
         kill_uid((uid_t)r->uid);
     }
-report:
+report:;
+    char pids[8 * 12 + 1] = "";
+    for (int i = 0, k = 0; i < nseen && i < (int)(sizeof seen / sizeof seen[0]); i++)
+        k += snprintf(pids + k, sizeof pids - (size_t)k, "%s%d", i ? "," : "", (int)seen[i]);
     hv_log(HV_POOL_RECLAIM_AUTO ? "pool reclamation" : "pool reclamation (report-only: nothing is released)",
-           "\"slot\":%d,\"generation\":\"%s\",\"uid\":%u,\"caller\":\"%s\",\"step\":\"%s\",\"would\":\"%s\","
-           "\"detail\":\"%s\"",
-           r->slot, r->generation, (unsigned)r->uid, caller, step,
-           decision == HV_EV_GONE ? "release" : "keep the fence", detail);
+           "\"slot\":%d,\"generation\":\"%s\",\"uid\":%u,\"caller\":\"%s\",\"acts\":%s,\"step\":\"%s\","
+           "\"would\":\"%s\",\"processes\":%d,\"pids\":[%s],\"detail\":\"%s\"",
+           r->slot, r->generation, (unsigned)r->uid, caller, act ? "true" : "false", step,
+           would ? would : decision == HV_EV_GONE ? "release" : "keep the fence", nseen, pids, detail);
     if (step_out) *step_out = step;
     return decision;
 }
 
 int hv_pool_reclaim(const HvConfig *c, const HvSlotRec *r, const char *caller)
 {
-    int decision = hv_pool_reclaim_decide(c, r, caller, NULL);
+    /* Only an operator's command acts until reclamation is enabled. */
+    int act = HV_POOL_RECLAIM_AUTO || !strcmp(caller, HV_RECLAIM_OPERATOR);
+    int decision = hv_pool_reclaim_decide(c, r, caller, act, NULL);
     if (!HV_POOL_RECLAIM_AUTO) return HV_EV_UNKNOWN;   /* report-only (§12.3) */
     return decision;
 }
