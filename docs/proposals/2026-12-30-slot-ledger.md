@@ -803,6 +803,14 @@ failure keeps the fence. Until §12.4 passes and its evidence is reviewed, macOS
 protocol in **report-only** mode. It logs what reclamation would decide, but does not release;
 release is operator-mediated, under §10's rules.
 
+*Amendment (pending review, 2027-01-01; the 2026-12-31 C audit's M5):* in report-only mode
+the runner **observes only**. The re-probe schedule and the startup pass run the read-only
+steps (step 1, and a complete snapshot of U's processes) and log what steps 2 and 3 would tear
+down or kill, with the pids. They never tear down a pool domain and never kill a process.
+Steps 2 and 3 run only for an operator's `ledger release` (§10, the runner stopped), and even
+then report-only releases nothing on that evidence. Reason: nothing on macOS is torn down or
+killed automatically before §12.4's evidence is accepted.
+
 ### 12.4 macOS system-mode qualification (approved; in an isolated window)
 
 The window opens once Forge is confirmed idle. It uses the real runner, the production sandbox
