@@ -197,6 +197,17 @@ case "$TARGET" in
 esac
 SBX=""; case "$TARGET" in macos-sandbox|macos-system) SBX=1 ;; esac
 vmm_count() { pgrep -x "$VMM" | wc -l | tr -d ' '; }
+# The slot ledger (#74), as any API caller sees it in /v1/health. Per-VM
+# cgroups are named by the slot's generation (vms/<generation>), not the run.
+VMSCG=/sys/fs/cgroup/system.slice/hull-vm-runner.service/vms
+vm_cgroups() { find "$VMSCG" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l | tr -d ' '; }
+ledger() { apix http://x/v1/health | jq -c "${1:-.ledger}"; }
+ledger_quiet() { # what: no slot used or fenced, no write failure, no unresolved orphan (waits 40 s)
+    local q='.ledger | .used == 0 and (.fenced | length) == 0 and .write_failures == 0 and .orphans_unresolved == false and .draining == false'
+    for _ in $(seq 1 40); do [ "$(ledger "$q")" = true ] && break; sleep 1; done
+    [ "$(ledger "$q")" = true ] && ok "$1: slot ledger quiet (nothing used or fenced, no write failure)" \
+        || bad "$1: slot ledger" "$(ledger)"
+}
 sha256_of() { if command -v sha256sum >/dev/null; then sha256sum < "$1"; else shasum -a 256 < "$1"; fi | cut -d' ' -f1; }
 bytes_of() { stat -c %s "$1" 2>/dev/null || stat -f %z "$1"; }
 vm_root() { # a VM's root: the jail (Firecracker), or the backend's work directory (vz)
@@ -308,6 +319,24 @@ CFG
     runner_start
 fi
 
+if [ "$TARGET" = linux-system ]; then
+    sec "slot ledger: the install, upgrade from a pre-ledger runner (#74, proposal §7, §9)"
+    # The first start after the install: on a host whose state a pre-ledger runner
+    # wrote, the ledger migrates (every slot fenced, reason migration), and the
+    # startup probes release each slot whose cgroup is gone and whose uid is quiet.
+    INST=$(date -d "@$(stat -c %Z /usr/local/lib/hull-vm/hull-vm-runner)" '+%Y-%m-%d %H:%M:%S')
+    LJ=$(qroot journal "$INST" 2>/dev/null | grep -E '^slot ledger|"slot_count"' | head -1)
+    echo "first ledger start since the install ($INST): $LJ" >> "$LOG"
+    case "$LJ" in
+      *'"migrated":1'*) ok "upgrade: the first start after the install ran the migration ($(grep -o '"slot_count":[0-9]*' <<<"$LJ"))" ;;
+      *'"migrated":0'*) na "upgrade from a pre-ledger runner" "this host's state already had a ledger at the install" ;;
+      *) bad "upgrade: no ledger start in the journal since the install" "$INST" ;;
+    esac
+    [ "$(ledger '.ledger.slot_count')" -ge 1 ] && ok "slot ledger open: $(ledger '.ledger | {slot_count, used, ambiguous}')" \
+        || bad "slot ledger" "$(ledger)"
+    ledger_quiet "after the install"
+fi
+
 sec "signed package: review, approval, launch, loopback, input, host files"
 hv check "$W/pkg" --input "$W/data.csv" > "$W/check.out"; rc=$?
 [ $rc = 0 ] && grep -q '^signature    trusted  qual-publisher' "$W/check.out" && ok "check: trusted, launchable (rc 0)" || bad "check" "rc=$rc"
@@ -335,8 +364,12 @@ elif [ "$TARGET" != linux-system ]; then
 else
 FCP=$(pgrep -f "firecracker --id $R1" | head -1)
 CG=$(sed -n 's/^0:://p' /proc/$FCP/cgroup 2>/dev/null)
-case "$CG" in */hull-vm-runner.service/vms/$R1)
-    ok "VMM in its own cgroup $CG"
+G1=${CG##*/}
+case "$CG" in */hull-vm-runner.service/vms/*)
+    [[ "$G1" =~ ^[0-9a-f]{32}$ ]] && ok "VMM in its own cgroup, named by its slot's generation ($CG)" \
+        || bad "per-VM cgroup name" "$CG"
+    [ "$(ledger '.ledger.used')" -ge 1 ] && [ "$(ledger "[.ledger.fenced[] | select(.generation == \"$G1\")] | length")" = 0 ] \
+        && ok "slot ledger: the live VM's slot is used, not fenced" || bad "slot ledger while live" "$(ledger)"
     MM=$(cat /sys/fs/cgroup$CG/memory.max); CM=$(cat /sys/fs/cgroup$CG/cpu.max); PM=$(cat /sys/fs/cgroup$CG/pids.max)
     [ "$MM" = $(( (512 + 128) * 1048576 )) ] && [ "$CM" = "100000 100000" ] && [ "$PM" = 256 ] \
         && ok "limits: memory.max $MM, cpu.max $CM, pids.max $PM" || bad "cgroup limits" "$MM / $CM / $PM";;
@@ -502,8 +535,8 @@ for u in "$U1" "$U2" "$U3" "$U4"; do curl -s --max-time 2 "$u" >/dev/null && bad
 if [ "$TARGET" = linux-system ]; then
     left=0; for r in $R1 $R2 $R3 $R4; do [ -e "/srv/hull-vm/jail/firecracker/$r" ] && left=1; done
     [ $left = 0 ] && ok "jails removed" || bad "jails left"
-    cgl=0; for r in $R1 $R2 $R3 $R4; do ls -d /sys/fs/cgroup/system.slice/hull-vm-runner.service/vms/$r >/dev/null 2>&1 && cgl=1; done
-    [ $cgl = 0 ] && ok "per-VM cgroups removed" || bad "cgroups left"
+    [ "$(vm_cgroups)" = 0 ] && ok "per-VM cgroups removed (none left under vms/)" || bad "cgroups left" "$(ls "$VMSCG")"
+    ledger_quiet "after teardown"
 else
     left=0; for r in $R1 $R2 $R3 $R4; do [ -e "$VMROOTS/$r" ] && left=1; done
     [ $left = 0 ] && ok "VM work directories removed (backend-specific: vz)" || bad "VM work directories left"
@@ -693,7 +726,8 @@ gone_checks() { # run url vmm-pids what
     curl -s --max-time 2 "$2" >/dev/null && bad "$4: loopback still up" || ok "$4: loopback gone"
     if [ "$TARGET" = linux-system ]; then
         [ ! -e "/srv/hull-vm/jail/firecracker/$1" ] && ok "$4: jail removed" || bad "$4: jail left"
-        ls -d "/sys/fs/cgroup/system.slice/hull-vm-runner.service/vms/$1" >/dev/null 2>&1 && bad "$4: cgroup left" || ok "$4: per-VM cgroup removed"
+        [ "$(vm_cgroups)" = 0 ] && ok "$4: per-VM cgroup removed (none left under vms/)" || bad "$4: cgroup left" "$(ls "$VMSCG")"
+        ledger_quiet "$4"
     else
         [ ! -e "$VMROOTS/$1" ] && ok "$4: VM work directory removed (backend-specific: vz)" || bad "$4: VM work directory left"
     fi
@@ -770,8 +804,9 @@ if [ -n "${DUP_LABEL:-}" ]; then
         [ -n "$RD" ] && ok "the runner recorded the run as failed ($RD)" || bad "no failed run recorded"
         if [ "$TARGET" = linux-system ]; then
             [ -n "$RD" ] && [ ! -e "/srv/hull-vm/jail/firecracker/$RD" ] && ok "after the refusal: jail removed" || bad "jail left" "$RD"
-            [ -n "$RD" ] && ! ls -d "/sys/fs/cgroup/system.slice/hull-vm-runner.service/vms/$RD" >/dev/null 2>&1 \
-                && ok "after the refusal: per-VM cgroup removed" || bad "cgroup left" "$RD"
+            [ "$(vm_cgroups)" = 0 ] && ok "after the refusal: per-VM cgroup removed (none left under vms/)" \
+                || bad "cgroup left" "$(ls "$VMSCG")"
+            ledger_quiet "after the refusal"
             undrop
             systemctl show hull-vm-runner -p Environment | grep -q HULL_VM_TEST && bad "test hook still set" || ok "test hook removed again"
         else
@@ -887,6 +922,27 @@ if [ -n "${CRASH:-}" ]; then
         else
             bad "reaper drop-in: $QD (or QUAL_ROOT) not allowed by sudo -n (docs/runbook.md \"Qualify\")"
         fi
+    fi
+    if [ "$TARGET" = linux-system ]; then
+        sec "slot ledger: recovery run twice is the same (#74 item 2b)"
+        # Two restarts with nothing live: each start reconciles the ledger again;
+        # nothing migrates again, nothing is fenced, nothing is released twice.
+        before=$(ledger '.ledger | {slot_count, used, ambiguous, fenced}')
+        for i in 1 2; do
+            t=$(date '+%Y-%m-%d %H:%M:%S'); qroot restart; sleep 2
+            for _ in $(seq 1 30); do hv status >/dev/null 2>&1 && break; sleep 1; done
+            lj=$(qroot journal "$t" 2>/dev/null | grep -E '"slot_count"' | tail -1)
+            echo "restart $i: $lj" >> "$LOG"
+            grep -q '"migrated":0' <<<"$lj" && grep -q '"ambiguous":0' <<<"$lj" \
+                && ok "restart $i: the ledger reopened, no migration, nothing ambiguous" || bad "restart $i: ledger start" "$lj"
+        done
+        after=$(ledger '.ledger | {slot_count, used, ambiguous, fenced}')
+        [ "$before" = "$after" ] && ok "recovery twice: the same ledger ($after)" || bad "recovery twice" "$before then $after"
+        ledger_quiet "after two recoveries"
+        na "slot ledger: the §9 rollback procedure and the ledger admin commands (drain, status --require-empty, release)" \
+            "root-only in system mode, and qual-root.sh has no ledger command (adding one changes the hosts' root helper)"
+        na "slot ledger: uncertain or failed termination, unavailable probes, stale completions, write failures" \
+            "fault injection: test-only hooks, absent from a release build (unit tests and e2e_process.sh cover them)"
     fi
     # Jobs: the runner SIGKILLed with a job's result on its out drive, which is
     # in the job's VM root. The restarted runner keeps the drive from the sweep
