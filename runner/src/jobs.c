@@ -41,10 +41,10 @@
 #define PROTO_HDR "Hull-VM-Protocol"
 #define OP_MIN 16
 #define OP_MAX 64
-#define OPS_PER_USER 1024
+#define OPS_PER_USER HV_OPS_PER_USER_DEFAULT
 #define INPUTS_IN_FLIGHT_PER_USER 2
 #define INPUT_TTL_MS (3600ull * 1000ull)
-#define RECORD_KEEP_S (24.0 * 3600.0)
+#define RECORD_KEEP_S HV_OP_RECORD_KEEP_S
 #define JOBS_BODY_MAX (64u << 10)
 #define EXPORTS_MAX 16
 #define RECEIPT_MAX (64u << 10)
@@ -242,6 +242,57 @@ static int ops_of(uid_t uid)
     return n;
 }
 
+static int ops_limit_max(void)
+{
+    return (J.c && !J.c->system && J.c->test_ops_per_user > 0) ? J.c->test_ops_per_user : OPS_PER_USER;
+}
+
+static double record_keep_s(void)
+{
+    return (J.c && !J.c->system && J.c->test_record_keep_s > 0) ? (double)J.c->test_record_keep_s : RECORD_KEEP_S;
+}
+
+static int64_t ts_to_ms(double s)
+{
+    if (!isfinite(s) || s <= 0.0 || s > 9.0e15) return 0;
+    return (int64_t)llround(s * 1000.0);
+}
+
+static double ms_to_ts(int64_t ms)
+{
+    return ms > 0 ? (double)ms / 1000.0 : 0.0;
+}
+
+static double clean_ts(double s)
+{
+    return (isfinite(s) && s > 0.0 && s <= 9.0e15) ? s : 0.0;
+}
+
+static int jobs_retirement_obligations(uid_t uid);
+
+/* Atomically persist field updates on an operation record; on write failure,
+ * restore the previous durable in-memory state so unpersisted updates can
+ * never be treated as committed by GC or API queries. */
+static int op_persist_update(Op *o, int set_fin, double fin, int set_cln, double cln,
+                             int set_note, char *note /* taken */)
+{
+    double old_fin = o->finished, old_cln = o->cleaned;
+    char *old_note = o->cleanup;
+    if (set_fin) o->finished = fin;
+    if (set_cln) o->cleaned = cln;
+    if (set_note) o->cleanup = note;
+    if (op_write(o) != 0) {
+        o->finished = old_fin;
+        o->cleaned = old_cln;
+        o->cleanup = old_note;
+        if (set_note) free(note);
+        hv_log("cannot persist operation record update", "\"op\":\"%s\"", o->op);
+        return -1;
+    }
+    if (set_note) free(old_note);
+    return 0;
+}
+
 /* J2: the operation's outcome, synced. -1 if it could not be written (the
  * record then stays pending on disk, and a restart fails it). */
 static int op_finish(Op *o, int state, int status, char *receipt /* taken */)
@@ -251,6 +302,20 @@ static int op_finish(Op *o, int state, int status, char *receipt /* taken */)
     o->state = state;
     o->status = status;
     o->finished = hv_wall();
+    return op_write(o);
+}
+
+/* J2 for a cancel or delete operation: sets o->cleaned at completion only when
+ * the target job is already cleaned (never prematurely while active). */
+static int op_finish_job_op(Op *o, int status, char *receipt /* taken */, int job_is_cleaned)
+{
+    free(o->receipt);
+    o->receipt = receipt;
+    o->state = OP_DONE;
+    o->status = status;
+    o->finished = hv_wall();
+    int64_t cms = hv_op_done_cleaned_at_ms(hv_op_kind(o->verb), ts_to_ms(o->finished), job_is_cleaned);
+    if (cms > 0) o->cleaned = ms_to_ts(cms);
     return op_write(o);
 }
 
@@ -428,14 +493,15 @@ static void h_capabilities(KlHttpRequest *req, KlHttpResponse *res, void *ud)
     sh_json_write_key(w, "retention");
     sh_json_write_object_start(w);
     sh_json_write_kv_int(w, "input_s", (int64_t)(INPUT_TTL_MS / 1000));
-    sh_json_write_kv_int(w, "operation_s_after_cleanup", (int64_t)RECORD_KEEP_S);
+    sh_json_write_kv_int(w, "operation_s_after_cleanup", (int64_t)record_keep_s());
     sh_json_write_kv_int(w, "job_s", (int64_t)JOB_RETENTION_S);
     sh_json_write_object_end(w);
     sh_json_write_key(w, "quotas");
     sh_json_write_object_start(w);
     sh_json_write_kv_int(w, "inputs_per_user", J.c->limits.max_stages_per_user);
     sh_json_write_kv_int(w, "input_mib_per_user", J.c->limits.max_stage_mib_per_user);
-    sh_json_write_kv_int(w, "operations_per_user", OPS_PER_USER);
+    sh_json_write_kv_int(w, "operations_per_user", ops_limit_max());
+    sh_json_write_kv_string(w, "operations_accounting", "obligation_aware");
     sh_json_write_kv_int(w, "active_jobs_per_user", JOBS_ACTIVE_PER_USER);
     sh_json_write_object_end(w);
     sh_json_write_key(w, "op");
@@ -876,10 +942,14 @@ static void h_inputs(KlHttpRequest *req, KlHttpResponse *res, void *ud)
         sh_arena_free(a);
         return replay(res, o, VERB, digest);
     }
-    if (ops_of(uid) >= OPS_PER_USER) {
+    int lim = ops_limit_max();
+    int cur_ops = ops_of(uid);
+    int obl = jobs_retirement_obligations(uid);
+    if (hv_op_quota_decide(HV_OP_INPUT, cur_ops, obl, lim, 0) != HV_OP_QUOTA_ALLOW) {
         sh_arena_free(a);
-        hv_err_set(&e, HV_BUSY, "over_quota", "you have %d operation records (limit %d)", OPS_PER_USER,
-                   OPS_PER_USER);
+        hv_err_set(&e, HV_BUSY, "over_quota",
+                   "you have %d operation records and %d reserved for job retirement (limit %d)",
+                   cur_ops, obl, lim);
         return respond_err(res, &e);
     }
     o = hv_xcalloc(1, sizeof *o);
@@ -1049,6 +1119,17 @@ static int jobs_active_of(uid_t uid)
 {
     int n = 0;
     for (Job *j = J.jobs; j; j = j->next) n += j->owner == uid && !JS_TERMINAL(j->state);
+    return n;
+}
+
+static int jobs_retirement_obligations(uid_t uid)
+{
+    int n = 0;
+    for (Job *j = J.jobs; j; j = j->next) {
+        if (j->owner != uid) continue;
+        n += hv_op_job_obligation(JS_TERMINAL(j->state), j->cancel_requested,
+                                  j->cleanup != NULL, j->delete_op != NULL);
+    }
     return n;
 }
 
@@ -1650,7 +1731,7 @@ static Input *job_input(uid_t uid, const JobReq *r, const int64_t *eff, HvErr *e
 /* ── the job's life ── */
 
 static void job_finish(Job *j, int state, const char *reason);
-static void op_cleaned_with(Op *o, char *note);
+static int  op_cleaned_with_at(Op *o, char *note, double at);
 static void job_delete_now(Job *j, Op *o, HvReply *reply, const char *why);
 
 static void job_prep_work(void *ud)
@@ -2267,8 +2348,18 @@ static void job_clean(Job *j, const char *why)
     hv_log("a job was cleaned up", "\"job\":\"%s\",\"reason\":\"%s\",\"outcome\":\"%s\"", j->id, why,
            JS_NAME[j->state]);
     job_write(j);
-    Op *o = op_find(j->owner, j->op);
-    if (o) op_cleaned_with(o, hv_strdup(j->cleanup));
+    for (Op *o = J.ops; o; o = o->next) {
+        if (o->uid != j->owner || o->state != OP_DONE || strcmp(o->object, j->id) != 0) continue;
+        HvOpKind k = hv_op_kind(o->verb);
+        if (k == HV_OP_JOB) {
+            if (!o->cleanup || o->cleaned <= 0) op_cleaned_with_at(o, hv_strdup(j->cleanup), j->cleaned_at);
+        } else if (k == HV_OP_CANCEL || k == HV_OP_DELETE) {
+            if (o->cleaned <= 0) {
+                double ts = o->finished > j->cleaned_at ? o->finished : j->cleaned_at;
+                (void)op_persist_update(o, 0, 0.0, 1, ts, 0, NULL);
+            }
+        }
+    }
 }
 
 static char *job_delete_json(const Job *j, const Op *o)
@@ -2289,7 +2380,7 @@ static void job_delete_now(Job *j, Op *o, HvReply *reply, const char *why)
 {
     job_clean(j, why);
     char *body = job_delete_json(j, o);
-    if (op_finish(o, OP_DONE, 200, hv_strdup(body)) != 0)
+    if (op_finish_job_op(o, 200, hv_strdup(body), j->cleanup != NULL) != 0)
         hv_log("cannot record an operation's outcome", "\"op\":\"%s\"", o->op);
     if (reply) hv_reply_finish(reply, 200, body);
     else free(body);
@@ -2308,15 +2399,16 @@ static ShJsonValue *jobs_body(KlHttpRequest *req, SHArena **a, HvErr *e)
     return v;
 }
 
-/* Protocol (body), op id and digest; then the operation: a replay or a
- * conflict is answered here (returns 1), a new one gets J1 (*out). */
-static int op_begin(KlHttpRequest *req, KlHttpResponse *res, ShJsonValue *v, uid_t uid, const char *verb,
-                    const char *object, Op **out, HvErr *e)
+/* Protocol (body), op id and digest; then replay/conflict if the op already
+ * exists (returns 1). Returns 0 for a new op with op_out and digest copied
+ * into caller-owned buffers (independent of the JSON arena), or -1 on error.
+ * Replay always succeeds regardless of quota. */
+static int op_parse_or_replay(KlHttpRequest *req, KlHttpResponse *res, ShJsonValue *v, uid_t uid,
+                              const char *verb, char op_out[OP_MAX + 1], char digest[72], HvErr *e)
 {
     const char *bp = hv_json_str(v, "protocol");
     const char *hp = kl_http_request_header(req, PROTO_HDR);
     const char *op = hv_json_str(v, "op");
-    char digest[72];
     if (!bp || !hp || strcmp(bp, hp))
         hv_err_set(e, HV_USAGE, "unsupported_protocol", "the body's protocol must match %s", PROTO_HDR);
     else if (!valid_op(op))
@@ -2329,12 +2421,14 @@ static int op_begin(KlHttpRequest *req, KlHttpResponse *res, ShJsonValue *v, uid
         replay(res, o, verb, digest);
         return 1;
     }
-    if (ops_of(uid) >= OPS_PER_USER) {
-        hv_err_set(e, HV_BUSY, "over_quota", "you have %d operation records (limit %d)", OPS_PER_USER,
-                   OPS_PER_USER);
-        return -1;
-    }
-    o = hv_xcalloc(1, sizeof *o);
+    snprintf(op_out, OP_MAX + 1, "%s", op);
+    return 0;
+}
+
+static int op_create_j1(uid_t uid, const char *op, const char *verb, const char *digest,
+                        const char *object, Op **out, HvErr *e)
+{
+    Op *o = hv_xcalloc(1, sizeof *o);
     o->uid = uid;
     snprintf(o->op, sizeof o->op, "%s", op);
     snprintf(o->verb, sizeof o->verb, "%s", verb);
@@ -2351,6 +2445,27 @@ static int op_begin(KlHttpRequest *req, KlHttpResponse *res, ShJsonValue *v, uid
     J.ops = o;
     *out = o;
     return 0;
+}
+
+/* Protocol (body), op id and digest; then the operation: a replay or a
+ * conflict is answered here (returns 1), a new one gets J1 (*out). */
+static int op_begin(KlHttpRequest *req, KlHttpResponse *res, ShJsonValue *v, uid_t uid, const char *verb,
+                    const char *object, Op **out, HvErr *e)
+{
+    char op[OP_MAX + 1];
+    char digest[72];
+    int rc = op_parse_or_replay(req, res, v, uid, verb, op, digest, e);
+    if (rc != 0) return rc;
+    int lim = ops_limit_max();
+    int cur = ops_of(uid);
+    int obl = jobs_retirement_obligations(uid);
+    if (hv_op_quota_decide(hv_op_kind(verb), cur, obl, lim, 0) != HV_OP_QUOTA_ALLOW) {
+        hv_err_set(e, HV_BUSY, "over_quota",
+                   "you have %d operation records and %d reserved for job retirement (limit %d)",
+                   cur, obl, lim);
+        return -1;
+    }
+    return op_create_j1(uid, op, verb, digest, object, out, e);
 }
 
 /* POST /v1/jobs: checks 1 to 8 again (capacity can change after staging),
@@ -2743,21 +2858,54 @@ static void h_job_cancel(KlHttpRequest *req, KlHttpResponse *res, void *ud)
         if (a) sh_arena_free(a);
         return respond_err(res, &e);
     }
-    Op *o = NULL;
-    int rc = op_begin(req, res, v, uid, verb, idok ? id : "", &o, &e);
+    char op_id[OP_MAX + 1];
+    char digest[72];
+    int rc = op_parse_or_replay(req, res, v, uid, verb, op_id, digest, &e);
     if (rc != 0) {
         sh_arena_free(a);
         if (rc < 0) respond_err(res, &e);
         return;
     }
-    if (v->u.object_val.count != 2)
-        hv_err_set(&e, HV_USAGE, "bad_field", "a cancel carries only protocol and op");
-    sh_arena_free(a);
-    Job *j = e.code || !idok ? NULL : job_find(id, uid);
-    if (!e.code && !j) hv_err_set(&e, HV_NOT_FOUND, "not_found", "no such job");
-    if (e.code) {
-        op_fail(o, &e);
-        return respond_err(res, &e);
+    int lim = ops_limit_max();
+    int cur = ops_of(uid);
+    int obl = jobs_retirement_obligations(uid);
+    int bad_shape = v->u.object_val.count != 2;
+    Job *j = (!bad_shape && idok) ? job_find(id, uid) : NULL;
+    Op *o = NULL;
+    if (hv_op_quota_decide(HV_OP_CANCEL, cur, obl, lim, 0) == HV_OP_QUOTA_ALLOW) {
+        if (op_create_j1(uid, op_id, verb, digest, idok ? id : "", &o, &e) != 0) {
+            sh_arena_free(a);
+            return respond_err(res, &e);
+        }
+        sh_arena_free(a);
+        if (bad_shape) hv_err_set(&e, HV_USAGE, "bad_field", "a cancel carries only protocol and op");
+        else if (!j) hv_err_set(&e, HV_NOT_FOUND, "not_found", "no such job");
+        if (e.code) {
+            op_fail(o, &e);
+            return respond_err(res, &e);
+        }
+    } else {
+        /* At or above obligation-aware admission headroom: validate shape,
+         * ownership and retirement eligibility BEFORE creating any J1 record so
+         * unauthorized or redundant requests consume zero reserved slots. */
+        sh_arena_free(a);
+        if (bad_shape) {
+            hv_err_set(&e, HV_USAGE, "bad_field", "a cancel carries only protocol and op");
+            return respond_err(res, &e);
+        }
+        if (!j) {
+            hv_err_set(&e, HV_NOT_FOUND, "not_found", "no such job");
+            return respond_err(res, &e);
+        }
+        int retirable = !JS_TERMINAL(j->state) && !j->cancel_requested && j->delete_op == NULL;
+        HvOpQuotaDecision qd = hv_op_quota_decide(HV_OP_CANCEL, cur, obl, lim, retirable);
+        if (qd != HV_OP_QUOTA_ALLOW_RESERVE) {
+            hv_err_set(&e, HV_BUSY, "over_quota",
+                       "you have %d operation records and %d reserved for job retirement (limit %d)",
+                       cur, obl, lim);
+            return respond_err(res, &e);
+        }
+        if (op_create_j1(uid, op_id, verb, digest, id, &o, &e) != 0) return respond_err(res, &e);
     }
     int was_terminal = JS_TERMINAL(j->state);
     job_cancel(j);
@@ -2770,7 +2918,7 @@ static void h_job_cancel(KlHttpRequest *req, KlHttpResponse *res, void *ud)
     sh_json_write_kv_string(&x.w, "cancel", was_terminal ? "already_terminal" : "requested");
     sh_json_write_object_end(&x.w);
     char *body = hv_json_take(&x);
-    if (op_finish(o, OP_DONE, 202, hv_strdup(body)) != 0)
+    if (op_finish_job_op(o, 202, hv_strdup(body), j->cleanup != NULL) != 0)
         hv_log("cannot record an operation's outcome", "\"op\":\"%s\"", o->op);
     respond(res, 202, body);
 }
@@ -2794,28 +2942,65 @@ static void h_job_delete(KlHttpRequest *req, KlHttpResponse *res, void *ud)
         if (a) sh_arena_free(a);
         return respond_err(res, &e);
     }
-    Op *o = NULL;
-    int rc = op_begin(req, res, v, uid, verb, idok ? id : "", &o, &e);
+    char op_id[OP_MAX + 1];
+    char digest[72];
+    int rc = op_parse_or_replay(req, res, v, uid, verb, op_id, digest, &e);
     if (rc != 0) {
         sh_arena_free(a);
         if (rc < 0) respond_err(res, &e);
         return;
     }
-    if (v->u.object_val.count != 2)
-        hv_err_set(&e, HV_USAGE, "bad_field", "a delete carries only protocol and op");
-    sh_arena_free(a);
-    Job *j = e.code || !idok ? NULL : job_find(id, uid);
-    if (!e.code && !j) hv_err_set(&e, HV_NOT_FOUND, "not_found", "no such job");
-    if (!e.code && j->delete_op) hv_err_set(&e, HV_BUSY, "busy", "a delete of this job is in progress");
-    if (e.code) {
-        op_fail(o, &e);
-        return respond_err(res, &e);
+    int lim = ops_limit_max();
+    int cur = ops_of(uid);
+    int obl = jobs_retirement_obligations(uid);
+    int bad_shape = v->u.object_val.count != 2;
+    Job *j = (!bad_shape && idok) ? job_find(id, uid) : NULL;
+    Op *o = NULL;
+    if (hv_op_quota_decide(HV_OP_DELETE, cur, obl, lim, 0) == HV_OP_QUOTA_ALLOW) {
+        if (op_create_j1(uid, op_id, verb, digest, idok ? id : "", &o, &e) != 0) {
+            sh_arena_free(a);
+            return respond_err(res, &e);
+        }
+        sh_arena_free(a);
+        if (bad_shape) hv_err_set(&e, HV_USAGE, "bad_field", "a delete carries only protocol and op");
+        else if (!j) hv_err_set(&e, HV_NOT_FOUND, "not_found", "no such job");
+        else if (j->delete_op) hv_err_set(&e, HV_BUSY, "busy", "a delete of this job is in progress");
+        if (e.code) {
+            op_fail(o, &e);
+            return respond_err(res, &e);
+        }
+    } else {
+        /* At or above obligation-aware admission headroom: validate shape,
+         * ownership and retirement eligibility BEFORE creating any J1 record so
+         * unauthorized or redundant requests consume zero reserved slots. */
+        sh_arena_free(a);
+        if (bad_shape) {
+            hv_err_set(&e, HV_USAGE, "bad_field", "a delete carries only protocol and op");
+            return respond_err(res, &e);
+        }
+        if (!j) {
+            hv_err_set(&e, HV_NOT_FOUND, "not_found", "no such job");
+            return respond_err(res, &e);
+        }
+        if (j->delete_op) {
+            hv_err_set(&e, HV_BUSY, "busy", "a delete of this job is in progress");
+            return respond_err(res, &e);
+        }
+        int retirable = j->cleanup == NULL;
+        HvOpQuotaDecision qd = hv_op_quota_decide(HV_OP_DELETE, cur, obl, lim, retirable);
+        if (qd != HV_OP_QUOTA_ALLOW_RESERVE) {
+            hv_err_set(&e, HV_BUSY, "over_quota",
+                       "you have %d operation records and %d reserved for job retirement (limit %d)",
+                       cur, obl, lim);
+            return respond_err(res, &e);
+        }
+        if (op_create_j1(uid, op_id, verb, digest, id, &o, &e) != 0) return respond_err(res, &e);
     }
     if (JS_TERMINAL(j->state) && !j->working) {
         char *body;
         job_clean(j, "deleted");
         body = job_delete_json(j, o);
-        if (op_finish(o, OP_DONE, 200, hv_strdup(body)) != 0)
+        if (op_finish_job_op(o, 200, hv_strdup(body), j->cleanup != NULL) != 0)
             hv_log("cannot record an operation's outcome", "\"op\":\"%s\"", o->op);
         return respond(res, 200, body);
     }
@@ -2829,57 +3014,54 @@ static void h_job_delete(KlHttpRequest *req, KlHttpResponse *res, void *ud)
 
 /* ── lifecycle ──────────────────────────────────────────────────────────── */
 
-static char *cleanup_note(const char *reason, int64_t bytes)
+static char *cleanup_note_at(const char *kind, const char *reason, int64_t bytes, double at)
 {
     HvJson j;
     hv_json_init(&j);
     sh_json_write_object_start(&j.w);
     sh_json_write_kv_string(&j.w, "reason", reason);
-    sh_json_write_kv_string(&j.w, "input", "removed");  /* an input's note; a job's is its receipt */
+    sh_json_write_kv_string(&j.w, kind, "removed");
     if (bytes >= 0) sh_json_write_kv_int(&j.w, "bytes_reclaimed", bytes);
-    hv_json_kv_fixed(&j.w, "at", hv_wall(), 3);
+    hv_json_kv_fixed(&j.w, "at", at, 3);
     sh_json_write_object_end(&j.w);
     return hv_json_take(&j);
 }
 
-static void op_cleaned_with(Op *o, char *note /* taken */)
+static int op_cleaned_with_at(Op *o, char *note /* taken */, double at)
 {
-    free(o->cleanup);
-    o->cleanup = note;
-    o->cleaned = hv_wall();
-    if (op_write(o) != 0) hv_log("cannot record an operation's cleanup", "\"op\":\"%s\"", o->op);
+    double ts = at > 0.0 ? at : hv_wall();
+    return op_persist_update(o, 0, 0.0, 1, ts, 1, note);
 }
 
-static void op_cleaned(Op *o, const char *reason, int64_t bytes)
+static int op_cleaned_at(Op *o, const char *kind, const char *reason, int64_t bytes, double at)
 {
-    free(o->cleanup);
-    o->cleanup = cleanup_note(reason, bytes);
-    o->cleaned = hv_wall();
-    if (op_write(o) != 0) hv_log("cannot record an operation's cleanup", "\"op\":\"%s\"", o->op);
+    double ts = at > 0.0 ? at : hv_wall();
+    return op_cleaned_with_at(o, cleanup_note_at(kind, reason, bytes, ts), ts);
 }
 
-void hv_jobs_gc(void)
+void hv_jobs_gc_at(uint64_t now_ms, double wall_s)
 {
-    uint64_t now = hv_now_ms();
+    double keep = record_keep_s();
+    int64_t keep_ms = (int64_t)llround(keep * 1000.0);
+    int64_t wall_ms = ts_to_ms(wall_s);
     for (Input **pp = &J.inputs; *pp;) {
         Input *in = *pp;
-        if (in->pins == 0 && now - in->created_ms > INPUT_TTL_MS) {
+        if (in->pins == 0 && now_ms - in->created_ms > INPUT_TTL_MS) {
             *pp = in->next;
             remove_tree(in->dir);
             Op *o = op_find(in->owner, in->op);
-            if (o) op_cleaned(o, "expired", in->bytes);
+            if (o) op_cleaned_at(o, "input", "expired", in->bytes, wall_s);
             hv_files_free(&in->set);
             free(in);
         } else {
             pp = &in->next;
         }
     }
-    double t = hv_wall();
     for (Job **pp = &J.jobs; *pp;) {
         Job *j = *pp;
         if (JS_TERMINAL(j->state) && !j->working && !j->delete_op) {
-            if (!j->cleanup && t - j->ended_at > JOB_RETENTION_S) job_clean(j, "expired");
-            if (j->cleanup && t - j->cleaned_at > RECORD_KEEP_S && !j->fenced && !j->waiters) {
+            if (!j->cleanup && wall_s - j->ended_at > JOB_RETENTION_S) job_clean(j, "expired");
+            if (j->cleanup && j->cleaned_at > 0 && wall_s - j->cleaned_at > keep && !j->fenced && !j->waiters) {
                 *pp = j->next;
                 hv_evlog_close(&j->ev);
                 hv_rmtree(j->dir);
@@ -2894,8 +3076,8 @@ void hv_jobs_gc(void)
     }
     for (Op **pp = &J.ops; *pp;) {
         Op *o = *pp;
-        double since = o->state == OP_FAILED ? o->finished : o->cleaned;
-        if (o->state != OP_PENDING && since > 0 && t - since > RECORD_KEEP_S) {
+        if (hv_op_gc_expired((HvOpState)o->state, ts_to_ms(o->finished), ts_to_ms(o->cleaned),
+                             wall_ms, keep_ms)) {
             *pp = o->next;
             char p[900];
             if (op_path(o, p, sizeof p, 0) == 0) unlink(p);
@@ -2904,6 +3086,11 @@ void hv_jobs_gc(void)
             pp = &o->next;
         }
     }
+}
+
+void hv_jobs_gc(void)
+{
+    hv_jobs_gc_at(hv_now_ms(), hv_wall());
 }
 
 /* One record from disk, or NULL if it is not one of ours. */
@@ -2932,9 +3119,9 @@ static Op *op_load(const char *path, uid_t uid, const char *name)
         o->state = !strcmp(st, "done") ? OP_DONE : !strcmp(st, "failed") ? OP_FAILED : OP_PENDING;
         int64_t s = 0;
         o->status = is_int(sh_json_get(v, "status"), &s) ? (int)s : 0;
-        o->created = sh_json_as_double(sh_json_get(v, "created"), 0);
-        o->finished = sh_json_as_double(sh_json_get(v, "finished"), 0);
-        o->cleaned = sh_json_as_double(sh_json_get(v, "cleaned"), 0);
+        o->created = clean_ts(sh_json_as_double(sh_json_get(v, "created"), 0));
+        o->finished = clean_ts(sh_json_as_double(sh_json_get(v, "finished"), 0));
+        o->cleaned = clean_ts(sh_json_as_double(sh_json_get(v, "cleaned"), 0));
         const ShJsonValue *rc = sh_json_get(v, "receipt"), *cl = sh_json_get(v, "cleanup");
         HvJson j;
         if (rc && sh_json_type(rc) == SH_JSON_OBJECT) {
@@ -3063,10 +3250,10 @@ static Job *job_load(const char *dir, const char *name)
         if (sv && is_int(sh_json_get(sv, "bytes"), &b) && b >= 0) j->out_bytes[k] = (uint64_t)b;
         if (sv && is_int(sh_json_get(sv, "truncated"), &b) && b >= 0) j->out_trunc[k] = (uint64_t)b;
     }
-    j->admitted_at = sh_json_as_double(sh_json_get(v, "admitted_at"), 0);
-    j->started_at = sh_json_as_double(sh_json_get(v, "started_at"), 0);
-    j->ended_at = sh_json_as_double(sh_json_get(v, "ended_at"), 0);
-    j->cleaned_at = sh_json_as_double(sh_json_get(v, "cleaned_at"), 0);
+    j->admitted_at = clean_ts(sh_json_as_double(sh_json_get(v, "admitted_at"), 0));
+    j->started_at = clean_ts(sh_json_as_double(sh_json_get(v, "started_at"), 0));
+    j->ended_at = clean_ts(sh_json_as_double(sh_json_get(v, "ended_at"), 0));
+    j->cleaned_at = clean_ts(sh_json_as_double(sh_json_get(v, "cleaned_at"), 0));
     const ShJsonValue *dr = sh_json_get(v, "drives");
     static const char *const DN[2] = {"src", "out"};
     for (int k = 0; k < 2; k++) {
@@ -3185,17 +3372,17 @@ static int op_recover_job(Op *o)
         /* J2 was written for the job: the operation is its admission. */
         if (op_finish(o, OP_DONE, 202, hv_strdup(j->receipt ? j->receipt : "{}")) != 0)
             hv_log("cannot record an operation's outcome", "\"op\":\"%s\"", o->op);
-        if (j->cleanup) op_cleaned_with(o, hv_strdup(j->cleanup));
+        if (j->cleanup) op_cleaned_with_at(o, hv_strdup(j->cleanup), j->cleaned_at > 0 ? j->cleaned_at : hv_wall());
         return 0;
     }
-    if (!strncmp(o->verb, "DELETE /v1/jobs/", 16)) {
+    if (hv_op_kind(o->verb) == HV_OP_DELETE) {
         job_delete_now(j, o, NULL, "deleted");
         return 0;
     }
-    if (!strncmp(o->verb, "POST /v1/jobs/", 14)) {
+    if (hv_op_kind(o->verb) == HV_OP_CANCEL) {
         HvBuf b = {0};
         hv_buf_fmt(&b, "{\"ok\":true,\"op\":\"%s\",\"job\":\"%s\",\"cancel\":\"already_terminal\"}", o->op, j->id);
-        if (op_finish(o, OP_DONE, 202, hv_buf_take(&b)) != 0)
+        if (op_finish_job_op(o, 202, hv_buf_take(&b), j->cleanup != NULL) != 0)
             hv_log("cannot record an operation's outcome", "\"op\":\"%s\"", o->op);
         return 0;
     }
@@ -3280,6 +3467,9 @@ int hv_jobs_recover(int *jobs_ended)
         /* A fenced job's VMM may still hold its drives: they stay with it. */
         if (!j->fenced) job_reclaim(j);
     }
+    int reconciled = 0;
+    double now_wall = hv_wall();
+    int64_t now_ms = ts_to_ms(now_wall);
     DIR *d = opendir(base);
     struct dirent *de;
     while (d && (de = readdir(d))) {
@@ -3314,8 +3504,35 @@ int hv_jobs_recover(int *jobs_ended)
                            "the runner restarted before this operation finished; nothing it began remains");
                 op_fail(o, &e);
                 failed++;
-            } else if (o->state == OP_DONE && !o->cleanup && !strncmp(o->object, "i-", 2)) {
-                op_cleaned(o, "runner_restarted", -1);   /* inputs do not survive a restart */
+            } else {
+                Job *j = o->object[0] ? job_find(o->object, o->uid) : NULL;
+                int64_t out_ms = 0;
+                int has_del_receipt = (o->status == 200 && o->receipt != NULL);
+                HvOpReconcileAction act = hv_op_reconcile(
+                    hv_op_kind(o->verb), (HvOpState)o->state, o->cleanup != NULL, has_del_receipt,
+                    ts_to_ms(o->finished), ts_to_ms(o->cleaned),
+                    j != NULL, j != NULL && j->cleanup != NULL, j ? ts_to_ms(j->cleaned_at) : 0,
+                    now_ms, &out_ms);
+                switch (act) {
+                case HV_OP_RECONCILE_NONE:
+                    break;
+                case HV_OP_RECONCILE_SET_FINISHED:
+                    if (op_persist_update(o, 1, ms_to_ts(out_ms), 0, 0.0, 0, NULL) == 0) reconciled++;
+                    break;
+                case HV_OP_RECONCILE_SET_CLEANED:
+                    if (op_persist_update(o, 0, 0.0, 1, ms_to_ts(out_ms), 0, NULL) == 0) reconciled++;
+                    break;
+                case HV_OP_RECONCILE_RESTART_INPUT:
+                    if (op_cleaned_at(o, "input", "runner_restarted", -1, ms_to_ts(out_ms)) == 0) reconciled++;
+                    break;
+                case HV_OP_RECONCILE_COPY_JOB_CLEANUP:
+                    if (j && j->cleanup && op_cleaned_with_at(o, hv_strdup(j->cleanup), ms_to_ts(out_ms)) == 0)
+                        reconciled++;
+                    break;
+                case HV_OP_RECONCILE_ORPHAN_JOB:
+                    if (op_cleaned_at(o, "job", "reconciled", -1, ms_to_ts(out_ms)) == 0) reconciled++;
+                    break;
+                }
             }
         }
         if (od) closedir(od);
@@ -3325,6 +3542,11 @@ int hv_jobs_recover(int *jobs_ended)
     hv_rmtree(inputs);
     hv_mkdirs(inputs, 0711);
     chmod(inputs, 0711);                   /* traverse only, whatever the umask */
+    /* Reap already-expired historical records before serving so upgraded
+     * runners reclaim leaked quota immediately at startup. */
+    hv_jobs_gc();
+    if (reconciled)
+        hv_log("historical operation records reconciled at recovery", "\"operations\":%d", reconciled);
     return failed;
 }
 

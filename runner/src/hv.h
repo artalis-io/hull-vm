@@ -214,6 +214,12 @@ typedef struct {
      * in `exporting`, before its exports are collected, so a crash there can
      * be tested. In system mode as HULL_VM_TEST_JOB_HOLD_S. 0 = off. */
     int test_export_hold_s;
+    /* Tests only, dev mode: HULL_VM_TEST_OPS_PER_USER overrides OPS_PER_USER
+     * (4..1024), and HULL_VM_TEST_RECORD_KEEP_S overrides RECORD_KEEP_S
+     * (1..86400) with faster GC ticks, for deterministic quota and retention
+     * tests without a 24-hour wait. Refused in system mode. 0 = defaults. */
+    int test_ops_per_user;
+    int test_record_keep_s;
     char hypervisor[64];              /* probed at startup, for reporting ("kvm (x86_64)") */
     char deprecated[512];             /* deprecated config keys seen, for a startup warning */
 } HvConfig;
@@ -723,10 +729,62 @@ void hv_image_pin_free(HvImagePin *p);
 int  hv_image_pin_check(HvImagePin *p, char got[65], HvErr *e);
 unsigned hv_image_pin_hashes(HvImagePin *p);  /* how many times it hashed (tests) */
 
+/* hull-vm-jobs/1 operation lifecycle policy (op_lifecycle.c): verb
+ * classification, obligation-aware bounded quota accounting, terminal
+ * cleanup-eligibility timestamps, conservative historical recovery, and GC
+ * expiration. Pure functions checked by formal/op-lifecycle. */
+#define HV_OPS_PER_USER_DEFAULT 1024
+#define HV_OP_RECORD_KEEP_S (24.0 * 3600.0)
+#define HV_OP_RECORD_KEEP_MS (86400LL * 1000LL)
+
+typedef enum {
+    HV_OP_UNKNOWN = 0,
+    HV_OP_INPUT,
+    HV_OP_JOB,
+    HV_OP_CANCEL,
+    HV_OP_DELETE,
+} HvOpKind;
+
+typedef enum {
+    HV_OP_ST_PENDING = 0,
+    HV_OP_ST_DONE = 1,
+    HV_OP_ST_FAILED = 2,
+} HvOpState;
+
+typedef enum {
+    HV_OP_QUOTA_ALLOW = 0,
+    HV_OP_QUOTA_ALLOW_RESERVE = 1,
+    HV_OP_QUOTA_DENY_ADMIT = 2,
+    HV_OP_QUOTA_DENY_RESERVE = 3,
+    HV_OP_QUOTA_DENY_HARD = 4,
+} HvOpQuotaDecision;
+
+typedef enum {
+    HV_OP_RECONCILE_NONE = 0,
+    HV_OP_RECONCILE_SET_CLEANED = 1,
+    HV_OP_RECONCILE_SET_FINISHED = 2,
+    HV_OP_RECONCILE_COPY_JOB_CLEANUP = 3,
+    HV_OP_RECONCILE_ORPHAN_JOB = 4,
+    HV_OP_RECONCILE_RESTART_INPUT = 5,
+} HvOpReconcileAction;
+
+HvOpKind hv_op_kind(const char *verb);
+int  hv_op_job_obligation(int is_terminal, int cancel_requested, int is_cleaned, int delete_in_flight);
+HvOpQuotaDecision hv_op_quota_decide(HvOpKind kind, int ops_count, int obligations,
+                                     int ops_limit, int target_retirable);
+int64_t hv_op_done_cleaned_at_ms(HvOpKind kind, int64_t finished_ms, int job_is_cleaned);
+HvOpReconcileAction hv_op_reconcile(HvOpKind kind, HvOpState state, int has_cleanup_note,
+                                    int has_delete_receipt, int64_t finished_ms, int64_t cleaned_ms,
+                                    int job_present, int job_is_cleaned, int64_t job_cleaned_ms,
+                                    int64_t now_ms, int64_t *out_ms);
+int  hv_op_gc_expired(HvOpState state, int64_t finished_ms, int64_t cleaned_ms,
+                      int64_t now_ms, int64_t keep_ms);
+
 void hv_jobs_init(HvManager *m);
 void hv_jobs_reap(void);                      /* startup, before the purge and the sweep */
 int  hv_jobs_recover(int *jobs_ended);        /* before the API serves; operations failed */
 void hv_jobs_gc(void);
+void hv_jobs_gc_at(uint64_t now_ms, double wall_s);
 int  hv_jobs_register(KlHttpServer *srv);
 int  hv_jobs_vms(void);                       /* jobs holding a slot */
 void hv_jobs_shutdown(void);                  /* kill and record every live job's VMM */

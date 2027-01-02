@@ -76,7 +76,21 @@ Every mutation carries `op`: 16 to 64 characters of `[A-Za-z0-9_-]`, chosen by t
 
 A job has its own journal (below) for J2 to J5.
 
-Records live in `state/ops/<uid>/<op>.json` (0600). Each caller may hold at most 1024.
+Records live in `state/ops/<uid>/<op>.json` (0600). Each caller may hold at most 1024
+(`quotas.operations_per_user`), accounted with **obligation-aware admission**
+(`quotas.operations_accounting: "obligation_aware"`). Every uncleaned job without an in-flight
+`DELETE` carries an exact retirement obligation: `2` while active and uncancelled (`1` cancel
++ `1` delete, distinct durable receipts) and `1` once terminal or already cancelling (`1`
+delete); cleaned jobs and jobs with an in-flight `DELETE` carry `0`. Ordinary admission
+requires `ops + obligations + cost <= 1024` (`cost = 1` for `POST /v1/inputs`; `cost = 3` for
+`POST /v1/jobs` because it adds 1 op and 2 obligations). Every authorized retirement increases
+`ops` by 1 and decreases `obligations` by 1 or 2, preserving `ops + obligations <= 1024` so
+ordinary admission exhaustion can never block retiring any number of admitted uncleaned jobs.
+At saturation (`ops + obligations >= 1024`), shape, ownership (`not_found` for unknown or
+foreign jobs) and retirement eligibility are checked before creating any operation record, so
+unauthorized or redundant cleanup requests consume zero slots; the hard ceiling of 1024 is
+never exceeded. Idempotent replay of an existing operation always succeeds even at the hard
+ceiling.
 
 **At startup, before the API serves:**
 - a `pending` record becomes `failed` (`runner_restarted_before_admission`), and anything it
@@ -84,7 +98,22 @@ Records live in `state/ops/<uid>/<op>.json` (0600). Each caller may hold at most
   operation, so the operation becomes `done` with the job's receipt. A pending cancel or delete
   finishes against its job, which recovery has ended by then;
 - inputs don't survive a restart, so a `done` input's record keeps its receipt and gains
-  `cleanup: {"reason":"runner_restarted"}`.
+  `cleanup: {"reason":"runner_restarted"}`;
+- terminal records are reconciled idempotently without fabricating historical timestamps, and
+  a failed `op_write()` rolls back the in-memory update so unpersisted state is never treated
+  as committed:
+  - `DELETE /v1/jobs/{j}` only reaches `done` (HTTP 200 with receipt) after `job_clean()`
+    finishes, so its durable `finished` timestamp anchors its 24-hour retention when a 200
+    receipt is present (or recovery time conservatively if missing);
+  - `POST /v1/jobs/{j}/cancel` is never marked cleaned while its job remains uncleaned; once
+    the job is cleaned, its retention is anchored to `max(finished, job.cleaned_at)` (or
+    conservatively to recovery time if the job record is already absent);
+  - `POST /v1/jobs` whose job was cleaned before a crash copies the job's durable cleanup
+    receipt and `cleaned_at` (or retains conservatively from recovery time if the job record
+    is absent);
+  - `failed` records with a missing timestamp are anchored conservatively to recovery time;
+- GC runs at the end of recovery so already-expired historical records are reaped before the
+  API serves.
 
 **A recorded success is not an available object.** The original result is preserved, so a
 retry after a restart (or after expiry) still returns `ok: true` and the old `input` id, with
@@ -549,7 +578,13 @@ name two jobs.
     `HULL_VM_TEST_EXPORT_HOLD_S` (as `HULL_VM_TEST_JOB_HOLD_S`) holding a job in
     `exporting`: `exited`, `recovered`, its export collected by recovery, and `exporting` then
     the end in its events.
-- `runner/tests/test_units.c` (`jobs.*`, `spool.*`, `evlog.*`): the canonical form, limit
+- `runner/tests/e2e_process.sh`, section "operation lifecycle, historical recovery and quota bounds (#76)":
+  - `DELETE /v1/jobs/{j}` and `POST /v1/jobs` record expiration after `RECORD_KEEP_S` (using dev-only `HULL_VM_TEST_OPS_PER_USER` and `HULL_VM_TEST_RECORD_KEEP_S`, both refused in system mode), with idempotent replay before expiration;
+  - `POST /v1/jobs/{j}/cancel` stays uncleaned while its job exists and expires only after job cleanup + retention;
+  - recovered pending cancel across restart, historical leaked `DELETE`/`cancel` reconciliation, mid-reconciliation crash idempotence, and startup reaping of already-expired historical records;
+  - worst-case multi-job obligation saturation (`1` input + `2` uncleaned terminal jobs + `1` active job => `ops=4, obligations=4, limit=8`), unauthorized/unknown `DELETE` refused (`not_found`) with zero slot consumption, all 3 jobs retiring cleanly with 4 distinct durable receipts (`5/8..8/8`), hard ceiling (`8/8`) bounding new ops while replay still succeeds, and persistence-failure rollback when `ops/<uid>` is unwritable;
+  - concurrent pending admission across a GC tick, and bounded operation-record consumption across repeated live job lifecycles.
+- `runner/tests/test_units.c` (`jobs.*`, `op_lifecycle.*`, `spool.*`, `evlog.*`): the canonical form, limit
   names, enforcement by host facts, admission's refusals, the guest's reading of its command
   line (every line the runner writes for a job, after each driver's arguments; duplicates;
   exactly 4095 bytes and one more; the read to the end in short pieces, interrupted by a

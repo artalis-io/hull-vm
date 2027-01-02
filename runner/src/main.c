@@ -151,6 +151,28 @@ int main(int argc, char **argv)
         }
         cfg.test_export_hold_s = (int)v;
     }
+    const char *top = getenv("HULL_VM_TEST_OPS_PER_USER");
+    if (top && *top) {
+        char *end = NULL;
+        long v = strtol(top, &end, 10);
+        if (*end || v < 4 || v > HV_OPS_PER_USER_DEFAULT || cfg.system) {
+            hv_err_set(&e, HV_USAGE, "bad_value",
+                       "HULL_VM_TEST_OPS_PER_USER must be 4..1024, and only in dev mode");
+            return fail(&e);
+        }
+        cfg.test_ops_per_user = (int)v;
+    }
+    const char *trk = getenv("HULL_VM_TEST_RECORD_KEEP_S");
+    if (trk && *trk) {
+        char *end = NULL;
+        long v = strtol(trk, &end, 10);
+        if (*end || v < 1 || v > 86400 || cfg.system) {
+            hv_err_set(&e, HV_USAGE, "bad_value",
+                       "HULL_VM_TEST_RECORD_KEEP_S must be 1..86400, and only in dev mode");
+            return fail(&e);
+        }
+        cfg.test_record_keep_s = (int)v;
+    }
     const HvBackend *be = hv_backend_select(&cfg, &e);
     if (!be) return fail(&e);
     if (strcmp(cmd, "check-config") && hv_confiner_select(&cfg)->setup(&cfg, &e) != 0) return fail(&e);

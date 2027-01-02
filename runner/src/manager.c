@@ -2919,6 +2919,11 @@ static void gc_runs(HvManager *m)
     if (d) closedir(d);
 }
 
+static uint64_t gc_interval_ms(const HvManager *m)
+{
+    return (!m->c->system && m->c->test_record_keep_s > 0) ? 250 : 60000;
+}
+
 static void gc_tick(void *ud)
 {
     HvManager *m = ud;
@@ -2926,7 +2931,7 @@ static void gc_tick(void *ud)
     gc_builds(m);
     gc_runs(m);
     hv_jobs_gc();
-    m->gc_timer = kl_timer_add(m->ev, 60000, gc_tick, m);
+    m->gc_timer = kl_timer_add(m->ev, gc_interval_ms(m), gc_tick, m);
 }
 
 HvManager *hv_manager_new(HvConfig *c, const HvBackend *be, KlHttpServer *srv, KlThreadPool *pool)
@@ -2940,7 +2945,7 @@ HvManager *hv_manager_new(HvConfig *c, const HvBackend *be, KlHttpServer *srv, K
     m->pool = pool;
     m->slots = hv_xcalloc((size_t)c->vm.slots, 1);
     m->log_tick = -1;
-    m->gc_timer = kl_timer_add(m->ev, 60000, gc_tick, m);
+    m->gc_timer = kl_timer_add(m->ev, gc_interval_ms(m), gc_tick, m);
     KlThreadPoolConfig tpc;
     memset(&tpc, 0, sizeof tpc);
     tpc.num_workers = 8;           /* each run holds at most 2 (broker.c) */
