@@ -1148,7 +1148,7 @@ EOF
     export HULL_VM_TEST_RECORD_KEEP_S=2
     start_runner
     [ "$(japi "http://x/v1/operations/op76-ro-del-0000001" | jq -r .state)" = done ] \
-        && [ "$(jq -r .cleaned "$UDIR/op76-ro-del-0000001.json")" = "0" ] \
+        && [ "$(jq -r '.cleaned == 0' "$UDIR/op76-ro-del-0000001.json")" = true ] \
         && ok "op-lifecycle: failed reconciliation write rolls back in-memory state (not prematurely reaped)" \
         || bad "op-lifecycle: persistence failure rollback" "$(japi "http://x/v1/operations/op76-ro-del-0000001")"
     chmod 700 "$UDIR"
