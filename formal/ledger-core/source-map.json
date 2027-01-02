@@ -1,8 +1,8 @@
 {
   "scope": "runner/src/ledger.c and ledger.h: the slot ledger's pure core (implementation-level proofs of the transition table and the record validator). The encoder and hv_ledger_accept are not covered until the snprintf model is validated.",
   "files": {
-    "runner/src/ledger.c": "8e98082979471720b1b2660c2b5a4488c2004d26ae244aa9b5730882ffd38b06",
-    "runner/src/ledger.h": "e1ebe288905a4b2b01e27d8268b89501c11d66ffe8bf27ca14478950d223b2d6"
+    "runner/src/ledger.c": "5a55fd55aac66dfb792816c1521a01ce7f9c4e6c3ec2f72a1013f5c748831ef6",
+    "runner/src/ledger.h": "39688010517e694137827d67e3ec46c9a42cdbf698fa3a9e0838cfb7ea86d48a"
   },
   "reviews": [
     {
@@ -36,6 +36,14 @@
         "runner/src/ledger.h": "e1ebe288905a4b2b01e27d8268b89501c11d66ffe8bf27ca14478950d223b2d6"
       },
       "note": "runner/src/ledger.c: hv_ledger_bootout_classify moved here from pool_reclaim.c (pure: the \u00a712.2 classification; the wait status decoded explicitly, bits 0..6 and 8..15), now proved by the new check_bootout_classify against an independent spec using the system's WIFEXITED/WEXITSTATUS; three new mutants. runner/src/ledger.h: its declaration and the HV_BOOTOUT_* constants (moved from hv.h)."
+    },
+    {
+      "date": "2027-01-02",
+      "files": {
+        "runner/src/ledger.c": "5a55fd55aac66dfb792816c1521a01ce7f9c4e6c3ec2f72a1013f5c748831ef6",
+        "runner/src/ledger.h": "39688010517e694137827d67e3ec46c9a42cdbf698fa3a9e0838cfb7ea86d48a"
+      },
+      "note": "runner/src/ledger.c: hv_ledger_bootout_classify(ran, timed_out, status, out, out_len): torn_down on exit 0 (the domain absent included), tearing_down on exit 124 with exactly HV_BOOTOUT_TEARING_DOWN_OUT, failed otherwise (not run, the wrapper's timeout, a signal, any other exit or output) \u2014 the macOS window 1 pins. runner/src/ledger.h: its declaration, HV_BOOTOUT_TEARING_DOWN replacing HV_BOOTOUT_ABSENT, the message. check_bootout_classify rewritten against an independent spec (system wait macros, its own copy of the message, any output up to 48 bytes or none); unwind 50; eight mutants replace the three. hv_ledger_step and hv_ledger_rec_valid unchanged."
     }
   ]
 }

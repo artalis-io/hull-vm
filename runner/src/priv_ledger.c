@@ -788,8 +788,28 @@ static int host_quiescent(char *why, size_t n)
         int k = 0;
         if (hv_pool_snapshot(u, NULL, 0, &k) != 0 || k != 0)
             return snprintf(why, n, "pool uid %u has a process (or cannot be enumerated)", (unsigned)u), 0;
-        if (hv_pool_bootout(G.c, i, "-", (uint32_t)u, "admin") == HV_BOOTOUT_FAILED)
-            return snprintf(why, n, "pool uid %u's domain is not torn down or proven absent", (unsigned)u), 0;
+        /* The pool domain torn down now, always afresh (no earlier
+         * teardown is reused: a process may have run since), then a
+         * complete enumeration with no process of the pool uid. */
+        const char *g = i < G.L.m.slot_count && G.L.slot[i].known ? G.L.slot[i].rec.generation : "-";
+        if (hv_pool_bootout(G.c, i, g, (uint32_t)u, "admin") != HV_BOOTOUT_TORN_DOWN)
+            return snprintf(why, n, "pool uid %u's domain is not torn down", (unsigned)u), 0;
+        k = 0;
+        if (hv_pool_snapshot(u, NULL, 0, &k) != 0 || k != 0)
+            return snprintf(why, n, "pool uid %u has a process after its teardown (or cannot be enumerated)",
+                            (unsigned)u), 0;
+    }
+    /* As the sequencer: 0.5 s for launchd to drop the domains, then the final
+     * observation, a second complete, empty enumeration of every pool uid. */
+    if (!strcmp(G.c->vm.isolation, "sandbox") && G.c->vm.sandbox_uid_count > 0) {
+        hv_pool_settle();
+        for (int i = 0; i < G.c->vm.sandbox_uid_count; i++) {
+            uid_t u = (uid_t)(G.c->vm.sandbox_uid_base + i);
+            int k = 0;
+            if (hv_pool_snapshot(u, NULL, 0, &k) != 0 || k != 0)
+                return snprintf(why, n, "pool uid %u has a process after the settle (or cannot be enumerated)",
+                                (unsigned)u), 0;
+        }
     }
 #endif
     return 1;

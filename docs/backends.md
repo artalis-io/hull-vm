@@ -55,14 +55,20 @@ The `sandbox` provider (macOS):
   root at `<vm.sandbox.base>/<run>` (owned by the account, mode 0700), and its vsock relay
   sockets: the helper's own, and the runner's listeners for ports 1080 (a run's egress), 1101
   and 1102 (a job's stdout and stderr). Nothing else: no network, no other files.
-- **Reuse:** a pool account's launchd user domain outlives the helper. It is ended (`launchctl
-  bootout`) before the account is given to another VM, and at startup. The VM fails closed if
-  anything still runs as the account. An account with nothing running is not booted out:
-  `bootout` of an absent domain creates it and tears it down asynchronously, and a helper
-  started meanwhile fails in Virtualization.framework (launchd logs "Domain is tearing down").
-  After a real bootout the runner waits for the account's processes to go, then 0.5 s for
-  launchd to drop the domain. That wait is a bound observed on macOS 26, not a signal from
-  launchd.
+- **Reuse:** the slot ledger releases a pool account only on the ordered evidence in
+  `docs/security.md` ("Automatic release"): the helper gone, `launchctl bootout user/U` torn down,
+  a complete empty enumeration, 0.5 s for launchd to drop the domain, and a second empty
+  enumeration. Placement then fails closed if anything still runs as the account. Observed on
+  macOS 26.6.2 (window 1), not guaranteed by Apple:
+  - the VM service runs in the helper's process-scoped launchd domain and ends with the helper;
+    `bootout user/U` does not end a running VM;
+  - the account's user domain gains per-user agents (distnoted, lsd, trustd) through the
+    helper's lookups, and they outlive the helper until the domain is booted out;
+  - `bootout` exits 0 whether it tore the domain down or the domain was absent (it creates it
+    and tears it down asynchronously);
+  - a second `bootout` while launchd is still tearing the domain down exits 124 ("Domain is
+    tearing down"), and a helper started then fails in Virtualization.framework. The 0.5 s
+    settle is a bound observed on macOS 26, not a signal from launchd.
 - **Limits:** the VMM caps guest memory and vCPUs. The helper process itself has no hard memory or
   CPU cap (macOS has no cgroups).
 - **The system install** (`packaging/macos/install-system.sh`) creates the pool, the `hull-vm`

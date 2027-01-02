@@ -294,9 +294,10 @@ static int vz_meta_json(HvVm *vm, ShJsonWriter *w)
     return sh_json_write_object_end(w);
 }
 
-/* The slot ledger's evidence kind: the pool uid (§12). The ordered macOS
- * termination protocol is report-only until system-mode qualification
- * (§12.4): no predicate, so a VZ slot is never released on evidence. */
+/* The slot ledger's evidence kind: the pool uid (§12). There is no cheap
+ * predicate for the loop: a VZ slot is fenced at its VM's end and released
+ * by the ordered termination protocol (§12.3, vz_reclaim), which blocks and
+ * so runs only on a worker (the scheduler's probes) or at startup. */
 static HvLedgerEvidence vz_evidence_kind(const HvConfig *c) { (void)c; return HV_LE_POOL; }
 /* §7 step 5: no process with the slot's pool uid (a complete sysctl table).
  * A slot that is not quiet is fenced; nothing here releases one. */
@@ -309,7 +310,7 @@ static int vz_orphans(const HvConfig *c, int (*named)(void *ctx, const char *nam
     if (strcmp(c->vm.isolation, "sandbox")) return 0;
     return hv_pool_orphans(c);
 }
-/* §12.3, on a worker or at startup only (blocking): report-only. */
+/* §12.3, on a worker or at startup only (blocking). */
 static int vz_reclaim(const HvConfig *c, const HvSlotRec *r, const char *caller)
 {
     if (strcmp(c->vm.isolation, "sandbox") || r->evidence != HV_LE_POOL) return HV_EV_UNKNOWN;

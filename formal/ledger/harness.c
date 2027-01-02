@@ -155,7 +155,7 @@ static void invariants(const L *l)
  * admission, an authorization or a reclamation release happened. */
 static int step(L *l, int *slot, int *hit)
 {
-    int e = lm_choose(17), s = lm_choose(LM_SLOTS), p = lm_choose(LM_PROCS);
+    int e = lm_choose(18), s = lm_choose(LM_SLOTS), p = lm_choose(LM_PROCS);
     *slot = s;
     *hit = 0;
     int used0 = spec_used(l), max0 = l->max_runs, drain0 = l->draining, marker0 = l->marker;
@@ -186,7 +186,9 @@ static int step(L *l, int *slot, int *hit)
         if (*hit) assert(l->ghost_ok[s] == 7);                                /* P8 */
         break;
     case 10: ev_drain(l); break;
-    case 11: ev_admin_release(l, s); break;
+    case 11:
+        if (ev_admin_release(l, s)) assert(l->ghost_quiescent_torn);      /* P12: every domain torn down, this op */
+        break;
     case 12:
         ev_rollback(l);
         if (l->marker == M_ROLLED && marker0 != M_ROLLED) assert(rollback_ok); /* P11 */
@@ -194,6 +196,9 @@ static int step(L *l, int *slot, int *hit)
     case 13: ev_bypass(l); break;
     case 14: ev_foreign(l, s); break;
     case 15: ev_reboot(l); break;
+    case 16:
+        if (ev_admin_evidence(l, s)) assert(l->ghost_admin == 7);          /* P8 for the operator */
+        break;
     default: ev_corrupt(l, s); break;
     }
     return e;
@@ -324,4 +329,32 @@ void witness_migration_release(void)
     int released = ev_reclaim_done(&l, 0);
     int admitted = ev_admit(&l, 0);
     assert(!(migrated && released && admitted));
+}
+
+/* Reclamation whose teardown first met launchd still tearing the domain down
+ * and then succeeded, within the bound, releases the slot. */
+void witness_transient_teardown(void)
+{
+    L l;
+    init(&l);
+    __CPROVER_assume(!l.proc[0][0].alive && !l.proc[0][1].alive);
+    ev_start(&l);
+    ev_reclaim_issue(&l, 0);
+    ev_reclaim_done(&l, 0);
+    ev_reclaim_done(&l, 0);
+    int released = ev_reclaim_done(&l, 0);
+    assert(!(released && l.ghost_transient));
+}
+
+/* An operator releases a fenced slot on evidence with the runner stopped. */
+void witness_operator_evidence_release(void)
+{
+    L l;
+    init(&l);
+    __CPROVER_assume(!l.proc[0][0].alive && !l.proc[0][1].alive);
+    ev_start(&l);
+    int fenced = l.serving && l.c[0].st == C_FENCED;
+    ev_crash(&l);
+    int released = ev_admin_evidence(&l, 0);
+    assert(!(fenced && released));
 }

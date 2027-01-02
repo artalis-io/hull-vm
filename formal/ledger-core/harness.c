@@ -21,9 +21,11 @@
  *                        refused.
  *   check_bootout_classify
  *                        hv_ledger_bootout_classify (§12.2) for any `ran` and
- *                        wait status: torn_down iff it ran and exited 0 (the
- *                        spec uses the system's WIFEXITED/WEXITSTATUS), never
- *                        absent while no result is pinned, failed otherwise.
+ *                        wait status, any output: torn_down iff it ran, was
+ *                        not ended by the wrapper's bound and exited 0;
+ *                        tearing_down iff it exited 124 with exactly the
+ *                        pinned message; failed otherwise (the spec uses the
+ *                        system's WIFEXITED/WEXITSTATUS).
  * Memory safety throughout.
  *
  * Not here: the encoder and hv_ledger_accept call snprintf, which CBMC
@@ -260,18 +262,31 @@ void check_path_bound(void)
     assert(path_ok(big));
 }
 
-/* check_bootout_classify: hv_ledger_bootout_classify (§12.2) for any `ran`
- * and any wait status, against the specification written with the system's
- * own wait macros: torn_down iff the command ran and exited with 0; never
- * absent (no result is pinned yet); failed otherwise. */
+/* check_bootout_classify: hv_ledger_bootout_classify (§12.2, the pins of
+ * the §12.4 window 1) for any `ran`, any `timed_out`, any wait status and
+ * any output up to 48 bytes (or none), against the specification written
+ * with the system's own wait macros and the harness's own copy of the one
+ * transient message: failed unless the command ran and was not ended by the
+ * wrapper's bound and exited; then torn_down iff it exited with 0 (the
+ * domain absent included); tearing_down iff it exited with 124 and the
+ * output is exactly the message; failed otherwise. */
 void check_bootout_classify(void)
 {
-    int ran = nondet_int(), status = nondet_int();
-    char out[5];
-    for (int i = 0; i < 4; i++) out[i] = (char)nondet_uchar();
-    out[4] = 0;
-    int got = hv_ledger_bootout_classify(ran, status, out);
-    int want = (ran && WIFEXITED(status) && WEXITSTATUS(status) == 0) ? HV_BOOTOUT_TORN_DOWN : HV_BOOTOUT_FAILED;
+    static const char spec_td[] = "Boot-out failed: 124: Domain is tearing down\n";
+    int ran = nondet_int(), timed_out = nondet_int(), status = nondet_int();
+    char buf[48];
+    for (int i = 0; i < 48; i++) buf[i] = (char)nondet_uchar();
+    size_t n = (size_t)nondet_u32();
+    __CPROVER_assume(n <= sizeof buf);
+    const char *out = nondet_int() ? buf : NULL;
+    int got = hv_ledger_bootout_classify(ran, timed_out, status, out, n);
+    int match = out != NULL && n == sizeof spec_td - 1;
+    for (size_t i = 0; match && i < n; i++)
+        if (out[i] != spec_td[i]) match = 0;
+    int want;
+    if (!ran || timed_out || !WIFEXITED(status)) want = HV_BOOTOUT_FAILED;
+    else if (WEXITSTATUS(status) == 0) want = HV_BOOTOUT_TORN_DOWN;
+    else if (WEXITSTATUS(status) == 124 && match) want = HV_BOOTOUT_TEARING_DOWN;
+    else want = HV_BOOTOUT_FAILED;
     assert(got == want);
-    assert(got != HV_BOOTOUT_ABSENT);
 }

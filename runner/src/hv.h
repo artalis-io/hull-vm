@@ -624,26 +624,37 @@ int  hv_cgroup_evidence(const HvConfig *c, const HvSlotRec *r);
 int  hv_cgroup_orphans(const HvConfig *c, int (*named)(void *ctx, const char *name), void *ctx);
 
 /* pool_reclaim.c: the macOS termination protocol (slot-ledger proposal §12.2,
- * §12.3), report-only until §12.4 is accepted. */
+ * §12.3). Automatic release is on (HV_POOL_RECLAIM_AUTO): every caller runs
+ * the same steps and needs the same evidence. */
 /* U from configuration and the record only, every check of §12.2: 0 or -1 (why). */
 int hv_pool_uid_ok(const HvConfig *c, int slot, uint32_t rec_uid, char *why, size_t n);
-/* `launchctl bootout user/U` for slot and generation, validated, bounded,
- * classified and audited (the event log). HV_BOOTOUT_*. */
+/* `launchctl bootout user/U` for slot and generation: U validated, each run
+ * bounded, classified and audited (the event log). launchd's transient
+ * "tearing down" is retried every 100 ms, none started past 2 s from the
+ * first attempt (monotonic). HV_BOOTOUT_TORN_DOWN (exit 0, the domain absent
+ * included) or HV_BOOTOUT_FAILED (anything else, the deadline included). */
 int hv_pool_bootout(const HvConfig *c, int slot, const char *gen, uint32_t rec_uid, const char *caller);
-/* A complete snapshot of uid u's processes (proc_listpids, retried until a
- * call returns fewer than the buffer holds): 0 with *count (and up to cap
- * pids), or -1 if incomplete. */
+/* A complete snapshot of the processes whose effective or real uid is u
+ * (proc_listpids by uid and by ruid, each retried until a call returns fewer
+ * than the buffer holds): 0 with *count (and up to cap pids), or -1 if
+ * incomplete. */
 int hv_pool_snapshot(uid_t u, pid_t *pids, int cap, int *count);
-/* §12.3's sequence for one generation: helper gone, domain torn down,
- * complete empty snapshot. Report-only: logs the decision, returns UNKNOWN. */
-/* The decision §12.3's steps reach (HV_EV_*), logged, with the step it
- * stopped at; hv_pool_reclaim applies report-only on top of it. act 0:
- * observe only (the helper's identity and a snapshot; no teardown, no kill,
- * never "gone"). */
+/* 0.5 s for launchd to drop torn-down domains (an observed bound, macOS 26;
+ * production 0002a4c's settle), before the final enumeration. */
+void hv_pool_settle(void);
+/* §12.3's sequence for one generation: the helper gone, the domain torn
+ * down, a complete empty snapshot, 0.5 s for launchd to drop the domain and
+ * a second complete empty snapshot; a remaining process of U is killed (its
+ * uid verified) and the teardown and snapshots repeated, 3 rounds at most.
+ * Returns the decision (HV_EV_*), logged, with the step it stopped at.
+ * act 0: observe only (the helper's identity and a snapshot; no teardown,
+ * no kill, never "gone"). */
 int hv_pool_reclaim_decide(const HvConfig *c, const HvSlotRec *r, const char *caller, int act, const char **step);
-/* The caller of an operator's `ledger release`: the only one that acts while
- * reclamation is report-only. The scheduler is "probe", startup "reconcile". */
+/* The caller of an operator's `ledger release`. The scheduler is "probe",
+ * startup "reconcile". */
 #define HV_RECLAIM_OPERATOR "operator"
+/* The sequence for the backend: acting, for every caller, with automatic
+ * release on; with it off, only the operator acts and nothing is released. */
 int hv_pool_reclaim(const HvConfig *c, const HvSlotRec *r, const char *caller);
 /* §7 step 6 on macOS: processes on _hullvm* accounts outside the configured
  * range, ended; returns the accounts left with one (or not enumerable). */

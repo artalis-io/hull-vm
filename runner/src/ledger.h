@@ -129,14 +129,21 @@ int hv_ledger_allocatable(HvLedgerState s);
 
 const char *hv_ledger_state_name(HvLedgerState s);
 
-/* §12.2: the classification of a pool-domain teardown's result (pure, so the
+/* §12.2: the classification of one `launchctl bootout user/U` (pure, so the
  * implementation-level proof covers it: formal/ledger-core). ran: the command
- * ran to completion (hv_run returned 0); status: its wait status.
- *   TORN_DOWN  exit 0;
- *   ABSENT     only a result the macOS qualification pins exactly (§12.4 item
- *              5; none is pinned yet, so never);
- *   FAILED     everything else: not run, a timeout, a signal, any other exit. */
-enum { HV_BOOTOUT_TORN_DOWN = 0, HV_BOOTOUT_ABSENT = 1, HV_BOOTOUT_FAILED = 2 };
-int hv_ledger_bootout_classify(int ran, int status, const char *out);
+ * was started and reaped (hv_run returned 0); timed_out: the wrapper's own
+ * bound ended it (hv_run's status -1), which is never read as an exit status;
+ * status: its wait status; out, out_len: its combined output.
+ *   TORN_DOWN      exit 0. The domain was torn down, or was already absent:
+ *                  launchctl reports both the same way (§12.4 window 1).
+ *   TEARING_DOWN   exit 124 with exactly HV_BOOTOUT_TEARING_DOWN_OUT: launchd
+ *                  is still tearing the domain down (a concurrent or immediately
+ *                  repeated bootout, window 1). Transient: the caller retries,
+ *                  bounded, and never treats it as torn down.
+ *   FAILED         everything else: not run, a timeout, a signal, any other
+ *                  exit, or 124 with any other output. */
+#define HV_BOOTOUT_TEARING_DOWN_OUT "Boot-out failed: 124: Domain is tearing down\n"
+enum { HV_BOOTOUT_TORN_DOWN = 0, HV_BOOTOUT_TEARING_DOWN = 1, HV_BOOTOUT_FAILED = 2 };
+int hv_ledger_bootout_classify(int ran, int timed_out, int status, const char *out, size_t out_len);
 
 #endif

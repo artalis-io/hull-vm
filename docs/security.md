@@ -125,22 +125,50 @@ subtree, and no process has the slot's uid.
     not be the console user. Any check failing means no command runs and the slot stays fenced.
   - No API field, guest output or package field can name a uid or a launchd domain.
   - The command is `/bin/launchctl` by absolute path, with a fixed argv, a fixed environment and
-    no shell. It has a 10 s limit and its output is captured (bounded).
-  - The result is classified: `torn_down` on exit 0, `absent` only for a result the macOS
-    qualification pins exactly, `failed` otherwise. Only `torn_down` and `absent` let
-    reclamation continue.
-  - Every invocation is audited in the event log: slot, generation, U, argv, start, duration,
-    status, output, classification and caller.
-- **Report-only:** automatic macOS reclamation stays disabled (`HV_POOL_RECLAIM_AUTO 0`) until
-  the macOS system-mode qualification has passed and been accepted. Turning it on is a reviewed
-  code change, not a setting. Until then:
-  - the re-probe schedule and the startup pass **observe only**. They check the helper's
-    identity and take a snapshot of the pool uid's processes, and log what reclamation would
-    tear down or kill (with the pids). They never run `launchctl bootout` and never kill a
-    process, and no slot is released;
-  - the teardown and the kills run only for an operator's `ledger release`, with the runner
-    stopped (caller `operator` in the audit log). Even then nothing is released on that
-    evidence while report-only holds.
+    no shell. Each run has its own bound (10 s; a retry gets what is left of the deadline, at
+    least 1 s), and its output is captured (bounded). The wrapper's timeout is recorded as a
+    timeout, never read as an exit status.
+  - Each run is classified (§12.2, pinned by the macOS window 1 on 26.6.2):
+    - `torn_down`: exit 0. This includes a domain that was already absent: launchctl reports
+      both the same way, so no separate "absent" result exists.
+    - `tearing_down`: exit 124 with exactly `Boot-out failed: 124: Domain is tearing down`. This
+      happens when launchd is still tearing the domain down from an earlier or concurrent
+      bootout. It is transient: it is retried every 100 ms, and no retry starts after 2 s from
+      the first attempt (monotonic clock). If it is still the result at the deadline, the
+      teardown failed.
+    - `failed`: anything else (not run, a timeout, a signal, any other exit or output).
+  - Only `torn_down` lets reclamation continue.
+  - No earlier teardown is ever reused as evidence: a process may have run since. A bootout
+    that follows another at once meets "tearing down" and is retried (above).
+  - Every invocation is audited in the event log: slot, generation, U, argv, attempt, start,
+    duration, timed out, status, exit code, output, classification and caller.
+- **What the teardown does and does not do** (observed in window 1, not an Apple guarantee):
+  - Virtualization.framework's VM service runs in launchd's process-scoped domain of the helper
+    (`pid/<helper>`), not in `user/U`. It ended with its helper in every observed case.
+  - `launchctl bootout user/U` does not end a running VM. It removes the per-user agents that
+    the helper's lookups started (distnoted, lsd, trustd). These would otherwise outlive the
+    VM and keep the uid busy.
+  - So the helper's termination comes first, the teardown second, and a complete enumeration
+    with no process of U is the final observation. The teardown provides no containment and
+    no termination guarantee. macOS evidence is protocol-backed (the helper's recorded identity,
+    launchd, the kernel's process accounting). It is weaker than Linux's cgroup-backed evidence.
+- **Automatic release** (`HV_POOL_RECLAIM_AUTO 1`): enabled for candidate qualification (Mark,
+  2027-01-02, accepting the window 1 evidence). Production keeps the qualified 0002a4c until this
+  is qualified and approved. Switching it is a reviewed code change, not a setting. The re-probe
+  schedule, the startup pass and an operator's `ledger release` all run the same steps and need
+  the same evidence before a slot is released (`--host-quiescent` does them for every pool uid):
+  1. the helper of the slot's generation terminated (its recorded identity gone);
+  2. the pool domain torn down (above);
+  3. a complete enumeration with no process of U;
+  4. then 0.5 s for launchd to drop the domain (production 0002a4c's settle, an observed bound)
+     and a second complete, empty enumeration.
+
+  A process of U that remains is killed (its uid checked as it is killed), and steps 2-4 are
+  repeated, three rounds at most. Anything else (a live or ambiguous helper, a failed or
+  unrecognized teardown, the deadline, an incomplete enumeration, a remaining process, an
+  invalid uid) keeps the slot fenced. The release is durable (`releasing`, then `released`)
+  before the slot can be admitted again. There is no force option, and no override for
+  uncertain evidence.
 - **Option A:** the gated child itself drops to the pool uid before it execs `hull-vm-sandbox
   --no-root`. The wrapper requires that identity, and that no supplementary groups remain.
 

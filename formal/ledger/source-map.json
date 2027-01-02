@@ -1,7 +1,7 @@
 {
   "scope": "formal/ledger/model.c: the abstract slot-ledger protocol model (docs/proposals/2026-12-30-slot-ledger.md section 11). A protocol proof: it is not production code, and proves nothing about ledger.c, filesystem durability or platform services.",
   "files": {
-    "formal/ledger/model.c": "e3e2b833dd923e0844a015cc74b0684ea81a5d78916e72a5994a53e8923ffe05"
+    "formal/ledger/model.c": "7ea179dacb3b07d5f66d323701fe7b945adceb66cc6910aac1240182d7a47c83"
   },
   "reviews": [
     {
@@ -17,6 +17,13 @@
         "formal/ledger/model.c": "e3e2b833dd923e0844a015cc74b0684ea81a5d78916e72a5994a53e8923ffe05"
       },
       "note": "formal/ledger/model.c: cfg_fixed added; ev_start keeps max_runs and cfg_slots when it is set. formal/ledger/harness.c: check_recovery_idempotent holds the configuration fixed across its two recoveries (the record run at 0818fdb failed it: the second start drew a larger vm.slots, a changed configuration rather than a recovery difference)"
+    },
+    {
+      "date": "2027-01-02",
+      "files": {
+        "formal/ledger/model.c": "7ea179dacb3b07d5f66d323701fe7b945adceb66cc6910aac1240182d7a47c83"
+      },
+      "note": "formal/ledger/model.c: teardown_run (each bootout torn down, tearing down or failed; tearing down retried at most LM_RETRY times, failed at the deadline; only torn down succeeds) used by reclamation step 1; ev_admin_evidence (an operator's release on evidence, runner stopped: the same three steps, ghost_admin); ev_admin_release needs every slot's domain torn down afresh in the operation (ghost_td, P12), no teardown reused. harness: event 16, P8 for the operator, P12, two witnesses (transient teardown, operator evidence release); seven new mutants."
     }
   ]
 }

@@ -289,12 +289,16 @@ int hv_ledger_step(HvLedgerState from, HvLedgerTrans t, HvLedgerState *to)
 
 int hv_ledger_allocatable(HvLedgerState s) { return s == HV_LS_RELEASED; }
 
-int hv_ledger_bootout_classify(int ran, int status, const char *out)
+int hv_ledger_bootout_classify(int ran, int timed_out, int status, const char *out, size_t out_len)
 {
-    (void)out;   /* the absent pin will match the exact code and message here (§12.4) */
-    if (!ran) return HV_BOOTOUT_FAILED;
+    if (!ran || timed_out) return HV_BOOTOUT_FAILED;
     /* The wait status as POSIX encodes it on Linux and macOS: exited iff the
      * low 7 bits are 0, with the code in bits 8..15. */
-    if ((status & 0x7f) == 0 && ((status >> 8) & 0xff) == 0) return HV_BOOTOUT_TORN_DOWN;
+    if ((status & 0x7f) != 0) return HV_BOOTOUT_FAILED;
+    int code = (status >> 8) & 0xff;
+    if (code == 0) return HV_BOOTOUT_TORN_DOWN;
+    static const char td[] = HV_BOOTOUT_TEARING_DOWN_OUT;
+    if (code == 124 && out && out_len == sizeof td - 1 && memcmp(out, td, sizeof td - 1) == 0)
+        return HV_BOOTOUT_TEARING_DOWN;
     return HV_BOOTOUT_FAILED;
 }

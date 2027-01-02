@@ -395,7 +395,7 @@ against `max_runs`, and probed again with backoff (1 s, doubling, a 30 s cap).
 | `probe SLOT` | running | Probe a fenced slot now (resets its backoff). It cannot release anything the evidence does not. |
 | `drain` | running | No new VM is admitted (`draining`). VMs already running finish normally. |
 | `release SLOT --generation G` | **stopped** | Release on the runner's own evidence; refused unless it is gone. |
-| `release SLOT --generation G --host-quiescent` | **stopped** | As above, or if the tool itself finds the host quiet: no runner process, no recorded VMM process, and on Linux no populated per-VM cgroup and no slot-uid process. On macOS it also needs no pool-uid process and every pool domain torn down. On macOS this cannot pass until the system-mode qualification pins bootout's "absent" result. |
+| `release SLOT --generation G --host-quiescent` | **stopped** | As above, or if the tool itself finds the host quiet: no runner process, no recorded VMM process, and on Linux no populated per-VM cgroup and no slot-uid process. On macOS it also needs every pool domain torn down afresh, a complete enumeration with no pool-uid process, the 0.5 s settle and a second empty enumeration. |
 | `release SLOT --generation unknown --host-quiescent` | **stopped** | For a slot whose record is missing or unreadable. The file moves to `state/slots/quarantine/` (kept) and a fresh released record is written. |
 | `status --require-empty --operator-confirmed` | **stopped** | The rollback check (below). |
 
@@ -411,11 +411,11 @@ There is no `--force`. Every `release` and every `status --require-empty` goes t
   commits, so with 1000 slots expect 15-25 s without the socket (kvm-qual 53073129635: 14 s
   on core-1, 22 s on spark). Later starts check every released slot against one process-table
   snapshot and serve within about a second.
-- On macOS, automatic reclamation is report-only until its qualification. The runner only
-  observes fenced slots (no teardown, no kill: the `pool reclamation` log lines show what it
-  would do). Slots there are released with `ledger release` (runner stopped) after the
-  conditions above. That command is the only one that tears down a pool domain or kills a
-  pool uid's processes.
+- On macOS, the startup probes release every migration slot whose helper is gone, whose pool
+  domain tears down and whose pool uid then has no process (after the 0.5 s settle). The same
+  steps release each slot after its VM ends, so slots are reused without an operator. The
+  `pool teardown` and `pool reclamation` log lines record every step. A slot whose evidence is
+  incomplete stays fenced and is probed again with backoff.
 
 **Rollback to a pre-ledger runner** (refused unless every step completes):
 1. `ledger drain`: no new VM is admitted.

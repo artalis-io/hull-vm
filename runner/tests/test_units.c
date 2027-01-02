@@ -686,10 +686,11 @@ UTEST(ledger, uids_busy_one_pass)
  * macOS system-mode qualification. */
 UTEST(pool, bootout_classification)
 {
-    ASSERT_EQ(HV_BOOTOUT_FAILED, hv_ledger_bootout_classify(0, 0, ""));        /* did not run */
-    ASSERT_EQ(HV_BOOTOUT_TORN_DOWN, hv_ledger_bootout_classify(1, 0, ""));     /* exit 0 */
-    ASSERT_EQ(HV_BOOTOUT_FAILED, hv_ledger_bootout_classify(1, 3 << 8, "Boot-out failed: 3: No such process"));
-    ASSERT_EQ(HV_BOOTOUT_FAILED, hv_ledger_bootout_classify(1, 9, ""));         /* killed (timeout) */
+    ASSERT_EQ(HV_BOOTOUT_FAILED, hv_ledger_bootout_classify(0, 0, 0, "", 0));      /* did not run */
+    ASSERT_EQ(HV_BOOTOUT_TORN_DOWN, hv_ledger_bootout_classify(1, 0, 0, "", 0));   /* exit 0 */
+    ASSERT_EQ(HV_BOOTOUT_FAILED, hv_ledger_bootout_classify(1, 0, 3 << 8, "Boot-out failed: 3: No such process\n", 36));
+    ASSERT_EQ(HV_BOOTOUT_FAILED, hv_ledger_bootout_classify(1, 0, 9, "", 0));      /* killed */
+    ASSERT_EQ(HV_BOOTOUT_FAILED, hv_ledger_bootout_classify(1, 1, -1, "", 0));     /* the wrapper's timeout */
 }
 
 UTEST(pool, uid_only_from_configuration_and_record)
