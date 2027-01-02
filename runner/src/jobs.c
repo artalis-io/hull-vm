@@ -2363,10 +2363,11 @@ static ShJsonValue *jobs_body(KlHttpRequest *req, SHArena **a, HvErr *e)
 }
 
 /* Protocol (body), op id and digest; then replay/conflict if the op already
- * exists (returns 1). Returns 0 for a new op with *op_out and digest populated,
- * or -1 on error. Replay always succeeds regardless of quota. */
+ * exists (returns 1). Returns 0 for a new op with op_out and digest copied
+ * into caller-owned buffers (independent of the JSON arena), or -1 on error.
+ * Replay always succeeds regardless of quota. */
 static int op_parse_or_replay(KlHttpRequest *req, KlHttpResponse *res, ShJsonValue *v, uid_t uid,
-                              const char *verb, const char **op_out, char digest[72], HvErr *e)
+                              const char *verb, char op_out[OP_MAX + 1], char digest[72], HvErr *e)
 {
     const char *bp = hv_json_str(v, "protocol");
     const char *hp = kl_http_request_header(req, PROTO_HDR);
@@ -2383,7 +2384,7 @@ static int op_parse_or_replay(KlHttpRequest *req, KlHttpResponse *res, ShJsonVal
         replay(res, o, verb, digest);
         return 1;
     }
-    *op_out = op;
+    snprintf(op_out, OP_MAX + 1, "%s", op);
     return 0;
 }
 
@@ -2414,9 +2415,9 @@ static int op_create_j1(uid_t uid, const char *op, const char *verb, const char 
 static int op_begin(KlHttpRequest *req, KlHttpResponse *res, ShJsonValue *v, uid_t uid, const char *verb,
                     const char *object, Op **out, HvErr *e)
 {
-    const char *op = NULL;
+    char op[OP_MAX + 1];
     char digest[72];
-    int rc = op_parse_or_replay(req, res, v, uid, verb, &op, digest, e);
+    int rc = op_parse_or_replay(req, res, v, uid, verb, op, digest, e);
     if (rc != 0) return rc;
     int lim = ops_limit_max();
     int cur = ops_of(uid);
@@ -2819,9 +2820,9 @@ static void h_job_cancel(KlHttpRequest *req, KlHttpResponse *res, void *ud)
         if (a) sh_arena_free(a);
         return respond_err(res, &e);
     }
-    const char *op_id = NULL;
+    char op_id[OP_MAX + 1];
     char digest[72];
-    int rc = op_parse_or_replay(req, res, v, uid, verb, &op_id, digest, &e);
+    int rc = op_parse_or_replay(req, res, v, uid, verb, op_id, digest, &e);
     if (rc != 0) {
         sh_arena_free(a);
         if (rc < 0) respond_err(res, &e);
@@ -2902,9 +2903,9 @@ static void h_job_delete(KlHttpRequest *req, KlHttpResponse *res, void *ud)
         if (a) sh_arena_free(a);
         return respond_err(res, &e);
     }
-    const char *op_id = NULL;
+    char op_id[OP_MAX + 1];
     char digest[72];
-    int rc = op_parse_or_replay(req, res, v, uid, verb, &op_id, digest, &e);
+    int rc = op_parse_or_replay(req, res, v, uid, verb, op_id, digest, &e);
     if (rc != 0) {
         sh_arena_free(a);
         if (rc < 0) respond_err(res, &e);
