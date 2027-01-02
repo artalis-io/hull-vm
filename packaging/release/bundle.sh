@@ -66,6 +66,9 @@ case "$PLAT" in
         [ "$(cat "$build/toolchain" 2>/dev/null)" = "$(sha "$here/macos-toolchain" | cut -d' ' -f1)" ] ||
             die "the runner and CLI were not built by packaging/release/build-macos.sh" ;;
 esac
+# The runner carries no test-only fault hooks (hull-vm-runner-hooked is never bundled).
+sh "$repo/runner/tests/check_fault_hooks.sh" "$build/hull-vm-runner" >/dev/null ||
+    die "hull-vm-runner has test-only fault hooks"
 # A release's binaries report its version (a dev build, X.Y.Z-dev.SHA, reports X.Y.Z).
 base=${VER%%[-+]*}
 [ "$("$build/hull-vm-runner" version)" = "hull-vm-runner $base" ] ||

@@ -35,3 +35,6 @@ shasum -a 256 "$here/macos-toolchain" | cut -d' ' -f1 > "$build/toolchain"
 echo "deployment target $MACOSX_DEPLOYMENT_TARGET"
 ( cd "$repo" && shasum -a 256 runner/build/darwin-arm64/hull-vm-runner runner/build/darwin-arm64/hull-vm-vz \
       runner/build/darwin-arm64/hull-vm-sandbox cli/hull-vm )
+# TEST ONLY, not bundled: the runner with the pool fault hooks, for the macOS
+# system-mode qualification's fault cases (built by `make test` above).
+( cd "$repo" && shasum -a 256 runner/build/darwin-arm64/hull-vm-runner-hooked )

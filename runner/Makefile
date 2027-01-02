@@ -128,6 +128,18 @@ endif
 $(BUILD)/hull-vm-runner: $(MAIN_OBJS) $(GLUE) $(LIBHULL) $(LIBKEEL)
 	$(CC) $(LDFLAGS) $(SANFLAGS) -o $@ $(MAIN_OBJS) $(LIBHULL) $(LIBKEEL) $(GLUE) $(LIBHULL) $(LDLIBS)
 
+# TEST ONLY: the runner with pool_reclaim.c's fault hooks, scripted by a
+# root-owned control file (tests/pool_fault_control.c), for the macOS
+# system-mode qualification's fault cases (slot-ledger proposal §12.4). Never
+# installed by the bundle; tests/check_fault_hooks.sh refuses it.
+$(BUILD)/pool_reclaim_hooked.o: src/pool_reclaim.c src/hv.h | $(BUILD)
+	$(CC) $(CFLAGS) -DHV_FAULT_HOOKS -c -o $@ $<
+$(BUILD)/pool_fault_control.o: tests/pool_fault_control.c src/hv.h | $(BUILD)
+	$(CC) $(CFLAGS) -DHV_FAULT_HOOKS -c -o $@ $<
+HOOKED_OBJS := $(filter-out $(BUILD)/pool_reclaim.o,$(MAIN_OBJS)) $(BUILD)/pool_reclaim_hooked.o $(BUILD)/pool_fault_control.o
+$(BUILD)/hull-vm-runner-hooked: $(HOOKED_OBJS) $(GLUE) $(LIBHULL) $(LIBKEEL)
+	$(CC) $(LDFLAGS) $(SANFLAGS) -o $@ $(HOOKED_OBJS) $(LIBHULL) $(LIBKEEL) $(GLUE) $(LIBHULL) $(LDLIBS)
+
 $(BUILD)/%.o: src/%.c src/hv.h | $(BUILD)
 	$(CC) $(CFLAGS) -c -o $@ $<
 
@@ -164,11 +176,14 @@ $(LIBHULL):
 TESTS      := $(wildcard tests/test_*.c)
 TEST_BINS  := $(TESTS:tests/%.c=$(BUILD)/%)
 
-test: $(TEST_BINS) $(BUILD)/hull-vm-runner $(TEST_EXTRA)
+test: $(TEST_BINS) $(BUILD)/hull-vm-runner $(BUILD)/hull-vm-runner-hooked $(TEST_EXTRA)
 	@sh tests/check_priv_boundary.sh
 	@sh tests/check_sandbox_ports.sh
 	@sh tests/check_fork_sites.sh
 	@sh tests/check_fault_hooks.sh $(BUILD)/hull-vm-runner
+	@if sh tests/check_fault_hooks.sh $(BUILD)/hull-vm-runner-hooked >/dev/null 2>&1; then \
+	    echo "check_fault_hooks: it does not detect the hooks in hull-vm-runner-hooked" >&2; exit 1; fi
+	@echo "check_fault_hooks: detects the hooks in $(BUILD)/hull-vm-runner-hooked"
 	@for t in $(TEST_BINS); do echo "== $$t"; $$t || exit 1; done
 
 # The ledger's files, with the fault hooks: built from the sources directly, so

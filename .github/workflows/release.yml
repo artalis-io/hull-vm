@@ -109,6 +109,24 @@ jobs:
           name: bundle-darwin-arm64
           path: dist/*.tar.gz
           if-no-files-found: error
+      # TEST ONLY: the runner with the pool fault hooks (runner/Makefile
+      # hull-vm-runner-hooked), for the macOS system-mode qualification's fault
+      # cases. Never part of a bundle, the release or SHA256SUMS.
+      - name: test-only hooked runner
+        run: |
+          mkdir -p testonly
+          V=${{ needs.version.outputs.version }}
+          install -m 0755 runner/build/darwin-arm64/hull-vm-runner-hooked "testonly/hull-vm-runner-hooked-$V-darwin-arm64"
+          if sh runner/tests/check_fault_hooks.sh "testonly/hull-vm-runner-hooked-$V-darwin-arm64"; then
+            echo "check_fault_hooks does not detect the hooks in the hooked runner"; exit 1
+          fi
+          tar -xzOf "dist/hull-vm-$V-darwin-arm64.tar.gz" "hull-vm-$V-darwin-arm64/bin/hull-vm-runner" > "$RUNNER_TEMP/bundled-runner"
+          sh runner/tests/check_fault_hooks.sh "$RUNNER_TEMP/bundled-runner"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: testonly-darwin-arm64
+          path: testonly/*
+          if-no-files-found: error
 
   publish:
     needs: [version, linux, macos]
@@ -146,6 +164,21 @@ jobs:
           subject-path: |
             dist/*.tar.gz
             dist/install.sh
+      - uses: actions/download-artifact@v4
+        with:
+          name: testonly-darwin-arm64
+          path: testonly
+      - name: test-only digests (not part of the release)
+        run: cd testonly && sha256sum -- * > TESTONLY-SHA256SUMS && cat TESTONLY-SHA256SUMS
+      - if: github.event_name != 'pull_request'
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: testonly/hull-vm-runner-hooked-*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: testonly-${{ needs.version.outputs.version }}
+          path: testonly/*
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         with:
           name: release-${{ needs.version.outputs.version }}
