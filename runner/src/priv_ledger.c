@@ -433,15 +433,20 @@ static int orphans_left;
  * process has its identity, -1 unknown). One that is not quiet is fenced
  * with a fresh generation (REFENCE) and settled on evidence. If that fence
  * cannot be recorded, the slot is kept out of allocation in memory
- * (quiet_owed) and the schedule checks it again. Under LL. */
+ * (quiet_owed) and the schedule checks it again: after an unknown check (1)
+ * a later quiet one clears it, but once a process was seen (2) only the
+ * recorded fence does, so the slot is released again only through the full
+ * reclamation, never on one quiet reading (the #74 review, 2027-01-02).
+ * Under LL. */
 static void refence_unless_quiet(int s, int q)
 {
     HvLedgerSlot *x = &G.L.slot[s];
     if (!x->known || x->rec.state != HV_LS_RELEASED) return;
-    if (q == 1) {
+    if (q == 1 && x->quiet_owed != 2) {
         x->quiet_owed = 0;
         return;
     }
+    if (x->quiet_owed == 2) q = 0;   /* a process was seen: the fence is still owed */
     HvSlotRec n = x->rec;
     n.state = HV_LS_FENCED;
     char why[200];
@@ -451,7 +456,7 @@ static void refence_unless_quiet(int s, int q)
                q == 0 ? "process" : "unknown");
         settle(s, 0, HV_LF_RECOVERY);
     } else {
-        x->quiet_owed = 1;
+        x->quiet_owed = q == 0 ? 2 : 1;
         write_failures++;
         hv_log("slot ledger: a released slot is not quiet and its fence cannot be recorded; it stays unavailable",
                "\"slot\":%d,\"check\":\"%s\"", s, q == 0 ? "process" : "unknown");
@@ -876,6 +881,14 @@ static void print_rec(FILE *out, int s)
             r->state == HV_LS_FENCED ? "\"" : "", x->uncertain ? ",\"uncertain\":true" : "");
 }
 
+/* A --generation argument: "unknown", or a generation's characters only
+ * (it is written into ADMIN.log's JSON and compared, never parsed). */
+static int gen_arg_ok(const char *g)
+{
+    size_t n = strlen(g);
+    return n > 0 && n <= 64 && strspn(g, "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ-_") == n;
+}
+
 int hv_priv_ledger_admin(int argc, char **argv, FILE *out, HvErr *e)
 {
     const char *cmd = argc > 0 ? argv[0] : "";
@@ -885,8 +898,10 @@ int hv_priv_ledger_admin(int argc, char **argv, FILE *out, HvErr *e)
         if (!strcmp(argv[i], "--require-empty")) require_empty = 1;
         else if (!strcmp(argv[i], "--operator-confirmed")) confirmed = 1;
         else if (!strcmp(argv[i], "--host-quiescent")) quiescent = 1;
-        else if (!strcmp(argv[i], "--generation") && i + 1 < argc) gen = argv[++i];
-        else if (slot < 0 && argv[i][0] >= '0' && argv[i][0] <= '9') slot = atoi(argv[i]);
+        else if (!strcmp(argv[i], "--generation") && i + 1 < argc && gen_arg_ok(argv[i + 1])) gen = argv[++i];
+        else if (slot < 0 && argv[i][0] >= '0' && argv[i][0] <= '9' && strlen(argv[i]) <= 6 &&
+                 strspn(argv[i], "0123456789") == strlen(argv[i]))
+            slot = (int)strtol(argv[i], NULL, 10);
         else {
             hv_err_set(e, HV_USAGE, "usage", "unknown argument %s", argv[i]);
             return -1;

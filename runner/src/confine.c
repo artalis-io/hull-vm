@@ -278,8 +278,8 @@ static int sb_place(const HvConfig *c, HvVm *vm, const char *vmm, HvErr *e)
                    vm->spec.slot < 0 || vm->spec.slot >= c->vm.sandbox_uid_count ? "out of range" : why);
         return -1;
     }
-    /* The slot is released in the ledger, so its reclamation (or the startup
-     * sweep) tore the pool domain down. The bootout runs only inside
+    /* The slot is released in the ledger, so its reclamation tore the pool
+     * domain down. The bootout runs only inside
      * reclamation (slot-ledger proposal §12.2), never here: fail closed if
      * anything still runs as the uid. */
     int left = sb_uid_procs(vm->be.uid);
@@ -361,31 +361,22 @@ static void sb_remove(const HvConfig *c, const char *vmm, const char *root, cons
     hv_rmtree_deferred(p, trash);
 }
 
-/* Startup, nothing live: end every pool account's user domain and remove
- * every root under the base, and what removal had not finished (.trash).
- * Returns the accounts that still had processes. */
+/* Startup, nothing live: remove every root under the base, and what removal
+ * had not finished (.trash). Returns the pool accounts that have a process
+ * (or cannot be enumerated). Observe only: no pool domain is torn down and
+ * nothing is killed here. A process on a released slot's uid is the
+ * ledger's to act on: its quiet check (§7 step 5, after this) fences the
+ * slot with a fresh generation and releases it only through the full
+ * reclamation (helper, teardown, two complete empty enumerations). A
+ * teardown here would hide that process from the check (the #74 review,
+ * 2027-01-02). */
 static int sb_sweep(const HvConfig *c, const char *vmm)
 {
     (void)vmm;
-    /* Every pool account's user domain, through the validated, classified and
-     * audited teardown (slot-ledger proposal §12.2), then a complete
-     * snapshot: an account that still has a process counts as dirty (and the
-     * ledger's quiet check fences its slot). */
     int dirty = 0;
     for (int i = 0; i < c->vm.sandbox_uid_count; i++) {
-        uid_t u = (uid_t)(c->vm.sandbox_uid_base + i);
         int left = -1;
-        if (sb_uid_procs(u) != 0 &&
-            hv_pool_bootout(c, i, "-", (uint32_t)u, "startup-sweep") == HV_BOOTOUT_FAILED) {
-            dirty++;
-            continue;
-        }
-        for (int t = 0; t < 40; t++) {           /* teardown is asynchronous: up to 4 s */
-            if (hv_pool_snapshot(u, NULL, 0, &left) != 0) left = -1;
-            if (left == 0) break;
-            usleep(100000);
-        }
-        if (left != 0) dirty++;
+        if (hv_pool_snapshot((uid_t)(c->vm.sandbox_uid_base + i), NULL, 0, &left) != 0 || left != 0) dirty++;
     }
     char t[700];
     snprintf(t, sizeof t, "%s/.trash", c->vm.sandbox_base);

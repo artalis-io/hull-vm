@@ -64,8 +64,7 @@ The `sandbox` provider (macOS):
     `bootout user/U` does not end a running VM;
   - the account's user domain gains per-user agents (distnoted, lsd, trustd) through the
     helper's lookups, and they outlive the helper until the domain is booted out;
-  - `bootout` exits 0 whether it tore the domain down or the domain was absent (it creates it
-    and tears it down asynchronously);
+  - `bootout` exits 0 whether it tore the domain down or the domain was absent;
   - a second `bootout` while launchd is still tearing the domain down exits 124 ("Domain is
     tearing down"), and a helper started then fails in Virtualization.framework. The 0.5 s
     settle is a bound observed on macOS 26, not a signal from launchd.
@@ -149,8 +148,14 @@ The `sandbox` provider (macOS):
        unless a uid-U process or a request on U's behalf asks for it;
      - an XPC service runs as the requesting uid.
 
-     `kern.bootsessionuuid` is not yet established as a boot identity. All of these are
-     checked by the macOS system-mode qualification.
+     `kern.bootsessionuuid` is not yet established as a boot identity. The macOS
+     system-mode qualification observes these on the qualified macOS version; it does not
+     prove them. Also assumed, and failing closed if they change: launchctl's exit codes and
+     its exact "Domain is tearing down" message (anything else is a failed teardown), and
+     `proc_listpids` returning fewer entries than the buffer only when its list is complete
+     (libproc is not a documented, stable Apple API). The enumeration covers the real and
+     effective uid, not the saved uid: a process that only holds U as its saved uid (a
+     set-uid-U binary run by another account, or root) is not seen.
    - **Development (the process backend, and Firecracker without cgroups):** the recorded pid
      and start time, documented as weaker. System mode refuses this evidence.
    - **Durability:** the ledger relies on "what was acknowledged is durable" and on atomic

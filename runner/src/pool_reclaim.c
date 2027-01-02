@@ -169,7 +169,13 @@ static int bootout_once(int slot, const char *gen, uint32_t uid, const char *cal
     }
     esc[k] = 0;
     /* The audit (§12.2): every invocation, its argv, result and caller. */
+#ifdef HV_FAULT_HOOKS
+    /* The marker only in hooked builds: check_fault_hooks.sh refuses any
+     * runner that carries it, at every optimization level. */
     hv_log(hooked ? "pool teardown (fault hook)" : "pool teardown",
+#else
+    hv_log("pool teardown",
+#endif
            "\"slot\":%d,\"generation\":\"%s\",\"uid\":%u,\"argv\":[\"/bin/launchctl\",\"bootout\",\"%s\"],"
            "\"caller\":\"%s\",\"attempt\":%d,\"start\":%.3f,\"duration_s\":%.3f,\"ran\":%d,\"timed_out\":%s,"
            "\"status\":%d,\"exit\":%d,\"output\":\"%s\",\"result\":\"%s\"",

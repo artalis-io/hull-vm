@@ -60,7 +60,9 @@ typedef struct {
     int known;                  /* rec is the slot's record */
     int uncertain;              /* the last write's durability is unknown (§5): rec is the newer one */
     int quiet_owed;             /* in memory: a released slot found not quiet (§7 step 5) whose fence
-                                 * could not be recorded: not allocatable until checked quiet */
+                                 * could not be recorded: not allocatable. 1: the check was unknown
+                                 * (cleared by a quiet check); 2: a process was seen (cleared only
+                                 * by the recorded fence) */
     HvSlotRec rec;
     char why[160];              /* !known: why the generation is unknown */
 } HvLedgerSlot;

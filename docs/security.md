@@ -163,7 +163,7 @@ subtree, and no process has the slot's uid.
   4. then 0.5 s for launchd to drop the domain (production 0002a4c's settle, an observed bound)
      and a second complete, empty enumeration.
 
-  A process of U that remains is killed (its uid checked as it is killed), and steps 2-4 are
+  A process of U that remains is killed (each pid's uid is re-checked just before the signal; a pid reused in between is a residual race), and steps 2-4 are
   repeated, three rounds at most. Anything else (a live or ambiguous helper, a failed or
   unrecognized teardown, the deadline, an incomplete enumeration, a remaining process, an
   invalid uid) keeps the slot fenced. The release is durable (`releasing`, then `released`)
