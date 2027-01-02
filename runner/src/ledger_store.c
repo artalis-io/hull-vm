@@ -610,7 +610,7 @@ int hv_ledger_used(const HvLedger *L)
     int u = 0;
     for (int s = 0; s < L->m.slot_count; s++) {
         const HvLedgerSlot *e = &L->slot[s];
-        if (!e->known || e->uncertain || !hv_ledger_allocatable(e->rec.state)) u++;
+        if (!e->known || e->uncertain || e->quiet_owed || !hv_ledger_allocatable(e->rec.state)) u++;
     }
     return u;
 }
@@ -620,7 +620,7 @@ int hv_ledger_pick(const HvLedger *L)
     int lim = L->cfg_slots < L->m.slot_count ? L->cfg_slots : L->m.slot_count;
     for (int s = 0; s < lim; s++) {
         const HvLedgerSlot *e = &L->slot[s];
-        if (e->known && !e->uncertain && hv_ledger_allocatable(e->rec.state)) return s;
+        if (e->known && !e->uncertain && !e->quiet_owed && hv_ledger_allocatable(e->rec.state)) return s;
     }
     return -1;
 }

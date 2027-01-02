@@ -20,7 +20,10 @@
  *                            timeout (the wrapper's timeout) or real (run it);
  *                            past the list, real.
  *   snapshot UID S[,S...]    each enumeration of UID takes the next: a count
- *                            (>= 0), incomplete, or real; past the list, real.
+ *                            (>= 1: a process remains), incomplete, or real;
+ *                            past the list, real. No step can fake success: a
+ *                            teardown result or an empty enumeration comes
+ *                            only from the real call.
  * The position in each list restarts whenever the file changes (inode,
  * size or modification time). Every substituted result is logged by
  * pool_reclaim.c as "pool teardown (fault hook)".
@@ -78,9 +81,11 @@ static int parse_step(int kind, const char *t, int *v)
         return -1;
     }
     if (!strcmp(t, "incomplete")) return *v = -1, 0;
+    /* A count of at least 1 only: every hook makes the evidence worse, never
+     * better (0 would fake an empty enumeration). */
     char *end = NULL;
     long n = strtol(t, &end, 10);
-    if (!*t || *end || n < 0 || n > 1000) return -1;
+    if (!*t || *end || n < 1 || n > 1000) return -1;
     return *v = (int)n, 0;
 }
 

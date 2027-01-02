@@ -239,6 +239,7 @@ static void release(int s)
     char why[200];
     int rc = hv_ledger_commit(&G.L, s, HV_LT_RELEASED, &n, why, sizeof why);
     if (rc == -2) rc = hv_ledger_rewrite(&G.L, s, why, sizeof why);
+    if (rc == 0) G.L.slot[s].quiet_owed = 0;   /* released on this generation's evidence */
     if (rc != 0) {
         write_failures++;
         hv_log("slot ledger: release not durable; the slot stays unavailable", "\"slot\":%d", s);
@@ -430,18 +431,30 @@ static int orphans_left;
 
 /* §7 step 5 for one released slot: q is its quiet check (1 quiet, 0 a
  * process has its identity, -1 unknown). One that is not quiet is fenced
- * with a fresh generation (REFENCE) and settled on evidence. Under LL. */
+ * with a fresh generation (REFENCE) and settled on evidence. If that fence
+ * cannot be recorded, the slot is kept out of allocation in memory
+ * (quiet_owed) and the schedule checks it again. Under LL. */
 static void refence_unless_quiet(int s, int q)
 {
     HvLedgerSlot *x = &G.L.slot[s];
-    if (q == 1 || !x->known || x->rec.state != HV_LS_RELEASED) return;
+    if (!x->known || x->rec.state != HV_LS_RELEASED) return;
+    if (q == 1) {
+        x->quiet_owed = 0;
+        return;
+    }
     HvSlotRec n = x->rec;
     n.state = HV_LS_FENCED;
     char why[200];
     if (hv_ledger_commit(&G.L, s, HV_LT_REFENCE, &n, why, sizeof why) != -1) {
+        x->quiet_owed = 0;
         hv_log("slot ledger: a released slot is not quiet; fenced", "\"slot\":%d,\"check\":\"%s\"", s,
                q == 0 ? "process" : "unknown");
         settle(s, 0, HV_LF_RECOVERY);
+    } else {
+        x->quiet_owed = 1;
+        write_failures++;
+        hv_log("slot ledger: a released slot is not quiet and its fence cannot be recorded; it stays unavailable",
+               "\"slot\":%d,\"check\":\"%s\"", s, q == 0 ? "process" : "unknown");
     }
 }
 
@@ -540,7 +553,8 @@ static Sched *sched(int s)
 static int wants_probe(int s)
 {
     const HvLedgerSlot *x = &G.L.slot[s];
-    return x->known && (x->uncertain || x->rec.state == HV_LS_FENCED || x->rec.state == HV_LS_RELEASING);
+    return x->known && (x->uncertain || x->quiet_owed || x->rec.state == HV_LS_FENCED ||
+                        x->rec.state == HV_LS_RELEASING);
 }
 
 int hv_priv_ledger_due(uint64_t now_ms, HvProbe *out, int max)
@@ -561,13 +575,20 @@ int hv_priv_ledger_due(uint64_t now_ms, HvProbe *out, int max)
             (void)hv_ledger_rewrite(&G.L, s, NULL, 0);
             continue;
         }
-        if (x->rec.state == HV_LS_RELEASING) {
+        if (x->rec.state == HV_LS_RELEASING || x->quiet_owed) {
             /* The release completes (T7), then §7 step 5 as at startup: a
              * runner without the ledger may have used the slot since its
              * evidence held (a restart in between, the released write
-             * failing then). Both under LL: no admission between them. */
-            release(s);
-            refence_unless_quiet(s, slot_quiet(s));
+             * failing then). Both under LL: no admission between them. The
+             * quiet check runs only once the slot is released; a slot still
+             * failing is retried with the probes' backoff. */
+            if (x->rec.state == HV_LS_RELEASING) release(s);
+            if (x->rec.state == HV_LS_RELEASED) refence_unless_quiet(s, slot_quiet(s));
+            if (x->rec.state == HV_LS_RELEASING || x->quiet_owed) {
+                k->backoff_ms = k->backoff_ms ? k->backoff_ms * 2 : 1000;
+                if (k->backoff_ms > 30000) k->backoff_ms = 30000;
+                k->next_ms = now_ms + k->backoff_ms;
+            }
             continue;
         }
         /* At most one probe per (s, g) in flight; the result is applied only

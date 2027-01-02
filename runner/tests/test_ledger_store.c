@@ -199,6 +199,25 @@ static int cycle(HvLedger *L, int s)
 
 /* ── the marker state machine and migration ────────────────────────────── */
 
+/* A released slot whose §7 step 5 fence could not be recorded (quiet_owed)
+ * is never picked, and counts as used, until it is checked quiet. */
+UTEST(store, a_slot_owing_its_quiet_check_is_not_allocatable)
+{
+    mk();
+    HvLedger L;
+    ASSERT_EQ(0, open_l(&L, opts(2, 0)));
+    EXPECT_EQ(0, hv_ledger_pick(&L));
+    L.slot[0].quiet_owed = 1;
+    EXPECT_EQ(1, hv_ledger_used(&L));
+    EXPECT_EQ(1, hv_ledger_pick(&L));
+    L.slot[1].quiet_owed = 1;
+    EXPECT_EQ(2, hv_ledger_used(&L));
+    EXPECT_EQ(-1, hv_ledger_pick(&L));
+    L.slot[0].quiet_owed = 0;
+    EXPECT_EQ(0, hv_ledger_pick(&L));
+    hv_ledger_close(&L);
+}
+
 UTEST(store, fresh_host_initializes_released)
 {
     mk();
