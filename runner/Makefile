@@ -57,6 +57,16 @@ CFLAGS     := $(OPT) $(SANFLAGS) $(PREFIX_MAP) -std=c11 $(WARN) -D_GNU_SOURCE -D
               -Ithird_party/hull/mbedtls/include -Ithird_party/hull/mbedtls \
               -DMBEDTLS_CONFIG_FILE='"hull_config.h"'
 LDLIBS     := -lm -lpthread
+# macOS automatic pool release (src/pool_reclaim.c, slot-ledger proposal §12.3):
+# 0 (off) on main and in every ordinary release; 1 only for a qualification
+# candidate (the release workflow's candidate input). The runner reports it
+# (`hull-vm-runner build-config`); $(BUILD)/build-config records it, and a
+# change rebuilds what reads it.
+POOL_RECLAIM_AUTO ?= 0
+ifeq ($(filter 0 1,$(POOL_RECLAIM_AUTO)),)
+  $(error POOL_RECLAIM_AUTO is 0 or 1, not '$(POOL_RECLAIM_AUTO)')
+endif
+BUILD_CONFIG_LINE := pool_reclaim_auto=$(POOL_RECLAIM_AUTO)
 # A position-independent executable with full RELRO and immediate binding, a
 # non-executable stack and code in pages of its own, explicitly rather than by
 # the distribution's compiler defaults (packaging/release/check-hardening.sh).
@@ -132,8 +142,8 @@ $(BUILD)/hull-vm-runner: $(MAIN_OBJS) $(GLUE) $(LIBHULL) $(LIBKEEL)
 # root-owned control file (tests/pool_fault_control.c), for the macOS
 # system-mode qualification's fault cases (slot-ledger proposal §12.4). Never
 # installed by the bundle; tests/check_fault_hooks.sh refuses it.
-$(BUILD)/pool_reclaim_hooked.o: src/pool_reclaim.c src/hv.h | $(BUILD)
-	$(CC) $(CFLAGS) -DHV_FAULT_HOOKS -c -o $@ $<
+$(BUILD)/pool_reclaim_hooked.o: src/pool_reclaim.c src/hv.h $(BUILD)/build-config | $(BUILD)
+	$(CC) $(CFLAGS) -DHV_POOL_RECLAIM_AUTO=$(POOL_RECLAIM_AUTO) -DHV_FAULT_HOOKS -c -o $@ $<
 $(BUILD)/pool_fault_control.o: tests/pool_fault_control.c src/hv.h | $(BUILD)
 	$(CC) $(CFLAGS) -DHV_FAULT_HOOKS -c -o $@ $<
 HOOKED_OBJS := $(filter-out $(BUILD)/pool_reclaim.o,$(MAIN_OBJS)) $(BUILD)/pool_reclaim_hooked.o $(BUILD)/pool_fault_control.o
@@ -142,6 +152,14 @@ $(BUILD)/hull-vm-runner-hooked: $(HOOKED_OBJS) $(GLUE) $(LIBHULL) $(LIBKEEL)
 
 $(BUILD)/%.o: src/%.c src/hv.h | $(BUILD)
 	$(CC) $(CFLAGS) -c -o $@ $<
+
+# The build setting, in the one object that reads it.
+$(BUILD)/pool_reclaim.o: src/pool_reclaim.c src/hv.h $(BUILD)/build-config | $(BUILD)
+	$(CC) $(CFLAGS) -DHV_POOL_RECLAIM_AUTO=$(POOL_RECLAIM_AUTO) -c -o $@ $<
+# Rewritten only when the setting changes, so a change rebuilds what reads it.
+.PHONY: build-config-check
+$(BUILD)/build-config: build-config-check | $(BUILD)
+	@[ "$$(cat $@ 2>/dev/null)" = "$(BUILD_CONFIG_LINE)" ] || echo "$(BUILD_CONFIG_LINE)" > $@
 
 # Keel's mbedTLS adapter: libhull's TLS transport links against it.
 $(GLUE): $(KEEL)/integrations/tls/mbedtls/tls_mbedtls.c | $(BUILD)
@@ -173,8 +191,9 @@ $(LIBHULL):
 	  [ -n "$$want" ] && [ "$$want" = "$$got" ] || { echo "libhull-$(PLATFORM).a: checksum mismatch"; rm -f libhull-$(PLATFORM).a; exit 1; }
 
 # ── tests ──────────────────────────────────────────────────────────────────
-TESTS      := $(wildcard tests/test_*.c)
-TEST_BINS  := $(TESTS:tests/%.c=$(BUILD)/%)
+TESTS      := $(filter-out tests/test_pool_reclaim.c,$(wildcard tests/test_*.c))
+# The pool sequence in both settings of the build switch, whatever this build's.
+TEST_BINS  := $(TESTS:tests/%.c=$(BUILD)/%) $(BUILD)/test_pool_reclaim_auto0 $(BUILD)/test_pool_reclaim_auto1
 
 test: $(TEST_BINS) $(BUILD)/hull-vm-runner $(BUILD)/hull-vm-runner-hooked $(TEST_EXTRA)
 	@sh tests/check_priv_boundary.sh
@@ -197,9 +216,17 @@ LEDGER_HOOKED := $(BUILD)/ledger_io.o $(BUILD)/ledger_store.o
 $(BUILD)/test_ledger_store: tests/test_ledger_store.c src/ledger_store.c src/ledger_io.c src/ledger_store.h src/ledger_io.h $(LIB_OBJS) $(GLUE) $(LIBHULL) $(LIBKEEL)
 	$(CC) $(CFLAGS) -DHV_FAULT_HOOKS -Itests -Ithird_party/utest -o $@ tests/test_ledger_store.c src/ledger_store.c src/ledger_io.c $(filter-out $(LEDGER_HOOKED),$(LIB_OBJS)) $(LIBHULL) $(LIBKEEL) $(GLUE) $(LIBHULL) $(LDLIBS) $(SANFLAGS)
 
-# The macOS termination protocol's sequence, with the pool fault hooks.
-$(BUILD)/test_pool_reclaim: tests/test_pool_reclaim.c src/pool_reclaim.c $(LIB_OBJS) $(GLUE) $(LIBHULL) $(LIBKEEL)
-	$(CC) $(CFLAGS) -DHV_FAULT_HOOKS -Itests -Ithird_party/utest -o $@ tests/test_pool_reclaim.c src/pool_reclaim.c $(filter-out $(BUILD)/pool_reclaim.o,$(LIB_OBJS)) $(LIBHULL) $(LIBKEEL) $(GLUE) $(LIBHULL) $(LDLIBS) $(SANFLAGS)
+# The ledger's privileged orchestration (priv_ledger.c, included by the test)
+# with the store's write faults: the store from source with the hooks, the
+# rest from the runner's objects. It runs the runner binary as its parse worker.
+PRIV_LEDGER_HOOKED := $(BUILD)/priv_ledger.o $(BUILD)/ledger_io.o $(BUILD)/ledger_store.o
+$(BUILD)/test_priv_ledger: tests/test_priv_ledger.c src/priv_ledger.c src/ledger_store.c src/ledger_io.c src/ledger_store.h src/ledger_io.h $(LIB_OBJS) $(GLUE) $(LIBHULL) $(LIBKEEL) $(BUILD)/hull-vm-runner
+	$(CC) $(CFLAGS) -DHV_FAULT_HOOKS -DHV_TEST_BUILD='"$(BUILD)"' -Itests -Ithird_party/utest -o $@ tests/test_priv_ledger.c src/ledger_store.c src/ledger_io.c $(filter-out $(PRIV_LEDGER_HOOKED),$(LIB_OBJS)) $(LIBHULL) $(LIBKEEL) $(GLUE) $(LIBHULL) $(LDLIBS) $(SANFLAGS)
+
+# The macOS termination protocol's sequence, with the pool fault hooks, once
+# with automatic release off and once on.
+$(BUILD)/test_pool_reclaim_auto%: tests/test_pool_reclaim.c src/pool_reclaim.c $(LIB_OBJS) $(GLUE) $(LIBHULL) $(LIBKEEL)
+	$(CC) $(CFLAGS) -DHV_POOL_RECLAIM_AUTO=$* -DHV_FAULT_HOOKS -Itests -Ithird_party/utest -o $@ tests/test_pool_reclaim.c src/pool_reclaim.c $(filter-out $(BUILD)/pool_reclaim.o,$(LIB_OBJS)) $(LIBHULL) $(LIBKEEL) $(GLUE) $(LIBHULL) $(LDLIBS) $(SANFLAGS)
 
 $(BUILD)/test_%: tests/test_%.c $(LIB_OBJS) $(GLUE) $(LIBHULL) $(LIBKEEL)
 	$(CC) $(CFLAGS) -DHV_TEST_BUILD='"$(BUILD)"' -Itests -Ithird_party/utest -o $@ $< $(LIB_OBJS) $(LIBHULL) $(LIBKEEL) $(GLUE) $(LIBHULL) $(LDLIBS) $(SANFLAGS)

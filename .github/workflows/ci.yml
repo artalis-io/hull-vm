@@ -28,6 +28,20 @@ jobs:
         run: make -C runner test HULL=hull
       - name: runner end to end (test-only process backend)
         run: runner/tests/e2e_process.sh
+      # Automatic macOS pool release is off in this build (runner/Makefile
+      # POOL_RECLAIM_AUTO=0, as on main and in every release); the unit tests
+      # run the pool sequence in both settings. Here the candidate setting's
+      # whole runner: it reports 1, its tests and the end-to-end suite pass,
+      # and the default build reports 0 again after.
+      - name: the candidate build setting (POOL_RECLAIM_AUTO=1), then the default again
+        run: |
+          cfg() { for r in runner/build/*/hull-vm-runner; do "$r" build-config; done; }
+          [ "$(cfg)" = pool_reclaim_auto=0 ]
+          make -C runner -j4 HULL=hull POOL_RECLAIM_AUTO=1 test
+          [ "$(cfg)" = pool_reclaim_auto=1 ]
+          runner/tests/e2e_process.sh
+          make -C runner -j4 HULL=hull
+          [ "$(cfg)" = pool_reclaim_auto=0 ]
 
   sanitizers:
     strategy:

@@ -218,6 +218,23 @@ UTEST(store, a_slot_owing_its_quiet_check_is_not_allocatable)
     hv_ledger_close(&L);
 }
 
+/* An owed fence (L1) keeps even a released-looking slot out of allocation
+ * and in the count: the flag alone decides, whatever the record says. */
+UTEST(store, a_slot_owing_its_fence_is_not_allocatable)
+{
+    mk();
+    HvLedger L;
+    ASSERT_EQ(0, open_l(&L, opts(2, 0)));
+    L.slot[0].fence_owed = 1;
+    EXPECT_EQ(1, hv_ledger_used(&L));
+    EXPECT_EQ(1, hv_ledger_pick(&L));
+    L.slot[1].fence_owed = 1;
+    EXPECT_EQ(2, hv_ledger_used(&L));
+    EXPECT_EQ(-1, hv_ledger_pick(&L));
+    hv_ledger_close(&L);
+    rm();
+}
+
 UTEST(store, fresh_host_initializes_released)
 {
     mk();

@@ -63,6 +63,10 @@ typedef struct {
                                  * could not be recorded: not allocatable. 1: the check was unknown
                                  * (cleared by a quiet check); 2: a process was seen (cleared only
                                  * by the recorded fence) */
+    int fence_owed;             /* in memory: a reserved or launched slot no holder will settle again
+                                 * whose fence (T5/T8) could not be recorded: 1 + its HvLedgerFence.
+                                 * Not allocatable; retried by the schedule; bound to owed_gen */
+    char owed_gen[HV_LEDGER_GEN_LEN + 1];
     HvSlotRec rec;
     char why[160];              /* !known: why the generation is unknown */
 } HvLedgerSlot;

@@ -5,11 +5,22 @@
 # (docs/runbook.md "Release"). A manual run builds the same files as workflow
 # artifacts, versioned X.Y.Z-dev.<sha>; so does a pull request that changes
 # the release machinery, packaging or the images (without the attestation).
+#
+# Automatic macOS pool release (runner/Makefile POOL_RECLAIM_AUTO) is off in
+# every build, except a manual run that sets candidate_pool_reclaim_auto for a
+# qualification candidate: refused on a tag and on main, and recorded in
+# BUILD-CONFIG, which SHA256SUMS lists and the attestation covers. A draft
+# release refuses any build with it on (Mark's M3 decision, 2027-01-02).
 name: release
 on:
   push:
     tags: ['v*']
   workflow_dispatch:
+    inputs:
+      candidate_pool_reclaim_auto:
+        description: "Qualification candidate only: build with automatic macOS pool release (never main, never a tag)"
+        type: boolean
+        default: false
   # A change to the release machinery or the images builds every bundle (no release).
   pull_request:
     paths:
@@ -24,6 +35,7 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       version: ${{ steps.v.outputs.version }}
+      pool_reclaim_auto: ${{ steps.b.outputs.pool_reclaim_auto }}
     steps:
       - uses: actions/checkout@v4
       - id: v
@@ -39,6 +51,18 @@ jobs:
             v=$src-dev.${GITHUB_SHA::7}
           fi
           echo "version=$v" >> "$GITHUB_OUTPUT"
+      - id: b
+        name: build configuration (automatic pool release only for a candidate)
+        env:
+          WANT: ${{ github.event_name == 'workflow_dispatch' && inputs.candidate_pool_reclaim_auto == true }}
+        run: |
+          pra=0
+          if [ "$WANT" = true ]; then
+            [ "$GITHUB_REF_TYPE" = branch ] || { echo "automatic pool release: not on a tag"; exit 1; }
+            [ "$GITHUB_REF_NAME" != main ] || { echo "automatic pool release: not on main"; exit 1; }
+            pra=1
+          fi
+          echo "pool_reclaim_auto=$pra" | tee -a "$GITHUB_OUTPUT"
 
   linux:
     needs: version
@@ -57,15 +81,29 @@ jobs:
       - name: image build tools
         run: sudo apt-get install -y --no-install-recommends zstd e2fsprogs binutils
       - name: runner and CLI (the locked toolchain, in the pinned base image)
+        env:
+          POOL_RECLAIM_AUTO: ${{ needs.version.outputs.pool_reclaim_auto }}
         run: packaging/release/build-linux.sh "$HOME/.local/bin/hull" && cli/hull-vm --version
       - name: guest images (checked against the qualified digests when bundled)
         run: umask 022 && guest/images/build-images.sh "$RUNNER_TEMP/images"
       - name: bundle
+        env:
+          POOL_RECLAIM_AUTO: ${{ needs.version.outputs.pool_reclaim_auto }}
         run: packaging/release/bundle.sh linux-${{ matrix.arch }} "${{ needs.version.outputs.version }}" dist "$RUNNER_TEMP/images"
+      - name: the bundled runner's build configuration
+        run: |
+          mkdir -p cfg
+          runner/build/linux-${{ matrix.arch }}/hull-vm-runner build-config > "cfg/linux-${{ matrix.arch }}"
+          cat "cfg/linux-${{ matrix.arch }}"
       - uses: actions/upload-artifact@v4
         with:
           name: bundle-linux-${{ matrix.arch }}
           path: dist/*.tar.gz
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: buildcfg-linux-${{ matrix.arch }}
+          path: cfg/*
           if-no-files-found: error
       - if: matrix.arch == 'aarch64'
         uses: actions/upload-artifact@v4
@@ -94,6 +132,8 @@ jobs:
           xcodebuild -version | grep -qx "Xcode $want" || { xcodebuild -version; echo "not Xcode $want"; exit 1; }
           packaging/release/check-macos-toolchain.sh
       - name: runner, VMM helper, sandbox wrapper, CLI (the pinned toolchain)
+        env:
+          POOL_RECLAIM_AUTO: ${{ needs.version.outputs.pool_reclaim_auto }}
         run: packaging/release/build-macos.sh "$HOME/.local/bin/hull" && cli/hull-vm --version
       - name: e2fsprogs
         run: packaging/macos/build-e2fsprogs.sh "$RUNNER_TEMP/e2fs"
@@ -103,6 +143,8 @@ jobs:
           name: images-arm64
           path: ${{ runner.temp }}/images
       - name: bundle (hull is the pinned hull-darwin-arm64, checked by digest)
+        env:
+          POOL_RECLAIM_AUTO: ${{ needs.version.outputs.pool_reclaim_auto }}
         run: packaging/release/bundle.sh darwin-arm64 "${{ needs.version.outputs.version }}" dist "$RUNNER_TEMP/images" "$RUNNER_TEMP/e2fs" "$HOME/.local/bin/hull"
       - uses: actions/upload-artifact@v4
         with:
@@ -122,10 +164,20 @@ jobs:
           fi
           tar -xzOf "dist/hull-vm-$V-darwin-arm64.tar.gz" "hull-vm-$V-darwin-arm64/bin/hull-vm-runner" > "$RUNNER_TEMP/bundled-runner"
           sh runner/tests/check_fault_hooks.sh "$RUNNER_TEMP/bundled-runner"
+          chmod 0755 "$RUNNER_TEMP/bundled-runner"
+          mkdir -p cfg
+          "$RUNNER_TEMP/bundled-runner" build-config > cfg/darwin-arm64
+          "testonly/hull-vm-runner-hooked-$V-darwin-arm64" build-config > cfg/darwin-arm64-hooked
+          cat cfg/*
       - uses: actions/upload-artifact@v4
         with:
           name: testonly-darwin-arm64
           path: testonly/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: buildcfg-darwin-arm64
+          path: cfg/*
           if-no-files-found: error
 
   publish:
@@ -142,6 +194,33 @@ jobs:
           pattern: bundle-*
           path: dist
           merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: buildcfg-*
+          path: cfg
+          merge-multiple: true
+      - name: BUILD-CONFIG (every binary's own report, checked against the request)
+        env:
+          V: ${{ needs.version.outputs.version }}
+          PRA: ${{ needs.version.outputs.pool_reclaim_auto }}
+        run: |
+          case "$PRA" in 0|1) ;; *) echo "bad setting '$PRA'"; exit 1 ;; esac
+          if [ "$GITHUB_REF_TYPE" = tag ] || [ "$GITHUB_REF_NAME" = main ]; then
+            [ "$PRA" = 0 ] || { echo "automatic pool release on $GITHUB_REF_NAME"; exit 1; }
+          fi
+          {
+            echo "version=$V"
+            echo "commit=$GITHUB_SHA"
+            echo "ref=$GITHUB_REF"
+            echo "event=$GITHUB_EVENT_NAME"
+            echo "pool_reclaim_auto=$PRA"
+            for p in linux-x86_64 linux-aarch64 darwin-arm64 darwin-arm64-hooked; do
+              r=$(cat "cfg/$p" 2>/dev/null) || { echo "no build configuration from $p" >&2; exit 1; }
+              [ "$r" = "pool_reclaim_auto=$PRA" ] || { echo "$p reports '$r', not pool_reclaim_auto=$PRA" >&2; exit 1; }
+              echo "$p: $r"
+            done
+          } > dist/BUILD-CONFIG
+          cat dist/BUILD-CONFIG
       - name: install.sh and SHA256SUMS
         env:
           V: ${{ needs.version.outputs.version }}
@@ -156,7 +235,7 @@ jobs:
           sed "${args[@]}" ../packaging/release/install.sh > install.sh
           ! grep -n '@[A-Za-z0-9_-]*@' install.sh || { echo "unfilled placeholder"; exit 1; }
           bash -n install.sh
-          sha256sum -- *.tar.gz install.sh > SHA256SUMS
+          sha256sum -- *.tar.gz install.sh BUILD-CONFIG > SHA256SUMS
           cat SHA256SUMS
       - if: github.event_name != 'pull_request'
         uses: actions/attest-build-provenance@v2
@@ -164,6 +243,7 @@ jobs:
           subject-path: |
             dist/*.tar.gz
             dist/install.sh
+            dist/BUILD-CONFIG
       - uses: actions/download-artifact@v4
         with:
           name: testonly-darwin-arm64
@@ -189,6 +269,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          grep -qx 'pool_reclaim_auto=0' dist/BUILD-CONFIG || { echo "a release never has automatic pool release"; exit 1; }
           gh release create "$GITHUB_REF_NAME" --draft --verify-tag --title "Hull-VM $GITHUB_REF_NAME" \
             --notes "Draft: published after the install path is qualified on these files. See CHANGELOG.md." \
             dist/*

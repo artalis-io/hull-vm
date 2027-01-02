@@ -12,7 +12,9 @@
  *   1. the helper of this generation terminated (its recorded identity gone);
  *   2. `launchctl bootout user/U` torn down (exit 0, the domain absent
  *      included), retried only for launchd's transient "tearing down" result,
- *      every 100 ms up to a 2 s monotonic deadline;
+ *      every 100 ms, within a hard 2 s monotonic budget for the whole
+ *      teardown (each run bounded by what is left of it; Mark's L6
+ *      decision, 2027-01-02);
  *   3. a complete process enumeration with no process of U;
  *   4. 0.5 s for launchd to drop the domain, then a second complete, empty
  *      enumeration (the final observation).
@@ -24,8 +26,13 @@
  * the helper's lookups started, and the empty enumerations (3, 4) are the
  * final observation. This evidence is protocol-backed, resting on launchd's and
  * the kernel's process accounting (§12.1), not kernel-enforced containment.
- * The switch is a reviewed code change (HV_POOL_RECLAIM_AUTO below), not a
- * configuration setting; at 0 the scheduler and startup observe only.
+ * The switch is a build setting, never a configuration key: off (0) by
+ * default, on main and in every ordinary release; on (1) only in a
+ * qualification candidate built with POOL_RECLAIM_AUTO=1 (runner/Makefile;
+ * the release workflow's candidate input, Mark's M3 decision of
+ * 2027-01-02). At 0 the scheduler and startup observe only. The runner
+ * reports it (`hull-vm-runner build-config`, the startup log), and the
+ * release records it in BUILD-CONFIG, under the artifacts' attestation.
  *
  * SPDX-License-Identifier: AGPL-3.0-or-later
  */
@@ -47,9 +54,14 @@
 #include <libproc.h>
 #endif
 
-#define HV_POOL_RECLAIM_AUTO 1   /* §12.3: accepted for candidate qualification (2027-01-02) */
+#ifndef HV_POOL_RECLAIM_AUTO
+#define HV_POOL_RECLAIM_AUTO 0     /* off unless the build says otherwise (runner/Makefile) */
+#endif
+#if HV_POOL_RECLAIM_AUTO != 0 && HV_POOL_RECLAIM_AUTO != 1
+#error "HV_POOL_RECLAIM_AUTO is 0 or 1"
+#endif
 #define BOOTOUT_RETRY_MS 100       /* the interval between "tearing down" retries */
-#define BOOTOUT_DEADLINE_MS 2000   /* no retry starts past this, from the first attempt */
+#define BOOTOUT_BUDGET_MS 2000     /* the whole teardown, from its first attempt (monotonic) */
 /* After a teardown, launchd drops the domain asynchronously, and a helper
  * started meanwhile fails in Virtualization.framework ("Domain is tearing
  * down"). Production 0002a4c waits this long after a bootout before the uid
@@ -64,18 +76,23 @@
  *   hv_pool_fault_launchctl replaces one `launchctl bootout` run: it returns
  *     1 with *status (a wait status), *timed_out and *out (its output) set,
  *     or 0 to run the real command. attempt counts from 1 within one
- *     teardown. The classification, the retry and the audit stay real.
+ *     teardown; budget_ms is the bound the run was given (what is left of
+ *     the teardown's budget). The classification, the retry, the budget and
+ *     the audit stay real.
  *   hv_pool_fault_account: 0 accepts a uid as a pool account without the
  *     account checks (unit tests have no pool accounts), -2 keeps them.
  *   hv_pool_fault_snapshot returns the snapshot's count (>= 0), -1 for an
  *     incomplete enumeration, or -2 for the real call. */
-int (*hv_pool_fault_launchctl)(uint32_t uid, int attempt, int *status, int *timed_out, const char **out);
+int (*hv_pool_fault_launchctl)(uint32_t uid, int attempt, int budget_ms, int *status, int *timed_out,
+                               const char **out);
 int (*hv_pool_fault_account)(uid_t u);
 int (*hv_pool_fault_snapshot)(uid_t u);
 #endif
 #define POOL_PREFIX "_hullvm"
 
 /* ── U: only from configuration and the record (§12.2) ──────────────────── */
+
+static int pool_account_checks(uid_t u, const struct passwd *pw, char *why, size_t n);
 
 /* §12.2's account checks, whatever the range: uid u is a dedicated pool
  * account (nonzero, _hullvm*, shell /usr/bin/false, primary gid = uid), not
@@ -86,25 +103,49 @@ static int pool_account_ok(uid_t u, char *why, size_t n)
     if (hv_pool_fault_account && u != 0 && hv_pool_fault_account(u) == 0) return 0;
 #endif
     if (u == 0) return snprintf(why, n, "uid 0 is not a pool account"), -1;
-    struct passwd *pw = getpwuid(u);
-    if (!pw) return snprintf(why, n, "uid %u has no account", (unsigned)u), -1;
-    if (strncmp(pw->pw_name, POOL_PREFIX, strlen(POOL_PREFIX)) || strcmp(pw->pw_shell, "/usr/bin/false") ||
-        pw->pw_gid != (gid_t)u)
+    /* On any thread (the scheduler's probes run on workers, beside launches
+     * that look the same accounts up): the reentrant lookups, into storage
+     * this call owns and frees on every path. */
+    HvPw a = {0};
+    int lr = hv_getpwuid(u, &a);
+    if (lr != 0)
+        return snprintf(why, n, lr > 0 ? "uid %u has no account" : "uid %u: the account lookup failed",
+                        (unsigned)u), -1;
+    int rc = pool_account_checks(u, &a.pw, why, n);
+    hv_pw_free(&a);
+    return rc;
+}
+
+static int pool_account_checks(uid_t u, const struct passwd *pw, char *why, size_t n)
+{
+    if (!pw->pw_name || !pw->pw_shell || strncmp(pw->pw_name, POOL_PREFIX, strlen(POOL_PREFIX)) ||
+        strcmp(pw->pw_shell, "/usr/bin/false") || pw->pw_gid != (gid_t)u)
         return snprintf(why, n, "uid %u is not a " POOL_PREFIX "* pool account", (unsigned)u), -1;
-    /* Not an interactive user: no staff or admin membership, not the console. */
+    /* Not an interactive user: no staff or admin membership, not the console.
+     * getgrouplist fills the caller's array (bounded: more than 64 groups
+     * fails, and fails closed). A group that does not exist cannot be a
+     * membership; a group lookup that fails refuses. */
 #ifdef __APPLE__
     int groups[64], ng = 64;                 /* macOS declares int */
-    if (getgrouplist(pw->pw_name, (int)pw->pw_gid, groups, &ng) < 0)
+    if (getgrouplist(pw->pw_name, (int)pw->pw_gid, groups, &ng) < 0 || ng < 0 || ng > 64)
 #else
     gid_t groups[64];
     int ng = 64;
-    if (getgrouplist(pw->pw_name, pw->pw_gid, groups, &ng) < 0)
+    if (getgrouplist(pw->pw_name, pw->pw_gid, groups, &ng) < 0 || ng < 0 || ng > 64)
 #endif
         return snprintf(why, n, "uid %u: cannot list its groups", (unsigned)u), -1;
-    struct group *staff = getgrnam("staff"), *admin = getgrnam("admin");
-    for (int i = 0; i < ng; i++)
-        if ((staff && (gid_t)groups[i] == staff->gr_gid) || (admin && (gid_t)groups[i] == admin->gr_gid))
-            return snprintf(why, n, "uid %u is a member of staff or admin", (unsigned)u), -1;
+    static const char *const interactive[] = {"staff", "admin"};
+    for (int k = 0; k < 2; k++) {
+        HvGr g = {0};
+        int gr = hv_getgrnam(interactive[k], &g);
+        if (gr < 0) return snprintf(why, n, "uid %u: the %s group lookup failed", (unsigned)u, interactive[k]), -1;
+        if (gr > 0) continue;
+        gid_t gid = g.gr.gr_gid;
+        hv_gr_free(&g);
+        for (int i = 0; i < ng; i++)
+            if ((gid_t)groups[i] == gid)
+                return snprintf(why, n, "uid %u is a member of %s", (unsigned)u, interactive[k]), -1;
+    }
     struct stat st;
     if (stat("/dev/console", &st) == 0 && st.st_uid == u)
         return snprintf(why, n, "uid %u is the console user", (unsigned)u), -1;
@@ -133,9 +174,15 @@ static void sleep_ms(unsigned ms)
 
 void hv_pool_settle(void) { sleep_ms(DOMAIN_SETTLE_MS); }
 
-/* One `launchctl bootout user/U`, classified and audited (§12.2). */
-static int bootout_once(int slot, const char *gen, uint32_t uid, const char *caller, int attempt, int timeout_s)
+/* One `launchctl bootout user/U` bounded by deadline (hv_now_ms), classified
+ * and audited (§12.2). Past it the run is killed (its process group,
+ * SIGKILL) and reaped by hv_run: the wrapper's timeout (status -1,
+ * timed_out), never launchctl's exit status. */
+static int bootout_once(int slot, const char *gen, uint32_t uid, const char *caller, int attempt,
+                        uint64_t deadline)
 {
+    uint64_t now0 = hv_now_ms();
+    int budget_ms = deadline > now0 ? (int)(deadline - now0) : 0;
     char dom[32];
     snprintf(dom, sizeof dom, "user/%u", (unsigned)uid);
     int st = 0, timed_out = 0, ran = 0;
@@ -145,7 +192,7 @@ static int bootout_once(int slot, const char *gen, uint32_t uid, const char *cal
     int hooked = 0;
 #ifdef HV_FAULT_HOOKS
     const char *fo = NULL;
-    if (hv_pool_fault_launchctl && hv_pool_fault_launchctl(uid, attempt, &st, &timed_out, &fo) == 1) {
+    if (hv_pool_fault_launchctl && hv_pool_fault_launchctl(uid, attempt, budget_ms, &st, &timed_out, &fo) == 1) {
         hooked = ran = 1;
         out = hv_strdup(fo ? fo : "");
         on = out ? strlen(out) : 0;
@@ -154,7 +201,7 @@ static int bootout_once(int slot, const char *gen, uint32_t uid, const char *cal
     if (!hooked) {
         const char *argv[] = {"/bin/launchctl", "bootout", dom, NULL};
         const char *envp[] = {"PATH=/usr/bin:/bin", NULL};
-        HvSpawn sp = {.argv = argv, .envp = envp, .cwd = "/", .timeout_s = timeout_s, .out_max = 4096,
+        HvSpawn sp = {.argv = argv, .envp = envp, .cwd = "/", .deadline_ms = deadline, .out_max = 4096,
                       .stdout_fd = -1};
         ran = hv_run(&sp, &st, &out, &on) == 0;
         /* hv_run reports its own bound as status -1, never a wait status. */
@@ -177,9 +224,11 @@ static int bootout_once(int slot, const char *gen, uint32_t uid, const char *cal
     hv_log("pool teardown",
 #endif
            "\"slot\":%d,\"generation\":\"%s\",\"uid\":%u,\"argv\":[\"/bin/launchctl\",\"bootout\",\"%s\"],"
-           "\"caller\":\"%s\",\"attempt\":%d,\"start\":%.3f,\"duration_s\":%.3f,\"ran\":%d,\"timed_out\":%s,"
+           "\"caller\":\"%s\",\"attempt\":%d,\"budget_ms\":%d,\"start\":%.3f,\"duration_s\":%.3f,\"ran\":%d,"
+           "\"timed_out\":%s,"
            "\"status\":%d,\"exit\":%d,\"output\":\"%s\",\"result\":\"%s\"",
-           slot, gen, (unsigned)uid, dom, caller, attempt, t0, hv_wall() - t0, ran, timed_out ? "true" : "false",
+           slot, gen, (unsigned)uid, dom, caller, attempt, budget_ms, t0, hv_wall() - t0, ran,
+           timed_out ? "true" : "false",
            st, ran && !timed_out && (st & 0x7f) == 0 ? (st >> 8) & 0xff : -1, esc, BOOTOUT_NAME[cls]);
     free(out);
     return cls;
@@ -193,38 +242,31 @@ int hv_pool_bootout(const HvConfig *c, int slot, const char *gen, uint32_t rec_u
                gen, caller, why);
         return HV_BOOTOUT_FAILED;
     }
-    /* Retry only launchd's "tearing down", every BOOTOUT_RETRY_MS, starting
-     * none past the deadline (the monotonic clock, from the first attempt).
-     * A retry's own bound is what is left of the deadline, at least 1 s. */
-    uint64_t t0 = hv_now_ms(), deadline = t0 + BOOTOUT_DEADLINE_MS;
-    int cls = HV_BOOTOUT_FAILED;
-    for (int attempt = 1;; attempt++) {
-        int timeout_s = 10;
-        if (attempt > 1) {
-            uint64_t now = hv_now_ms();
-            uint64_t left = deadline > now ? deadline - now : 0;
-            timeout_s = (int)((left + 999) / 1000);
-            if (timeout_s < 1) timeout_s = 1;
-        }
-        cls = bootout_once(slot, gen, rec_uid, caller, attempt, timeout_s);
-        if (cls != HV_BOOTOUT_TEARING_DOWN) break;
-        if (hv_now_ms() + BOOTOUT_RETRY_MS > deadline) {
-            hv_log("pool teardown: still tearing down at the deadline",
-                   "\"slot\":%d,\"generation\":\"%s\",\"uid\":%u,\"caller\":\"%s\",\"attempts\":%d,\"elapsed_ms\":%llu",
-                   slot, gen, (unsigned)rec_uid, caller, attempt, (unsigned long long)(hv_now_ms() - t0));
-            cls = HV_BOOTOUT_FAILED;
-            break;
-        }
-        sleep_ms(BOOTOUT_RETRY_MS);
-        if (hv_now_ms() > deadline) {          /* the sleep overshot: no retry starts past it */
-            hv_log("pool teardown: still tearing down at the deadline",
-                   "\"slot\":%d,\"generation\":\"%s\",\"uid\":%u,\"caller\":\"%s\",\"attempts\":%d,\"elapsed_ms\":%llu",
-                   slot, gen, (unsigned)rec_uid, caller, attempt, (unsigned long long)(hv_now_ms() - t0));
-            cls = HV_BOOTOUT_FAILED;
-            break;
-        }
+    /* A hard budget for the whole teardown (monotonic, from the first
+     * attempt): each run gets only what is left of it, each retry interval
+     * is clamped to it, and no run starts once it is spent. Only launchd's
+     * "tearing down" is retried. What the budget cannot bound is a run's
+     * kill and reap past it (hv_run: SIGKILL, then waitpid) and the
+     * scheduler's latency; the audit records each run's duration. */
+    uint64_t t0 = hv_now_ms(), deadline = t0 + BOOTOUT_BUDGET_MS;
+    int cls = HV_BOOTOUT_FAILED, attempt = 0;
+    for (;;) {
+        uint64_t now = hv_now_ms();
+        if (now >= deadline) break;
+        attempt++;
+        cls = bootout_once(slot, gen, rec_uid, caller, attempt, deadline);
+        if (cls != HV_BOOTOUT_TEARING_DOWN) return cls;
+        now = hv_now_ms();
+        if (now >= deadline) break;
+        uint64_t left = deadline - now;
+        sleep_ms(left < BOOTOUT_RETRY_MS ? (unsigned)left : BOOTOUT_RETRY_MS);
     }
-    return cls;
+    hv_log("pool teardown: the budget is spent",
+           "\"slot\":%d,\"generation\":\"%s\",\"uid\":%u,\"caller\":\"%s\",\"attempts\":%d,\"last\":\"%s\","
+           "\"budget_ms\":%d,\"elapsed_ms\":%llu",
+           slot, gen, (unsigned)rec_uid, caller, attempt, attempt ? BOOTOUT_NAME[cls] : "none", BOOTOUT_BUDGET_MS,
+           (unsigned long long)(hv_now_ms() - t0));
+    return HV_BOOTOUT_FAILED;
 }
 
 /* ── a complete snapshot of uid U's processes (§12.3 step 3) ────────────── */
@@ -324,7 +366,15 @@ int hv_pool_reclaim_decide(const HvConfig *c, const HvSlotRec *r, const char *ca
     }
     if (!act) {
         /* Observe only: no teardown, no kill. The domain is not torn down, so
-         * "gone" is never reached here. */
+         * "gone" is never reached here. The record's uid is checked first, as
+         * the acting path's teardown does. */
+        char why[200] = "";
+        if (hv_pool_uid_ok(c, r->slot, r->uid, why, sizeof why) != 0) {
+            step = "domain";
+            detail = "the record's uid is not a pool account of this slot";
+            decision = HV_EV_UNKNOWN;
+            goto report;
+        }
         step = "snapshot";
         if (hv_pool_snapshot((uid_t)r->uid, seen, (int)(sizeof seen / sizeof seen[0]), &nseen) != 0) {
             detail = "the process enumeration was incomplete";
@@ -392,6 +442,8 @@ report:;
     return decision;
 }
 
+int hv_pool_reclaim_auto(void) { return HV_POOL_RECLAIM_AUTO; }
+
 int hv_pool_reclaim(const HvConfig *c, const HvSlotRec *r, const char *caller)
 {
 #if HV_POOL_RECLAIM_AUTO
@@ -411,37 +463,65 @@ int hv_pool_reclaim(const HvConfig *c, const HvSlotRec *r, const char *caller)
 int hv_pool_orphans(const HvConfig *c)
 {
 #ifdef __APPLE__
-    int left = 0;
+    /* getpwent is not reentrant, and a lookup inside its iteration may
+     * disturb it: the candidate accounts (name and uid, copied) are
+     * collected first, the iteration closed, and only then checked.
+     * Startup only, before serving. More candidates than the table holds
+     * count as unresolved (fail closed). */
+    enum { MAXC = 256 };
+    struct { char name[64]; uid_t uid; } cand[MAXC];
+    int nc = 0, left = 0;
     setpwent();
-    struct passwd *pw;
-    while ((pw = getpwent())) {
-        if (strncmp(pw->pw_name, POOL_PREFIX, strlen(POOL_PREFIX))) continue;
-        long u = (long)pw->pw_uid;
+    struct passwd *e;
+    while ((e = getpwent())) {
+        if (!e->pw_name || strncmp(e->pw_name, POOL_PREFIX, strlen(POOL_PREFIX))) continue;
+        long u = (long)e->pw_uid;
         if (u >= c->vm.sandbox_uid_base && u < (long)c->vm.sandbox_uid_base + c->vm.sandbox_uid_count) continue;
+        if (nc == MAXC || strlen(e->pw_name) >= sizeof cand[0].name) {
+            left++;
+            continue;
+        }
+        /* The name is only logged: escaped here (the log's JSON). */
+        size_t k = 0;
+        for (const char *q = e->pw_name; *q && k + 1 < sizeof cand[nc].name; q++, k++) {
+            char ch = *q;
+            cand[nc].name[k] = (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') ||
+                                       ch == '_' || ch == '-' || ch == '.'
+                                   ? ch
+                                   : '?';
+        }
+        cand[nc].name[k] = 0;
+        cand[nc++].uid = e->pw_uid;
+    }
+    endpwent();
+    for (int ci = 0; ci < nc; ci++) {
+        const char *pname = cand[ci].name;
+        uid_t puid = cand[ci].uid;
+        long u = (long)puid;
         /* Only a dedicated pool account's processes are ever killed: an
          * account named like one that fails §12.2's checks is left alone and
          * refuses service instead. */
         char why[160];
-        if (pool_account_ok(pw->pw_uid, why, sizeof why) != 0) {
+        if (pool_account_ok(puid, why, sizeof why) != 0) {
             hv_log("slot ledger: an account outside the range is named like a pool account but is not one",
-                   "\"account\":\"%s\",\"uid\":%ld,\"why\":\"%s\"", pw->pw_name, u, why);
+                   "\"account\":\"%s\",\"uid\":%ld,\"why\":\"%s\"", pname, u, why);
             left++;
             continue;
         }
         int n = 0;
-        if (hv_pool_snapshot(pw->pw_uid, NULL, 0, &n) != 0) {
+        if (hv_pool_snapshot(puid, NULL, 0, &n) != 0) {
             left++;
             continue;
         }
         if (n == 0) continue;
-        kill_uid(pw->pw_uid);
+        kill_uid(puid);
         usleep(200000);
-        if (hv_pool_snapshot(pw->pw_uid, NULL, 0, &n) != 0 || n != 0) left++;
+        if (hv_pool_snapshot(puid, NULL, 0, &n) != 0 || n != 0) left++;
         hv_log(n ? "slot ledger: a process on a pool account outside the range cannot be ended"
                  : "slot ledger: a process on a pool account outside the range was ended",
-               "\"account\":\"%s\",\"uid\":%ld", pw->pw_name, u);
+               "\"account\":\"%s\",\"uid\":%ld", pname, u);
     }
-    endpwent();
+    if (left) hv_log("slot ledger: pool accounts outside the range unresolved", "\"count\":%d", left);
     return left;
 #else
     (void)c;

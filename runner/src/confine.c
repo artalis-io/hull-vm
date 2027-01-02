@@ -193,15 +193,26 @@ static const HvConfiner JAILER = {
  * knows), so an accountless uid cannot be used. */
 #define SB_PREFIX "_hullvm"
 
+/* On launch workers, concurrently with the ledger's probes: the reentrant
+ * lookup, into storage this call owns. */
 static int sb_pool_account(uid_t uid, char *why, size_t n)
 {
-    struct passwd *pw = getpwuid(uid);
-    if (!pw) return snprintf(why, n, "uid %u has no account (the installer creates the pool)", uid), -1;
-    if (strncmp(pw->pw_name, SB_PREFIX, strlen(SB_PREFIX)) != 0 || strcmp(pw->pw_shell, "/usr/bin/false") ||
-        pw->pw_gid != (gid_t)uid || uid == 0)
-        return snprintf(why, n, "uid %u is %s (shell %s, gid %u): not a " SB_PREFIX "* pool account",
-                        uid, pw->pw_name, pw->pw_shell, (unsigned)pw->pw_gid), -1;
-    return 0;
+    HvPw a = {0};
+    int lr = hv_getpwuid(uid, &a);
+    if (lr != 0)
+        return snprintf(why, n, lr > 0 ? "uid %u has no account (the installer creates the pool)"
+                                       : "uid %u: the account lookup failed", uid), -1;
+    const struct passwd *pw = &a.pw;
+    int rc = 0;
+    if (!pw->pw_name || !pw->pw_shell || strncmp(pw->pw_name, SB_PREFIX, strlen(SB_PREFIX)) != 0 ||
+        strcmp(pw->pw_shell, "/usr/bin/false") || pw->pw_gid != (gid_t)uid || uid == 0)
+    {
+        snprintf(why, n, "uid %u is %s (shell %s, gid %u): not a " SB_PREFIX "* pool account", uid,
+                 pw->pw_name ? pw->pw_name : "?", pw->pw_shell ? pw->pw_shell : "?", (unsigned)pw->pw_gid);
+        rc = -1;
+    }
+    hv_pw_free(&a);
+    return rc;
 }
 
 /* Number of processes running as uid, or -1. */

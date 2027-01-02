@@ -125,23 +125,30 @@ subtree, and no process has the slot's uid.
     not be the console user. Any check failing means no command runs and the slot stays fenced.
   - No API field, guest output or package field can name a uid or a launchd domain.
   - The command is `/bin/launchctl` by absolute path, with a fixed argv, a fixed environment and
-    no shell. Each run has its own bound (10 s; a retry gets what is left of the deadline, at
-    least 1 s), and its output is captured (bounded). The wrapper's timeout is recorded as a
-    timeout, never read as an exit status.
+    no shell. The whole teardown has a hard 2 s budget on the monotonic clock, from its first
+    attempt (Mark's L6 decision, 2027-01-02). Each run is bounded by what is left of it: past
+    that, the runner kills the run's process group (SIGKILL) and reaps it. This is the
+    wrapper's timeout, recorded as a timeout and never read as launchctl's exit status. Output
+    is captured (bounded).
   - Each run is classified (§12.2, pinned by the macOS window 1 on 26.6.2):
     - `torn_down`: exit 0. This includes a domain that was already absent: launchctl reports
       both the same way, so no separate "absent" result exists.
     - `tearing_down`: exit 124 with exactly `Boot-out failed: 124: Domain is tearing down`. This
       happens when launchd is still tearing the domain down from an earlier or concurrent
-      bootout. It is transient: it is retried every 100 ms, and no retry starts after 2 s from
-      the first attempt (monotonic clock). If it is still the result at the deadline, the
-      teardown failed.
+      bootout. It is transient: it is retried every 100 ms, the interval clamped to what is
+      left of the budget. No run starts once the budget is spent, and a teardown still "tearing
+      down" then has failed ("pool teardown: the budget is spent" in the log).
     - `failed`: anything else (not run, a timeout, a signal, any other exit or output).
   - Only `torn_down` lets reclamation continue.
   - No earlier teardown is ever reused as evidence: a process may have run since. A bootout
     that follows another at once meets "tearing down" and is retried (above).
   - Every invocation is audited in the event log: slot, generation, U, argv, attempt, start,
-    duration, timed out, status, exit code, output, classification and caller.
+    budget, duration, timed out, status, exit code, output, classification and caller.
+  - What the budget does not bound: the kill and reap of a run that outlasts it (SIGKILL,
+    then `waitpid`, normally milliseconds; a process in an uninterruptible kernel wait can
+    delay its reap), and the host's scheduling latency. The audit records each run's real
+    duration, so any overrun is visible. An overrun never counts as success: only a run that
+    exited 0 before its bound is `torn_down`.
 - **What the teardown does and does not do** (observed in window 1, not an Apple guarantee):
   - Virtualization.framework's VM service runs in launchd's process-scoped domain of the helper
     (`pid/<helper>`), not in `user/U`. It ended with its helper in every observed case.
@@ -152,11 +159,26 @@ subtree, and no process has the slot's uid.
     with no process of U is the final observation. The teardown provides no containment and
     no termination guarantee. macOS evidence is protocol-backed (the helper's recorded identity,
     launchd, the kernel's process accounting). It is weaker than Linux's cgroup-backed evidence.
-- **Automatic release** (`HV_POOL_RECLAIM_AUTO 1`): enabled for candidate qualification (Mark,
-  2027-01-02, accepting the window 1 evidence). Production keeps the qualified 0002a4c until this
-  is qualified and approved. Switching it is a reviewed code change, not a setting. The re-probe
-  schedule, the startup pass and an operator's `ledger release` all run the same steps and need
-  the same evidence before a slot is released (`--host-quiescent` does them for every pool uid):
+- **Automatic release** is a build setting (`runner/Makefile` `POOL_RECLAIM_AUTO`), never a
+  configuration key (Mark's M3 decision, 2027-01-02):
+  - Off (0) by default: on main, in every ordinary release and in every pull-request build. With
+    it off, the scheduler and the startup pass observe only, and nothing is released
+    automatically.
+  - On (1) only in a qualification candidate: a manual release run with
+    `candidate_pool_reclaim_auto`. The workflow refuses that input on a tag and on main.
+  - The release records the setting in `BUILD-CONFIG`: the request, and each platform's runner
+    reporting its own setting (`hull-vm-runner build-config`). `SHA256SUMS` lists that file and
+    the provenance attestation covers it. `bundle.sh` refuses a runner whose setting differs
+    from the request, and refuses the setting on in a non-dev version. A draft release refuses
+    any build with it on.
+  - The runner logs the setting at startup (`serving`) and reports it in health
+    (`ledger.pool_reclaim_auto`).
+  - Production keeps the qualified 0002a4c. Automatic release in production needs Mark's
+    separate approval after window 2.
+
+  With it on, the re-probe schedule, the startup pass and an operator's `ledger release` all
+  run the same steps and need the same evidence before a slot is released (`--host-quiescent`
+  does them for every pool uid):
   1. the helper of the slot's generation terminated (its recorded identity gone);
   2. the pool domain torn down (above);
   3. a complete enumeration with no process of U;
@@ -165,7 +187,7 @@ subtree, and no process has the slot's uid.
 
   A process of U that remains is killed (each pid's uid is re-checked just before the signal; a pid reused in between is a residual race), and steps 2-4 are
   repeated, three rounds at most. Anything else (a live or ambiguous helper, a failed or
-  unrecognized teardown, the deadline, an incomplete enumeration, a remaining process, an
+  unrecognized teardown, the spent budget, an incomplete enumeration, a remaining process, an
   invalid uid) keeps the slot fenced. The release is durable (`releasing`, then `released`)
   before the slot can be admitted again. There is no force option, and no override for
   uncertain evidence.

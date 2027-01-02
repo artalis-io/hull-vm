@@ -384,6 +384,12 @@ against `max_runs`, and probed again with backoff (1 s, doubling, a 30 s cap).
 **Watch it:** `GET /v1/health` includes `ledger`:
 - every fenced slot, with its state, generation (or why the generation is unknown), age,
   attempts, next attempt and last result;
+- `fence_owed`: a slot left reserved or launched because its fence could not be written.
+  It stays unavailable and counts as used, and the schedule retries the fence with the same
+  backoff. Once the fence is written, the slot is probed like any fenced one. A restart
+  settles the durable record again. Persistent `write_failures` mean the state volume needs
+  attention;
+- `pool_reclaim_auto` (macOS): whether this build releases pool slots automatically;
 - probes in flight, `stale_results` and `write_failures`;
 - `orphans_unresolved` and `draining`.
 

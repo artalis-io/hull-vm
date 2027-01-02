@@ -305,6 +305,47 @@ static void settle_ev(int s, int exit_seen, HvLedgerFence reason, int have_ev, i
     release(s);
 }
 
+/* A slot left reserved or launched with no holder to settle it again: its
+ * fence (T8, T5) or its releasing write could not be recorded. The fence
+ * is owed (L1, 2027-01-02): bound to this generation, the slot stays
+ * unavailable and counted as used, health shows it, and the schedule
+ * retries the fence with the probes' backoff. A write failure never frees
+ * the slot; a restart settles the durable record afresh (§7 step 4).
+ * Under LL. */
+static void owe_fence(int s, HvLedgerFence reason)
+{
+    HvLedgerSlot *x = &G.L.slot[s];
+    if (!x->known || (x->rec.state != HV_LS_RESERVED && x->rec.state != HV_LS_LAUNCHED)) return;
+    x->fence_owed = 1 + (int)reason;
+    memcpy(x->owed_gen, x->rec.generation, sizeof x->owed_gen);
+    hv_log("slot ledger: the slot's fence cannot be recorded; it is owed and the slot stays unavailable",
+           "\"slot\":%d,\"generation\":\"%s\",\"state\":\"%s\"", s, x->rec.generation,
+           hv_ledger_state_name(x->rec.state));
+}
+
+/* The schedule's retry of an owed fence. Under LL. 1 while still owed. */
+static int retry_owed_fence(int s)
+{
+    HvLedgerSlot *x = &G.L.slot[s];
+    if (!x->fence_owed) return 0;
+    if (!x->known || strcmp(x->owed_gen, x->rec.generation) ||
+        (x->rec.state != HV_LS_RESERVED && x->rec.state != HV_LS_LAUNCHED)) {
+        /* Another generation, or the record moved on: this obligation's
+         * retry result would be stale. Discarded; whatever the slot now is
+         * decides (it is never allocatable on this path). */
+        stale_results++;
+        hv_log("slot ledger: an owed fence for another generation is discarded",
+               "\"slot\":%d,\"owed\":\"%s\"", s, x->owed_gen);
+        x->fence_owed = 0;
+        return 0;
+    }
+    if (fence(s, (HvLedgerFence)(x->fence_owed - 1)) != 0) return 1;
+    x->fence_owed = 0;
+    hv_log("slot ledger: the owed fence is recorded", "\"slot\":%d,\"generation\":\"%s\"", s,
+           x->rec.generation);
+    return 0;
+}
+
 /* ── the core's calls ───────────────────────────────────────────────────── */
 
 static int hold_ok(const HvSlotHold *h)
@@ -355,6 +396,7 @@ int hv_priv_slot_reserve(int kind, const char *id, HvSlotHold *h, HvErr *e)
         HvSlotRec a = G.L.slot[s].rec;
         a.state = HV_LS_RELEASING;
         if (hv_ledger_commit(&G.L, s, HV_LT_ABANDON, &a, why, sizeof why) != -1) release(s);
+        else owe_fence(s, HV_LF_TEARDOWN);       /* reserved with no holder: fenced by the schedule */
     }
     pthread_mutex_unlock(&LL);
     if (rc != 0) {
@@ -394,7 +436,10 @@ int hv_priv_slot_launched(const HvSlotHold *h, pid_t pid, HvErr *e)
 void hv_priv_slot_end(HvSlotHold *h, int exit_seen)
 {
     pthread_mutex_lock(&LL);
-    if (hold_ok(h)) settle(h->slot, exit_seen, HV_LF_TEARDOWN);
+    if (hold_ok(h)) {
+        settle(h->slot, exit_seen, HV_LF_TEARDOWN);
+        owe_fence(h->slot, HV_LF_TEARDOWN);      /* only if a write failed: still reserved or launched */
+    }
     h->slot = -1;
     h->gen[0] = 0;
     pthread_mutex_unlock(&LL);
@@ -495,7 +540,10 @@ int hv_priv_ledger_reconcile(void)
     orphans_left = G.open && G.be->orphans ? G.be->orphans(G.c, named, NULL) : 0;
     int fenced = 0;
     for (int s = 0; G.open && s < G.L.m.slot_count; s++)
-        if (G.L.slot[s].known && G.L.slot[s].rec.state != HV_LS_RELEASED) settle(s, 0, HV_LF_RECOVERY);
+        if (G.L.slot[s].known && G.L.slot[s].rec.state != HV_LS_RELEASED) {
+            settle(s, 0, HV_LF_RECOVERY);
+            owe_fence(s, HV_LF_RECOVERY);        /* only if a write failed */
+        }
     /* Step 5 from one process-table snapshot, taken after step 4: a scan per
      * slot made the start O(slots x processes) (seconds before serving on a
      * busy host). Nothing runs as a slot identity in between that a later
@@ -508,7 +556,7 @@ int hv_priv_ledger_reconcile(void)
         if (x->known && x->rec.state == HV_LS_RELEASED && s < nq)
             refence_unless_quiet(s, qs ? qs[s] : -1);   /* no memory for the snapshot: unknown, fenced */
         if (x->known && x->uncertain) (void)hv_ledger_rewrite(&G.L, s, NULL, 0);
-        fenced += !x->known || !hv_ledger_allocatable(x->rec.state) || x->uncertain;
+        fenced += !x->known || !hv_ledger_allocatable(x->rec.state) || x->uncertain || x->fence_owed;
     }
     free(qs);
     may_block = 0;
@@ -558,7 +606,7 @@ static Sched *sched(int s)
 static int wants_probe(int s)
 {
     const HvLedgerSlot *x = &G.L.slot[s];
-    return x->known && (x->uncertain || x->quiet_owed || x->rec.state == HV_LS_FENCED ||
+    return x->known && (x->uncertain || x->quiet_owed || x->fence_owed || x->rec.state == HV_LS_FENCED ||
                         x->rec.state == HV_LS_RELEASING);
 }
 
@@ -578,6 +626,19 @@ int hv_priv_ledger_due(uint64_t now_ms, HvProbe *out, int max)
         /* Writes only: no evidence needed, done here on the loop. */
         if (x->uncertain) {
             (void)hv_ledger_rewrite(&G.L, s, NULL, 0);
+            continue;
+        }
+        if (x->fence_owed) {
+            /* The owed fence first (no probe until it is durable); the
+             * probes' backoff while it keeps failing. */
+            if (retry_owed_fence(s)) {
+                k->backoff_ms = k->backoff_ms ? k->backoff_ms * 2 : 1000;
+                if (k->backoff_ms > 30000) k->backoff_ms = 30000;
+                k->next_ms = now_ms + k->backoff_ms;
+            } else {
+                k->backoff_ms = 0;
+                k->next_ms = now_ms;             /* fenced now: probed from the next round */
+            }
             continue;
         }
         if (x->rec.state == HV_LS_RELEASING || x->quiet_owed) {
@@ -687,6 +748,7 @@ void hv_priv_ledger_health(ShJsonWriter *w, uint64_t now_ms)
         } else {
             sh_json_write_kv_string(w, "generation", x->rec.generation);
             sh_json_write_kv_bool(w, "uncertain", x->uncertain);
+            sh_json_write_kv_bool(w, "fence_owed", x->fence_owed != 0);
         }
         if (k) {
             sh_json_write_kv_int(w, "age_s", k->since_ms ? (int64_t)((now_ms - k->since_ms) / 1000) : 0);
@@ -703,6 +765,7 @@ void hv_priv_ledger_health(ShJsonWriter *w, uint64_t now_ms)
     sh_json_write_kv_int(w, "write_failures", (int64_t)write_failures);
     sh_json_write_kv_bool(w, "orphans_unresolved", orphans_left != 0);
     sh_json_write_kv_bool(w, "draining", draining);
+    sh_json_write_kv_bool(w, "pool_reclaim_auto", hv_pool_reclaim_auto());
     sh_json_write_object_end(w);
     pthread_mutex_unlock(&LL);
 }

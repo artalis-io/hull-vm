@@ -517,14 +517,18 @@ int hv_config_preflight(HvConfig *c, HvErr *e)
         return -1;
     }
     if (c->system) {
-        struct passwd *pw = getpwnam(c->helper_user);
-        if (!pw || pw->pw_uid == 0) {
-            hv_err_set(e, HV_DEPENDENCY, "helper_user", "helper_user %s must exist and not be root",
+        HvPw a = {0};
+        int lr = hv_getpwnam(c->helper_user, &a);
+        if (lr != 0 || a.pw.pw_uid == 0) {
+            if (lr == 0) hv_pw_free(&a);
+            hv_err_set(e, HV_DEPENDENCY, "helper_user", lr < 0 ? "helper_user %s: the account lookup failed"
+                                                             : "helper_user %s must exist and not be root",
                        c->helper_user);
             return -1;
         }
-        c->helper_uid = pw->pw_uid;
-        c->helper_gid = pw->pw_gid;
+        c->helper_uid = a.pw.pw_uid;
+        c->helper_gid = a.pw.pw_gid;
+        hv_pw_free(&a);
     } else {
         c->helper_uid = getuid();
         c->helper_gid = getgid();

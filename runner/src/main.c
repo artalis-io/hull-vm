@@ -184,10 +184,10 @@ int main(int argc, char **argv)
             largv = argv + i + 1;
             break;
         } else if (!strcmp(argv[i], "serve") || !strcmp(argv[i], "check-config") ||
-                   !strcmp(argv[i], "version")) {
+                   !strcmp(argv[i], "version") || !strcmp(argv[i], "build-config")) {
             cmd = argv[i];
         } else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
-            printf("usage: hull-vm-runner [--config PATH] [serve | check-config | version | ledger ...]\n");
+            printf("usage: hull-vm-runner [--config PATH] [serve | check-config | version | build-config | ledger ...]\n");
             return 0;
         } else {
             fprintf(stderr, "hull-vm-runner: unknown argument %s\n", argv[i]);
@@ -196,6 +196,12 @@ int main(int argc, char **argv)
     }
     if (!strcmp(cmd, "version")) {
         printf("hull-vm-runner %s\n", HV_VERSION);
+        return 0;
+    }
+    if (!strcmp(cmd, "build-config")) {
+        /* The build's settings that change behaviour (recorded in the
+         * release's BUILD-CONFIG and checked against it). */
+        printf("pool_reclaim_auto=%d\n", hv_pool_reclaim_auto());
         return 0;
     }
     static HvConfig cfg;
@@ -371,9 +377,9 @@ int main(int argc, char **argv)
         hv_log("TEST HOOK: run guests get two drives labelled data and must refuse to boot "
                "(qualification only)", "\"label\":\"data\"");
     hv_log("serving", "\"socket\":\"%s\",\"mode\":\"%s\",\"backend\":\"%s\",\"isolation\":\"%s\","
-                      "\"hypervisor\":\"%s\",\"version\":\"%s\"",
+                      "\"hypervisor\":\"%s\",\"version\":\"%s\",\"pool_reclaim_auto\":%d",
            act > 0 ? "(socket activation)" : cfg.socket, cfg.system ? "system" : "dev", be->name,
-           cfg.vm.isolation, cfg.hypervisor, HV_VERSION);
+           cfg.vm.isolation, cfg.hypervisor, HV_VERSION, hv_pool_reclaim_auto());
     int run_rc = kl_http_server_run(&srv);
     if (run_rc != 0) {
         hv_log("the server stopped with an error", "\"error\":\"%s\"", kl_strerror(srv.last_error));

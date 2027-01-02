@@ -838,6 +838,56 @@ uint64_t hv_proc_starttime(pid_t pid)
 }
 
 
+/* ── account lookups on any thread ──────────────────────────────────────── */
+
+/* One _r lookup into o's own buffer, grown on ERANGE. by: 0 uid, 1 user name,
+ * 2 group name. */
+static int lookup(int by, uid_t uid, const char *name, void *rec, char **bufp, size_t *capp)
+{
+    size_t cap = *capp ? *capp : 1024;
+    *bufp = NULL;
+    for (;;) {
+        char *b = malloc(cap);
+        if (!b) {
+            errno = ENOMEM;
+            return -1;
+        }
+        void *res = NULL;
+        int rc;
+        if (by == 0) rc = getpwuid_r(uid, rec, b, cap, (struct passwd **)&res);
+        else if (by == 1) rc = getpwnam_r(name, rec, b, cap, (struct passwd **)&res);
+        else rc = getgrnam_r(name, rec, b, cap, (struct group **)&res);
+        if (rc == 0 && res) {
+            *bufp = b;
+            *capp = cap;
+            return 0;
+        }
+        free(b);
+        /* No entry: rc 0 with no result (POSIX), or one of the codes some
+         * libcs return for "not found". */
+        if (rc == 0 || rc == ENOENT || rc == ESRCH || rc == EBADF || rc == EPERM) return 1;
+        if (rc != ERANGE || cap >= HV_LOOKUP_MAX) {
+            errno = rc;
+            return -1;
+        }
+        cap *= 2;
+    }
+}
+
+int hv_getpwuid(uid_t uid, HvPw *o) { return lookup(0, uid, NULL, &o->pw, &o->buf, &o->cap); }
+int hv_getpwnam(const char *name, HvPw *o) { return lookup(1, 0, name, &o->pw, &o->buf, &o->cap); }
+int hv_getgrnam(const char *name, HvGr *o) { return lookup(2, 0, name, &o->gr, &o->buf, &o->cap); }
+void hv_pw_free(HvPw *o)
+{
+    free(o->buf);
+    o->buf = NULL;
+}
+void hv_gr_free(HvGr *o)
+{
+    free(o->buf);
+    o->buf = NULL;
+}
+
 int hv_reap_bounded(pid_t pid, int group, int *status, uint64_t deadline_ms)
 {
     for (;;) {
@@ -896,7 +946,8 @@ int hv_run(const HvSpawn *s, int *status_out, char **out, size_t *out_len)
     }
     close(pfd[1]);
     HvBuf b = {0};
-    uint64_t deadline = hv_now_ms() + (uint64_t)(s->timeout_s > 0 ? s->timeout_s : 60) * 1000u;
+    uint64_t deadline = s->deadline_ms > 0 ? s->deadline_ms
+                                           : hv_now_ms() + (uint64_t)(s->timeout_s > 0 ? s->timeout_s : 60) * 1000u;
     int timed_out = 0;
     char tmp[8192];
     for (;;) {

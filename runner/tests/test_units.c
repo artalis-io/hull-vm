@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -1792,6 +1793,80 @@ UTEST(image_pin, match_mismatch_replace_and_rewrite)
     ASSERT_STREQ(want, got);
     hv_image_pin_free(p);
     hv_rmtree(dir);
+}
+
+/* ── account lookups on any thread (L7, 2027-01-02) ─────────────────────── */
+
+UTEST(lookup, grows_from_a_tiny_buffer_and_owns_its_storage)
+{
+    HvPw a = {.cap = 8};                 /* forces ERANGE and growth */
+    ASSERT_EQ(0, hv_getpwuid(getuid(), &a));
+    EXPECT_EQ(getuid(), a.pw.pw_uid);
+    EXPECT_GT(a.cap, (size_t)8);
+    EXPECT_TRUE(a.pw.pw_name >= a.buf && a.pw.pw_name < a.buf + a.cap);   /* in the call's own buffer */
+    char name[256];
+    snprintf(name, sizeof name, "%s", a.pw.pw_name);
+    hv_pw_free(&a);
+    EXPECT_TRUE(a.buf == NULL);
+    HvPw b = {0};
+    ASSERT_EQ(0, hv_getpwnam(name, &b));
+    EXPECT_EQ(getuid(), b.pw.pw_uid);
+    hv_pw_free(&b);
+}
+
+UTEST(lookup, no_such_entry_is_one_not_an_error)
+{
+    HvPw a = {0};
+    EXPECT_EQ(1, hv_getpwuid((uid_t)2147480001u, &a));
+    EXPECT_TRUE(a.buf == NULL);
+    EXPECT_EQ(1, hv_getpwnam("hv-no-such-user-xq7", &a));
+    HvGr g = {0};
+    EXPECT_EQ(1, hv_getgrnam("hv-no-such-group-xq7", &g));
+    EXPECT_TRUE(g.buf == NULL);
+#ifdef __APPLE__
+    const char *known = "wheel";
+#else
+    const char *known = "root";
+#endif
+    HvGr k = {.cap = 4};
+    ASSERT_EQ(0, hv_getgrnam(known, &k));
+    EXPECT_EQ((gid_t)0, k.gr.gr_gid);
+    hv_gr_free(&k);
+}
+
+static char lk_name[256];
+static int lk_bad;
+static void *lk_thread(void *arg)
+{
+    (void)arg;
+#ifdef __APPLE__
+    const char *known = "wheel";
+#else
+    const char *known = "root";
+#endif
+    for (int i = 0; i < 400; i++) {
+        HvPw a = {.cap = (size_t)(i % 3 ? 0 : 16)};
+        if (hv_getpwuid(getuid(), &a) != 0 || strcmp(a.pw.pw_name, lk_name)) __atomic_add_fetch(&lk_bad, 1, __ATOMIC_RELAXED);
+        HvGr g = {0};
+        if (hv_getgrnam(known, &g) != 0 || g.gr.gr_gid != 0) __atomic_add_fetch(&lk_bad, 1, __ATOMIC_RELAXED);
+        HvPw n = {0};
+        if (hv_getpwuid((uid_t)2147480001u, &n) != 1) __atomic_add_fetch(&lk_bad, 1, __ATOMIC_RELAXED);
+        if (a.buf) hv_pw_free(&a);
+        if (g.buf) hv_gr_free(&g);
+    }
+    return NULL;
+}
+
+UTEST(lookup, concurrent_lookups_each_keep_their_own_record)
+{
+    HvPw a = {0};
+    ASSERT_EQ(0, hv_getpwuid(getuid(), &a));
+    snprintf(lk_name, sizeof lk_name, "%s", a.pw.pw_name);
+    hv_pw_free(&a);
+    pthread_t t[8];
+    for (int i = 0; i < 8; i++) ASSERT_EQ(0, pthread_create(&t[i], NULL, lk_thread, NULL));
+    for (int i = 0; i < 8; i++) pthread_join(t[i], NULL);
+    EXPECT_EQ(0, lk_bad);
 }
 
 UTEST_MAIN();

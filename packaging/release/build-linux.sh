@@ -21,6 +21,11 @@ HULLB=${1:?usage: build-linux.sh HULL_BIN}
 here=$(cd "$(dirname "$0")" && pwd -P)
 repo=$(cd "$here/../.." && pwd -P)
 die() { echo "build-linux: $*" >&2; exit 10; }
+
+# The build setting (runner/Makefile POOL_RECLAIM_AUTO): 0 unless a
+# qualification candidate asks for 1; the runner must report what was asked.
+PRA=${POOL_RECLAIM_AUTO:-0}
+case "$PRA" in 0|1) ;; *) die "POOL_RECLAIM_AUTO is 0 or 1, not '$PRA'" ;; esac
 # shellcheck source=guest/images/deps.lock
 . "$repo/guest/images/deps.lock"
 case "$(uname -s)-$(uname -m)" in
@@ -36,7 +41,7 @@ make -C "$repo/runner" deps HULL="$HULLB"
 tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
 "$repo/guest/images/fetch-toolchain.sh" "$tmp/tool"
 
-docker run --rm --network=none -e U="$(id -u)" -e G="$(id -g)" \
+docker run --rm --network=none -e U="$(id -u)" -e G="$(id -g)" -e PRA="$PRA" \
     -v "$repo:/src" -v "$tmp/tool:/tool:ro" -v "$HULLB:/usr/local/bin/hull:ro" \
     "$BASE_IMAGE" bash -euc '
   dpkg -i /tool/*.deb >/dev/null
@@ -44,9 +49,12 @@ docker run --rm --network=none -e U="$(id -u)" -e G="$(id -g)" \
     cd /src
     cc --version | head -1; ld --version | head -1
     make -s -C runner clean && make -s -C runner/vendor/keel clean
-    make -s -C runner -j\$(nproc) HULL=hull
-    make -s -C runner test HULL=hull | grep -E \"PASSED|FAILED\"
+    make -s -C runner -j\$(nproc) HULL=hull POOL_RECLAIM_AUTO=\$PRA
+    make -s -C runner test HULL=hull POOL_RECLAIM_AUTO=\$PRA | grep -E \"PASSED|FAILED\"
     cd cli && hull build -o hull-vm . >/dev/null"'
 # What built them, for bundle.sh: the digest of the locked toolchain rows.
 grep '^tool' "$repo/guest/images/$LOCK" | sha256sum | cut -d' ' -f1 > "$repo/runner/build/$PLAT/toolchain"
+[ "$("$repo/runner/build/$PLAT/hull-vm-runner" build-config)" = "pool_reclaim_auto=$PRA" ] ||
+    die "hull-vm-runner reports '$("$repo/runner/build/$PLAT/hull-vm-runner" build-config)', not pool_reclaim_auto=$PRA"
+echo "build config: pool_reclaim_auto=$PRA"
 ( cd "$repo" && sha256sum "runner/build/$PLAT/hull-vm-runner" cli/hull-vm )

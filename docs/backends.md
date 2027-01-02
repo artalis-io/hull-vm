@@ -55,8 +55,9 @@ The `sandbox` provider (macOS):
   root at `<vm.sandbox.base>/<run>` (owned by the account, mode 0700), and its vsock relay
   sockets: the helper's own, and the runner's listeners for ports 1080 (a run's egress), 1101
   and 1102 (a job's stdout and stderr). Nothing else: no network, no other files.
-- **Reuse:** the slot ledger releases a pool account only on the ordered evidence in
-  `docs/security.md` ("Automatic release"): the helper gone, `launchctl bootout user/U` torn down,
+- **Reuse:** automatic release is a build setting, off by default and on only in a qualification
+  candidate (`docs/security.md`, "Automatic release"). With it on, the slot ledger releases a
+  pool account only on the ordered evidence there: the helper gone, `launchctl bootout user/U` torn down,
   a complete empty enumeration, 0.5 s for launchd to drop the domain, and a second empty
   enumeration. Placement then fails closed if anything still runs as the account. Observed on
   macOS 26.6.2 (window 1), not guaranteed by Apple:

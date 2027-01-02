@@ -19,6 +19,8 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>
+#include <grp.h>
+#include <pwd.h>
 
 #include <keel/keel.h>
 #include "ledger.h"
@@ -137,6 +139,7 @@ typedef struct {
     const char *cwd;
     uid_t uid; gid_t gid; int drop;     /* drop to uid/gid (no supplementary groups) */
     int timeout_s;
+    uint64_t deadline_ms;               /* > 0: an absolute bound (hv_now_ms), in place of timeout_s */
     size_t out_max;                     /* combined stdout+stderr capture */
     int stdout_fd;                      /* >= 0: stdout goes here, not captured */
     uint64_t fsize_max;                 /* > 0: RLIMIT_FSIZE for the child (SIGXFSZ ends it) */
@@ -148,6 +151,21 @@ int hv_run(const HvSpawn *s, int *status_out, char **out, size_t *out_len);  /* 
  * uid can stop itself, so a plain waitpid could block forever. Returns 1 if it
  * had to kill, 0 if the child exited by itself, -1 on error. */
 int hv_reap_bounded(pid_t pid, int group, int *status, uint64_t deadline_ms);
+
+/* Account lookups that are safe on any thread (getpwuid_r, getpwnam_r,
+ * getgrnam_r): the record and its strings live in storage this call owns
+ * (buf), valid until hv_pw_free / hv_gr_free. The buffer starts at cap
+ * bytes (0: 1024) and doubles on ERANGE up to HV_LOOKUP_MAX. Returns 0
+ * found, 1 no such entry, -1 the lookup failed (errno; ERANGE past the
+ * bound): callers fail closed on both 1 and -1, and say which. */
+#define HV_LOOKUP_MAX (1u << 20)
+typedef struct { struct passwd pw; char *buf; size_t cap; } HvPw;
+typedef struct { struct group gr; char *buf; size_t cap; } HvGr;
+int  hv_getpwuid(uid_t uid, HvPw *o);
+int  hv_getpwnam(const char *name, HvPw *o);
+int  hv_getgrnam(const char *name, HvGr *o);
+void hv_pw_free(HvPw *o);
+void hv_gr_free(HvGr *o);
 /* Process identity (host plumbing): a value that differs between two
  * processes that had the same pid. 0 if the process does not exist. Linux:
  * /proc/<pid>/stat start time; macOS: sysctl KERN_PROC start time. */
@@ -624,15 +642,20 @@ int  hv_cgroup_evidence(const HvConfig *c, const HvSlotRec *r);
 int  hv_cgroup_orphans(const HvConfig *c, int (*named)(void *ctx, const char *name), void *ctx);
 
 /* pool_reclaim.c: the macOS termination protocol (slot-ledger proposal §12.2,
- * §12.3). Automatic release is on (HV_POOL_RECLAIM_AUTO): every caller runs
- * the same steps and needs the same evidence. */
+ * §12.3). Automatic release is a build setting (HV_POOL_RECLAIM_AUTO, off by
+ * default; on only in a qualification candidate): on, every caller runs the
+ * same steps and needs the same evidence. */
+int hv_pool_reclaim_auto(void);   /* the build's setting: 0 or 1 */
 /* U from configuration and the record only, every check of §12.2: 0 or -1 (why). */
 int hv_pool_uid_ok(const HvConfig *c, int slot, uint32_t rec_uid, char *why, size_t n);
 /* `launchctl bootout user/U` for slot and generation: U validated, each run
- * bounded, classified and audited (the event log). launchd's transient
- * "tearing down" is retried every 100 ms, none started past 2 s from the
- * first attempt (monotonic). HV_BOOTOUT_TORN_DOWN (exit 0, the domain absent
- * included) or HV_BOOTOUT_FAILED (anything else, the deadline included). */
+ * classified and audited (the event log). The whole teardown has a hard 2 s
+ * monotonic budget from its first attempt: each run may use only what is
+ * left of it (past that the run is killed and reaped: the wrapper's timeout,
+ * never an exit status), each retry interval is clamped to it, and no run
+ * starts once it is spent. Only launchd's transient "tearing down" is
+ * retried, every 100 ms. HV_BOOTOUT_TORN_DOWN (exit 0, the domain absent
+ * included) or HV_BOOTOUT_FAILED (anything else, the budget spent included). */
 int hv_pool_bootout(const HvConfig *c, int slot, const char *gen, uint32_t rec_uid, const char *caller);
 /* A complete snapshot of the processes whose effective or real uid is u
  * (proc_listpids by uid and by ruid, each retried until a call returns fewer

@@ -52,7 +52,8 @@
 #define HV_FAULT_POOL_FILE "/var/lib/hull-vm/fault-pool"
 #endif
 
-extern int (*hv_pool_fault_launchctl)(uint32_t uid, int attempt, int *status, int *timed_out, const char **out);
+extern int (*hv_pool_fault_launchctl)(uint32_t uid, int attempt, int budget_ms, int *status, int *timed_out,
+                                      const char **out);
 extern int (*hv_pool_fault_snapshot)(uid_t u);
 
 #define MAX_RULES 16
@@ -153,9 +154,10 @@ static int next_step(int kind, uint32_t uid, int *v)
     return hit;
 }
 
-static int f_launchctl(uint32_t uid, int attempt, int *status, int *timed_out, const char **out)
+static int f_launchctl(uint32_t uid, int attempt, int budget_ms, int *status, int *timed_out, const char **out)
 {
     (void)attempt;
+    (void)budget_ms;
     int v;
     if (!next_step(K_LAUNCHCTL, uid, &v) || v == 0) return 0;
     *timed_out = 0;
