@@ -938,11 +938,12 @@ Only `torn_down` lets reclamation continue. Every run is audited, with its attem
   - The settle adds to the steps; it replaces none of them. So the rule that elapsed time never
     stands in for a step still holds.
   - The settle is a bound observed on macOS 26, not a signal from launchd.
-- **Within one operator command** (one process, the runner stopped), a teardown that succeeded
-  is recorded with its uid, slot, generation and the command's operation id. §10's quiet-host
-  check reuses exactly that teardown instead of booting the same domain out again at once, and
-  still takes its enumeration. Nothing is reused across commands, generations or uids, and the
-  runner's own probes record nothing.
+- **No teardown is reused as evidence**, not even within one operator command: a process may
+  have run, and been killed, since. With automatic release, §10's quiet-host check is reached
+  only when the sequencer's own evidence did not hold, so its own teardown is not redundant. A
+  teardown right after another meets "tearing down" and is retried (above), which removes the
+  3bf4335 refusal. §10's quiet-host check takes the same final observations as the sequencer:
+  every pool uid torn down, complete empty enumerations, the settle, and a second enumeration.
 
 **Release:**
 - Report-only is superseded for the qualification candidate: every caller acts. That is the
