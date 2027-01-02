@@ -1,0 +1,131 @@
+{
+  "cbmc": {
+    "harness": "harness.c",
+    "sources": {},
+    "flags": [
+      "--bounds-check",
+      "--pointer-check",
+      "--pointer-overflow-check",
+      "--unsigned-overflow-check",
+      "--signed-overflow-check",
+      "--pointer-primitive-check",
+      "--memory-leak-check",
+      "--unwinding-assertions",
+      "--no-standard-checks",
+      "--drop-unused-functions",
+      "--sat-solver",
+      "cadical"
+    ],
+    "checks": [
+      {
+        "function": "check_quota_bounds",
+        "length": 1,
+        "unwind": 2
+      },
+      {
+        "function": "check_done_cleaned",
+        "length": 1,
+        "unwind": 2
+      },
+      {
+        "function": "check_reconcile_safety_and_idempotence",
+        "length": 1,
+        "unwind": 2
+      },
+      {
+        "function": "check_gc_expired",
+        "length": 1,
+        "unwind": 2
+      },
+      {
+        "function": "check_lifecycle_bounded_and_no_leak",
+        "length": 1,
+        "unwind": 8
+      },
+      {
+        "function": "witness_cleanup_at_admit_full",
+        "length": 1,
+        "unwind": 8,
+        "expect": "reachable"
+      },
+      {
+        "function": "witness_historical_leak_reconciled_and_reaped",
+        "length": 1,
+        "unwind": 8,
+        "expect": "reachable"
+      }
+    ],
+    "mutants": [
+      {
+        "name": "reserve-zero",
+        "file": "runner/src/op_lifecycle.c",
+        "from": "    int r = ops_limit / 4;\n    if (r > HV_OPS_CLEANUP_RESERVE_MAX) r = HV_OPS_CLEANUP_RESERVE_MAX;\n    return r;",
+        "to": "    return 0;",
+        "check": "check_quota_bounds"
+      },
+      {
+        "name": "hard-ceiling-off-by-one",
+        "file": "runner/src/op_lifecycle.c",
+        "from": "    if (ops_limit <= 0 || ops_count < 0 || ops_count >= ops_limit) return HV_OP_QUOTA_DENY_HARD;",
+        "to": "    if (ops_limit <= 0 || ops_count < 0 || ops_count > ops_limit) return HV_OP_QUOTA_DENY_HARD;",
+        "check": "check_quota_bounds"
+      },
+      {
+        "name": "reserve-ignores-target",
+        "file": "runner/src/op_lifecycle.c",
+        "from": "        return target_retirable ? HV_OP_QUOTA_ALLOW_RESERVE : HV_OP_QUOTA_DENY_RESERVE;",
+        "to": "        return HV_OP_QUOTA_ALLOW_RESERVE;",
+        "check": "check_quota_bounds"
+      },
+      {
+        "name": "admit-uses-hard-limit",
+        "file": "runner/src/op_lifecycle.c",
+        "from": "    return ops_count < admit ? HV_OP_QUOTA_ALLOW : HV_OP_QUOTA_DENY_ADMIT;",
+        "to": "    return ops_count < ops_limit ? HV_OP_QUOTA_ALLOW : HV_OP_QUOTA_DENY_ADMIT;",
+        "check": "check_quota_bounds"
+      },
+      {
+        "name": "done-premature-cancel",
+        "file": "runner/src/op_lifecycle.c",
+        "from": "    if ((kind == HV_OP_DELETE || kind == HV_OP_CANCEL) && job_is_cleaned) return finished_ms;",
+        "to": "    if (kind == HV_OP_DELETE || kind == HV_OP_CANCEL) return finished_ms;",
+        "check": "check_done_cleaned"
+      },
+      {
+        "name": "reconcile-skips-delete",
+        "file": "runner/src/op_lifecycle.c",
+        "from": "    case HV_OP_DELETE:\n        if (cleaned_ms > 0) return HV_OP_RECONCILE_NONE;\n        if (job_present && !job_is_cleaned) return HV_OP_RECONCILE_NONE;",
+        "to": "    case HV_OP_DELETE:\n        return HV_OP_RECONCILE_NONE;",
+        "check": "check_reconcile_safety_and_idempotence"
+      },
+      {
+        "name": "reconcile-cancel-fabricates-ts",
+        "file": "runner/src/op_lifecycle.c",
+        "from": "        /* !job_present: cannot verify historical job cleanup time; retain conservatively. */\n        if (out_ms) *out_ms = now_ms;",
+        "to": "        /* !job_present: cannot verify historical job cleanup time; retain conservatively. */\n        if (out_ms) *out_ms = finished_ms > 0 ? finished_ms : now_ms;",
+        "check": "check_reconcile_safety_and_idempotence"
+      },
+      {
+        "name": "reconcile-cleans-active-cancel",
+        "file": "runner/src/op_lifecycle.c",
+        "from": "    case HV_OP_CANCEL:\n        if (cleaned_ms > 0) return HV_OP_RECONCILE_NONE;\n        if (job_present && !job_is_cleaned) return HV_OP_RECONCILE_NONE;",
+        "to": "    case HV_OP_CANCEL:\n        if (cleaned_ms > 0) return HV_OP_RECONCILE_NONE;",
+        "check": "check_reconcile_safety_and_idempotence"
+      },
+      {
+        "name": "gc-expires-pending",
+        "file": "runner/src/op_lifecycle.c",
+        "from": "    if (state == HV_OP_ST_PENDING || keep_ms < 0 || now_ms <= 0) return 0;",
+        "to": "    if (keep_ms < 0 || now_ms <= 0) return 0;",
+        "check": "check_gc_expired"
+      },
+      {
+        "name": "gc-boundary-ge",
+        "file": "runner/src/op_lifecycle.c",
+        "from": "    return now_ms - since > keep_ms ? 1 : 0;",
+        "to": "    return now_ms - since >= keep_ms ? 1 : 0;",
+        "check": "check_gc_expired"
+      }
+    ]
+  }
+}
