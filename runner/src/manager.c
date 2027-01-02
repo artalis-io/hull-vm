@@ -195,7 +195,8 @@ typedef struct Run {
     char *vm_record;           /* its backend record, kept past its removal */
     HvBroker *broker;
     HvIngress *ingress;
-    int slot;
+    int slot;                  /* hold.slot while held, else -1 */
+    HvSlotHold hold;           /* its slot generation in the ledger */
     int torn_down, finalized;
     int launching;             /* a LaunchJob owns the run until launch_done */
     int stop_requested;        /* stop arrived while launching */
@@ -231,9 +232,9 @@ struct HvManager {
     Stage *stages;
     Run *runs;
     Build *builds;
-    unsigned char *slots;
+    int builds_holding;        /* builds in flight that hold a slot (vms_total) */
     int64_t log_tick;
-    int64_t gc_timer;
+    int64_t gc_timer, ledger_timer;
     HvInFlight building[HV_INFLIGHT_SLOTS];   /* builds in flight, per owner */
     HvInFlight staging[HV_INFLIGHT_SLOTS];    /* stage jobs in flight, per owner */
     KlThreadPool *dns_pool;    /* the brokers' resolver, apart from staging and launches */
@@ -242,15 +243,6 @@ struct HvManager {
 
 static HvManager *g_m;
 
-static int alloc_slot(HvManager *m)
-{
-    return hv_slot_alloc(m->slots, m->c->vm.slots);
-}
-
-static void free_slot(HvManager *m, int s)
-{
-    hv_slot_free(m->slots, m->c->vm.slots, s);
-}
 
 static Stage *find_stage(HvManager *m, const char *id, uid_t uid)
 {
@@ -793,15 +785,6 @@ int hv_manager_submit(HvManager *m, void (*work)(void *), void (*done)(void *), 
 const HvConfig *hv_manager_config(HvManager *m) { return m->c; }
 const HvBackend *hv_manager_backend(HvManager *m) { return m->be; }
 KlEventCtx *hv_manager_ev(HvManager *m) { return m->ev; }
-int hv_manager_slot_alloc(HvManager *m) { return alloc_slot(m); }
-void hv_manager_slot_free(HvManager *m, int s) { free_slot(m, s); }
-
-int hv_manager_slot_take(HvManager *m, int s)
-{
-    if (s < 0 || s >= m->c->vm.slots || m->slots[s]) return -1;
-    m->slots[s] = 1;
-    return s;
-}
 
 static void ensure_dirs(HvManager *m)
 {
@@ -1047,7 +1030,7 @@ static void finalize(HvManager *m, Run *r)
     /* A VMM that has not reported its exit (killed, but not yet reaped) keeps
      * its uid slot: a new VM must never get the uid of a live VMM. on_vm_exit
      * releases it. */
-    hv_slot_release_at_finalize(m->slots, m->c->vm.slots, &r->slot, r->vm_started, r->vm_gone);
+    if (hv_slot_release_at_finalize(&r->slot, r->vm_started, r->vm_gone)) hv_priv_slot_end(&r->hold, r->vm_started);
     if (!strcmp(r->status, "starting") || !strcmp(r->status, "ready")) {
         snprintf(r->status, sizeof r->status, "%s", r->ready_at > 0 ? "exited" : "failed");
         if (!r->reason[0]) snprintf(r->reason, sizeof r->reason, "guest_exited");
@@ -1131,7 +1114,7 @@ static void on_vm_exit(pid_t pid, int status, void *ud)
     }
     if (!r->torn_down) teardown(m, r, "guest_exited");
     /* finalized after a kill timeout */
-    hv_slot_release_at_exit(m->slots, m->c->vm.slots, &r->slot, r->finalized);
+    if (hv_slot_release_at_exit(&r->slot, r->finalized)) hv_priv_slot_end(&r->hold, 1);
     finalize(m, r);
 }
 
@@ -1365,14 +1348,14 @@ static void launch_done(void *ud)
     run_eventf(r, "verified", "\"signer\":%s,\"artifact\":\"%s\",\"policy\":\"%s\"", r->signer_json,
                r->artifact, j->review.policy_digest);
     /* VM spec */
-    r->slot = alloc_slot(m);
-    if (r->slot < 0) {
-        hv_err_set(e, HV_BUSY, "no_slots", "no free VM slots");
+    if (hv_priv_slot_reserve(HV_LO_RUN, r->id, &r->hold, e) != 0) {
         fail_launch(m, r, e);
         goto out;
     }
+    r->slot = r->hold.slot;
     HvVmSpec *sp = &r->spec;
     snprintf(sp->run_id, sizeof sp->run_id, "%s", r->id);
+    snprintf(sp->instance, sizeof sp->instance, "%s", r->hold.gen);
     snprintf(sp->kind, sizeof sp->kind, "run");
     snprintf(sp->kernel, sizeof sp->kernel, "%s", m->c->vm.kernel);
     snprintf(sp->rootfs, sizeof sp->rootfs, "%s", m->c->vm.rootfs);
@@ -1442,7 +1425,7 @@ static void launch_prepare_done(void *ud)
         goto out;
     }
     int cfd = -1;
-    if (hv_priv_start(r->vm, &r->vm_pid, &cfd, e) != 0) {
+    if (hv_priv_start(r->vm, &r->hold, &r->vm_pid, &cfd, e) != 0) {
         run_vm_held(r);
         r->vm_gone = 1;
         fail_launch(m, r, e);
@@ -1464,8 +1447,12 @@ static int vms_total(HvManager *m)
 {
     int all = 0;
     for (Run *r = m->runs; r; r = r->next)
-        if (active(r->status)) all++;
-    return all + hv_inflight_total(m->building) + hv_jobs_vms();
+        if (active(r->status) && r->hold.slot < 0) all++;
+    /* The ledger's `used` (every slot not durably released: runs, builds,
+     * jobs and fenced slots), plus what is admitted but holds none yet. The
+     * ledger enforces max_runs again, atomically, at the reservation. */
+    int pending = hv_inflight_total(m->building) - m->builds_holding;
+    return hv_priv_slots_used() + all + (pending > 0 ? pending : 0);
 }
 
 int hv_manager_vms_total(HvManager *m) { return vms_total(m); }
@@ -1497,6 +1484,7 @@ static Run *run_new(HvManager *m, Stage *st, uid_t owner)
     Run *r = hv_xcalloc(1, sizeof *r);
     if (!r) return NULL;
     hv_random_id("r-", r->id, sizeof r->id);
+    r->hold.slot = -1;
     r->owner = owner;
     r->slot = -1;
     r->probe_timer = r->kill_timer = -1;
@@ -1534,6 +1522,7 @@ typedef struct BuildJob {
     pid_t vm_pid;
     int vm_exited;
     int slot, vm_started;
+    HvSlotHold hold;
     int64_t timer;
     HvFileSet built;
     char *sig_text, *result_text;
@@ -1769,14 +1758,17 @@ static void build_prep_done(void *ud)
         build_fail(b, 0);
         return;
     }
-    b->slot = alloc_slot(m);
+    if (hv_priv_slot_reserve(HV_LO_BUILD, b->id, &b->hold, &b->err) == 0) {
+        b->slot = b->hold.slot;
+        m->builds_holding++;
+    }
     if (b->slot < 0) {
-        hv_err_set(&b->err, HV_BUSY, "no_slots", "no free VM slots");
         build_fail(b, 0);
         return;
     }
     HvVmSpec *sp = &b->spec;
     snprintf(sp->run_id, sizeof sp->run_id, "%s", b->id);
+    snprintf(sp->instance, sizeof sp->instance, "%s", b->hold.gen);
     snprintf(sp->kind, sizeof sp->kind, "build");
     snprintf(sp->kernel, sizeof sp->kernel, "%s", m->c->vm.kernel);
     snprintf(sp->rootfs, sizeof sp->rootfs, "%s", m->c->vm.build_rootfs);
@@ -1804,7 +1796,7 @@ static void build_start_vm(void *ud)
     BuildJob *b = ud;
     HvManager *m = b->m;
     int cfd = -1;
-    if (b->err.code || hv_priv_start(b->vm, &b->vm_pid, &cfd, &b->err) != 0) {
+    if (b->err.code || hv_priv_start(b->vm, &b->hold, &b->vm_pid, &cfd, &b->err) != 0) {
         b->vm_started = 1;      /* so cleanup removes what prepare made */
         build_fail(b, 0);
         return;
@@ -1850,7 +1842,12 @@ static void build_cleanup_vm(BuildJob *b)
     char vj[700];
     snprintf(vj, sizeof vj, "%s/vm-record.json", b->dir);
     unlink(vj);                    /* the VMM record goes with the VMM */
-    if (b->slot >= 0) free_slot(b->m, b->slot);
+    if (b->slot >= 0) {
+        /* The ledger releases the slot only on evidence: a VMM not seen to
+         * exit leaves it fenced. */
+        hv_priv_slot_end(&b->hold, b->vm_exited);
+        b->m->builds_holding--;
+    }
     b->slot = -1;
 }
 
@@ -2336,12 +2333,62 @@ static void h_health(KlHttpRequest *req, KlHttpResponse *res, void *ud)
     HvErr e = {0};
     Caller c;
     if (authorize(m, req, &c, &e) != 0) return respond_err(res, &e);
-    HvBuf b = {0};
-    hv_buf_fmt(&b, "{\"ok\":true,\"version\":\"%s\",\"mode\":\"%s\",\"backend\":\"%s\","
-                   "\"isolation\":\"%s\",\"hypervisor\":\"%s\",\"uid\":%d}", HV_VERSION,
-               m->c->system ? "system" : "dev", m->be->name, m->c->vm.isolation, m->c->hypervisor,
-               (int)c.uid);
-    respond(res, 200, hv_buf_take(&b));
+    HvJson j;
+    hv_json_init(&j);
+    sh_json_write_object_start(&j.w);
+    sh_json_write_kv_bool(&j.w, "ok", 1);
+    sh_json_write_kv_string(&j.w, "version", HV_VERSION);
+    sh_json_write_kv_string(&j.w, "mode", m->c->system ? "system" : "dev");
+    sh_json_write_kv_string(&j.w, "backend", m->be->name);
+    sh_json_write_kv_string(&j.w, "isolation", m->c->vm.isolation);
+    sh_json_write_kv_string(&j.w, "hypervisor", m->c->hypervisor);
+    sh_json_write_kv_int(&j.w, "uid", (int64_t)c.uid);
+    sh_json_write_key(&j.w, "ledger");        /* the slot ledger (proposal §8) */
+    hv_priv_ledger_health(&j.w, hv_now_ms());
+    sh_json_write_object_end(&j.w);
+    respond(res, 200, hv_json_take(&j));
+}
+
+/* The ledger admin commands that act on the running runner (proposal §9,
+ * §10): root only in system mode. */
+static int ledger_admin_ok(HvManager *m, KlHttpRequest *req, HvErr *e)
+{
+    Caller c;
+    if (authorize(m, req, &c, e) != 0) return -1;
+    if (m->c->system && c.uid != 0) {
+        hv_err_set(e, HV_PRIV, "not_root", "the ledger commands are root's");
+        return -1;
+    }
+    return 0;
+}
+
+static void h_ledger_drain(KlHttpRequest *req, KlHttpResponse *res, void *ud)
+{
+    (void)ud;
+    HvErr e = {0};
+    if (ledger_admin_ok(g_m, req, &e) != 0) return respond_err(res, &e);
+    hv_priv_ledger_drain();
+    respond(res, 200, hv_strdup("{\"ok\":true,\"draining\":true}"));
+}
+
+static void h_ledger_probe(KlHttpRequest *req, KlHttpResponse *res, void *ud)
+{
+    (void)ud;
+    HvErr e = {0};
+    SHArena *a = NULL;
+    if (ledger_admin_ok(g_m, req, &e) != 0) return respond_err(res, &e);
+    ShJsonValue *v = body_json(req, &a, &e);
+    const ShJsonValue *sv = v ? sh_json_get(v, "slot") : NULL;
+    int slot = sv && sh_json_type(sv) == SH_JSON_NUMBER ? (int)sh_json_as_int(sv, -1) : -1;
+    if (a) sh_arena_free(a);
+    if (e.code) return respond_err(res, &e);
+    if (hv_priv_ledger_probe_now(slot) != 0) {
+        hv_err_set(&e, HV_NOT_FOUND, "not_fenced", "slot %d is not waiting on evidence", slot);
+        return respond_err(res, &e);
+    }
+    char b[64];
+    snprintf(b, sizeof b, "{\"ok\":true,\"slot\":%d}", slot);
+    respond(res, 200, hv_strdup(b));
 }
 
 static void h_stage(KlHttpRequest *req, KlHttpResponse *res, void *ud)
@@ -2455,6 +2502,7 @@ static void h_build(KlHttpRequest *req, KlHttpResponse *res, void *ud)
     st->pins++;
     b->uid = c.uid;
     b->slot = -1;
+    b->hold.slot = -1;
     b->timer = -1;
     hv_random_id("b-", b->id, sizeof b->id);
     hv_state(m->c, b->dir, sizeof b->dir, "builds", b->id);
@@ -2919,6 +2967,31 @@ static void gc_runs(HvManager *m)
     if (d) closedir(d);
 }
 
+/* The slot ledger's re-probe schedule (proposal §8): due probes go to the
+ * bounded worker pool; each result is applied back on the loop. */
+static void ledger_probe_work(void *ud) { hv_priv_ledger_probe_run(ud); }
+static void ledger_probe_done(void *ud)
+{
+    hv_priv_ledger_probe_done(ud, hv_now_ms());
+    free(ud);
+}
+
+static void ledger_tick(void *ud)
+{
+    HvManager *m = ud;
+    HvProbe due[8];
+    int n = hv_priv_ledger_due(hv_now_ms(), due, 8);
+    for (int i = 0; i < n; i++) {
+        HvProbe *p = hv_xcalloc(1, sizeof *p);
+        *p = due[i];
+        if (submit(m, ledger_probe_work, ledger_probe_done, p) != 0) {
+            p->ev = HV_EV_UNKNOWN;     /* the pool is full: unknown, retried with backoff */
+            ledger_probe_done(p);
+        }
+    }
+    m->ledger_timer = kl_timer_add(m->ev, 1000, ledger_tick, m);
+}
+
 static void gc_tick(void *ud)
 {
     HvManager *m = ud;
@@ -2938,9 +3011,9 @@ HvManager *hv_manager_new(HvConfig *c, const HvBackend *be, KlHttpServer *srv, K
     m->srv = srv;
     m->ev = kl_http_server_event_ctx(srv);
     m->pool = pool;
-    m->slots = hv_xcalloc((size_t)c->vm.slots, 1);
     m->log_tick = -1;
     m->gc_timer = kl_timer_add(m->ev, 60000, gc_tick, m);
+    m->ledger_timer = kl_timer_add(m->ev, 1000, ledger_tick, m);
     KlThreadPoolConfig tpc;
     memset(&tpc, 0, sizeof tpc);
     tpc.num_workers = 8;           /* each run holds at most 2 (broker.c) */
@@ -3075,6 +3148,10 @@ int hv_manager_recover(HvManager *m, int *reaped)
      * per-VM cgroups and any process still in them) goes, recorded or not. */
     *reaped += hv_priv_sweep();
     int jobs_ended = 0, failed = hv_jobs_recover(&jobs_ended);
+    /* Last, with nothing live and every owner done with its slot: each
+     * outstanding generation is settled on evidence (§7 step 4). */
+    int fenced = hv_priv_ledger_reconcile();
+    if (fenced) hv_log("slots stay fenced until their VMMs are proved gone", "\"slots\":%d", fenced);
     if (failed)
         hv_log("operations left pending by a previous runner failed; nothing they began remains",
                "\"operations\":%d", failed);
@@ -3130,6 +3207,8 @@ int hv_api_register(KlHttpServer *s, HvManager *m)
     KlHttpBodyReaderFactory buf = kl_http_body_reader_buffer;
     int rc = 0;
     rc |= kl_http_server_route(s, "GET", "/v1/health", h_health, NULL, NULL);
+    rc |= kl_http_server_route(s, "POST", "/v1/ledger/drain", h_ledger_drain, max, buf);
+    rc |= kl_http_server_route(s, "POST", "/v1/ledger/probe", h_ledger_probe, max, buf);
     rc |= kl_http_server_route(s, "POST", "/v1/stage", h_stage, max, buf);
     rc |= kl_http_server_route(s, "GET", "/v1/stages/:id", h_stage_get, NULL, NULL);
     rc |= kl_http_server_route(s, "POST", "/v1/builds", h_build, max, buf);

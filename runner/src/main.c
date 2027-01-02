@@ -41,6 +41,8 @@ const char *__asan_default_options(void) { return "detect_leaks=0:abort_on_error
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #if defined(__APPLE__)
@@ -69,6 +71,100 @@ static int fail(HvErr *e)
     return e->code ? (int)e->code : 1;
 }
 
+/* POST path (with body) to the running runner's API; prints the reply. */
+static int api_post(const HvConfig *c, const char *path, const char *body)
+{
+    int fd = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (fd >= 0) hv_set_cloexec(fd);
+    struct sockaddr_un sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sun_family = AF_UNIX;
+    if (fd < 0 || snprintf(sa.sun_path, sizeof sa.sun_path, "%s", c->socket) >= (int)sizeof sa.sun_path ||
+        connect(fd, (struct sockaddr *)&sa, sizeof sa) != 0) {
+        fprintf(stderr, "hull-vm-runner: cannot reach the runner at %s (is it running?)\n", c->socket);
+        if (fd >= 0) close(fd);
+        return HV_FAILED;
+    }
+    char req[1024];
+    int k = snprintf(req, sizeof req,
+                     "POST %s HTTP/1.1\r\nHost: runner\r\nContent-Type: application/json\r\n"
+                     "Content-Length: %zu\r\nConnection: close\r\n\r\n%s",
+                     path, strlen(body), body);
+    if (k < 0 || (size_t)k >= sizeof req || write(fd, req, (size_t)k) != k) {
+        close(fd);
+        return HV_FAILED;
+    }
+    char resp[8192];
+    size_t got = 0;
+    ssize_t r;
+    while (got < sizeof resp - 1 && (r = read(fd, resp + got, sizeof resp - 1 - got)) > 0) got += (size_t)r;
+    close(fd);
+    resp[got] = 0;
+    char *b = strstr(resp, "\r\n\r\n");
+    printf("%s\n", b ? b + 4 : resp);
+    return !strncmp(resp, "HTTP/1.1 200", 12) ? 0 : HV_REFUSED;
+}
+
+/* A relative cgroup path of plain components: no empty, "." or ".."
+ * component, no leading or trailing slash. */
+static int cgroup_rel_ok(const char *p, size_t n)
+{
+    if (n == 0 || p[0] == '/' || p[n - 1] == '/') return 0;
+    size_t comp = 0, dots = 0;
+    for (size_t i = 0; i <= n; i++) {
+        char ch = i < n ? p[i] : '/';
+        if (ch == '/') {
+            if (comp == 0 || (comp == dots && comp <= 2)) return 0;
+            comp = dots = 0;
+            continue;
+        }
+        comp++;
+        dots += ch == '.';
+    }
+    return 1;
+}
+
+static int ledger_main(HvConfig *c, const HvBackend *be, int argc, char **argv)
+{
+    HvErr e = {0};
+    const char *sub = argc > 0 ? argv[0] : "";
+    if (!strcmp(sub, "drain")) return api_post(c, "/v1/ledger/drain", "{}");
+    if (!strcmp(sub, "probe")) {
+        char body[64];
+        if (argc != 2 || !*argv[1] || strspn(argv[1], "0123456789") != strlen(argv[1])) {
+            fprintf(stderr, "usage: hull-vm-runner ledger probe SLOT\n");
+            return HV_USAGE;
+        }
+        snprintf(body, sizeof body, "{\"slot\":%s}", argv[1]);
+        return api_post(c, "/v1/ledger/probe", body);
+    }
+    /* status and release read the ledger themselves. The per-VM cgroups'
+     * parent is the running runner's, recorded at its start (an admin
+     * command runs outside the runner's unit). */
+    char cg[700], *t = NULL;
+    size_t tn = 0;
+    hv_state(c, cg, sizeof cg, "runner.cgroup", NULL);
+    if (hv_read_file(cg, sizeof c->cgroup_vms - 1, &t, &tn) == 0 && tn > 0 && tn < sizeof c->cgroup_vms &&
+        strspn(t, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._@:+-/") == tn &&
+        cgroup_rel_ok(t, tn)) {
+        memcpy(c->cgroup_vms, t, tn);
+        c->cgroup_vms[tn] = 0;
+    }
+    free(t);
+#ifdef __linux__
+    /* System mode always runs with per-VM cgroups: without the subtree the
+     * commands would weigh less evidence than §10 requires. */
+    if (c->system && !c->cgroup_vms[0]) {
+        hv_err_set(&e, HV_DEPENDENCY, "ledger",
+                   "cannot learn the per-VM cgroup subtree from %s (start the runner once to record it)", cg);
+        return fail(&e);
+    }
+#endif
+    hv_priv_init(c, be);
+    if (hv_priv_ledger_admin(argc, argv, stdout, &e) != 0) return fail(&e);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc >= 2 && !strcmp(argv[1], "stage-worker")) return hv_stage_worker_main(argc, argv);
@@ -76,14 +172,22 @@ int main(int argc, char **argv)
 
     const char *path = "/etc/hull-vm/runner.json";
     const char *cmd = "serve";
+    int largc = 0;
+    char **largv = NULL;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--config") && i + 1 < argc) {
             path = argv[++i];
+        } else if (!strcmp(argv[i], "ledger")) {
+            /* hull-vm-runner [--config P] ledger SUBCOMMAND ... (proposal §9, §10) */
+            cmd = "ledger";
+            largc = argc - i - 1;
+            largv = argv + i + 1;
+            break;
         } else if (!strcmp(argv[i], "serve") || !strcmp(argv[i], "check-config") ||
-                   !strcmp(argv[i], "version")) {
+                   !strcmp(argv[i], "version") || !strcmp(argv[i], "build-config")) {
             cmd = argv[i];
         } else if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
-            printf("usage: hull-vm-runner [--config PATH] [serve | check-config | version]\n");
+            printf("usage: hull-vm-runner [--config PATH] [serve | check-config | version | build-config | ledger ...]\n");
             return 0;
         } else {
             fprintf(stderr, "hull-vm-runner: unknown argument %s\n", argv[i]);
@@ -92,6 +196,12 @@ int main(int argc, char **argv)
     }
     if (!strcmp(cmd, "version")) {
         printf("hull-vm-runner %s\n", HV_VERSION);
+        return 0;
+    }
+    if (!strcmp(cmd, "build-config")) {
+        /* The build's settings that change behaviour (recorded in the
+         * release's BUILD-CONFIG and checked against it). */
+        printf("pool_reclaim_auto=%d\n", hv_pool_reclaim_auto());
         return 0;
     }
     static HvConfig cfg;
@@ -153,6 +263,7 @@ int main(int argc, char **argv)
     }
     const HvBackend *be = hv_backend_select(&cfg, &e);
     if (!be) return fail(&e);
+    if (!strcmp(cmd, "ledger")) return ledger_main(&cfg, be, largc, largv);
     if (strcmp(cmd, "check-config") && hv_confiner_select(&cfg)->setup(&cfg, &e) != 0) return fail(&e);
     if (!strcmp(cmd, "check-config")) {
         printf("{\"ok\":true,\"mode\":\"%s\",\"backend\":\"%s\",\"isolation\":\"%s\","
@@ -237,7 +348,13 @@ int main(int argc, char **argv)
         return fail(&e);
     }
     HvManager *m = hv_manager_new(&cfg, be, &srv, pool);
+    /* The slot ledger before anything else (docs/proposals/2026-12-30-slot-ledger.md
+     * §7): if it cannot be established, the runner does not serve. */
+    if (hv_priv_ledger_open(&e) != 0) return fail(&e);
     int reaped = 0, aborted = hv_manager_recover(m, &reaped);
+    /* §7 step 6: a VMM on a slot identity outside the ledger that could not
+     * be ended: the runner does not serve. */
+    if (hv_priv_ledger_ok(&e) != 0) return fail(&e);
     if (aborted)
         hv_log("ended runs left by a previous runner; their grants are gone",
                "\"runs\":%d,\"vmms_killed\":%d", aborted, reaped);
@@ -260,9 +377,9 @@ int main(int argc, char **argv)
         hv_log("TEST HOOK: run guests get two drives labelled data and must refuse to boot "
                "(qualification only)", "\"label\":\"data\"");
     hv_log("serving", "\"socket\":\"%s\",\"mode\":\"%s\",\"backend\":\"%s\",\"isolation\":\"%s\","
-                      "\"hypervisor\":\"%s\",\"version\":\"%s\"",
+                      "\"hypervisor\":\"%s\",\"version\":\"%s\",\"pool_reclaim_auto\":%d",
            act > 0 ? "(socket activation)" : cfg.socket, cfg.system ? "system" : "dev", be->name,
-           cfg.vm.isolation, cfg.hypervisor, HV_VERSION);
+           cfg.vm.isolation, cfg.hypervisor, HV_VERSION, hv_pool_reclaim_auto());
     int run_rc = kl_http_server_run(&srv);
     if (run_rc != 0) {
         hv_log("the server stopped with an error", "\"error\":\"%s\"", kl_strerror(srv.last_error));

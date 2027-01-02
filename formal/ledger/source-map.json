@@ -1,7 +1,7 @@
 {
   "scope": "formal/ledger/model.c: the abstract slot-ledger protocol model (docs/proposals/2026-12-30-slot-ledger.md section 11). A protocol proof: it is not production code, and proves nothing about ledger.c, filesystem durability or platform services.",
   "files": {
-    "formal/ledger/model.c": "e3e2b833dd923e0844a015cc74b0684ea81a5d78916e72a5994a53e8923ffe05"
+    "formal/ledger/model.c": "aa7ba6f2e6646d3c41834b17045a73554ad56f2b3287c5bf7713223dfdea6657"
   },
   "reviews": [
     {
@@ -17,6 +17,27 @@
         "formal/ledger/model.c": "e3e2b833dd923e0844a015cc74b0684ea81a5d78916e72a5994a53e8923ffe05"
       },
       "note": "formal/ledger/model.c: cfg_fixed added; ev_start keeps max_runs and cfg_slots when it is set. formal/ledger/harness.c: check_recovery_idempotent holds the configuration fixed across its two recoveries (the record run at 0818fdb failed it: the second start drew a larger vm.slots, a changed configuration rather than a recovery difference)"
+    },
+    {
+      "date": "2027-01-02",
+      "files": {
+        "formal/ledger/model.c": "7ea179dacb3b07d5f66d323701fe7b945adceb66cc6910aac1240182d7a47c83"
+      },
+      "note": "formal/ledger/model.c: teardown_run (each bootout torn down, tearing down or failed; tearing down retried at most LM_RETRY times, failed at the deadline; only torn down succeeds) used by reclamation step 1; ev_admin_evidence (an operator's release on evidence, runner stopped: the same three steps, ghost_admin); ev_admin_release needs every slot's domain torn down afresh in the operation (ghost_td, P12), no teardown reused. harness: event 16, P8 for the operator, P12, two witnesses (transient teardown, operator evidence release); seven new mutants."
+    },
+    {
+      "date": "2027-01-02",
+      "files": {
+        "formal/ledger/model.c": "700e37e8904ed70772861c3d10e1774609ba0e7f1159b83ee41797e7ec852c8a"
+      },
+      "note": "formal/ledger/model.c: ev_start's releasing case now falls through to the released case's quiet check (\u00a77 step 5 after step 4), as hv_priv_ledger_reconcile does; the model had released a releasing record without it, which the new operator evidence release made reachable (check_safety counterexample: start, crash, bypass, ev_admin_evidence, foreign, start). New mutant releasing-skips-quiet-check."
+    },
+    {
+      "date": "2027-01-02",
+      "files": {
+        "formal/ledger/model.c": "aa7ba6f2e6646d3c41834b17045a73554ad56f2b3287c5bf7713223dfdea6657"
+      },
+      "note": "formal/ledger/model.c: ev_reclaim_issue's retry of a releasing slot's released write now takes \u00a77 step 5's quiet check after it (REFENCE if not quiet or unknown), as the runtime now does (priv_ledger.c hv_priv_ledger_due: release, then refence_unless_quiet). Counterexample found by check_safety: start (refused after the marker), bypass, ev_admin_evidence (releasing written, released failed), a pre-ledger VMM on the slot, start (the released write fails again), then the scheduler's retry released it with the VMM live (P2, P3). New mutant releasing-retry-skips-quiet-check."
     }
   ]
 }

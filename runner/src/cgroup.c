@@ -23,6 +23,13 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#ifdef __linux__
+#include <linux/magic.h>
+#include <linux/sched.h>
+#include <signal.h>
+#include <sys/statfs.h>
+#include <sys/syscall.h>
+#endif
 
 #define CG_ROOT "/sys/fs/cgroup"
 
@@ -167,4 +174,130 @@ void hv_cgroup_expose(const HvConfig *c, const char *run_id)
     char p[700];
     snprintf(p, sizeof p, CG_ROOT "/%s/%s", c->cgroup_vms, run_id);
     (void)chmod(p, 0755);
+}
+
+/* ── per-VM cgroups named by slot generation (slot-ledger proposal §6, §8) ── */
+
+int hv_cgroup_vm_create(const HvConfig *c, const char *instance, HvErr *e)
+{
+    if (!c->cgroup_vms[0]) return 0;
+    char p[700];
+    if (snprintf(p, sizeof p, CG_ROOT "/%s/%s", c->cgroup_vms, instance) >= (int)sizeof p) {
+        hv_err_set(e, HV_FAILED, "confine", "per-VM cgroup path too long");
+        return -1;
+    }
+    if (mkdir(p, 0755) != 0) {
+        /* A generation is new by construction (T1): an existing cgroup of
+         * that name is not ours to reuse. */
+        hv_err_set(e, HV_FAILED, "confine", "cannot create the VM's cgroup %s: %s", p, strerror(errno));
+        return -1;
+    }
+    return 0;
+}
+
+int hv_cgroup_vm_open(const HvConfig *c, const char *instance)
+{
+    if (!c->cgroup_vms[0] || !instance || !*instance) return -1;
+    char p[700];
+    if (snprintf(p, sizeof p, CG_ROOT "/%s/%s", c->cgroup_vms, instance) >= (int)sizeof p) return -1;
+    return open(p, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+}
+
+pid_t hv_fork_into_cgroup(int cgfd)
+{
+#if defined(__linux__) && defined(SYS_clone3) && defined(CLONE_INTO_CGROUP)
+    /* clone3 without a stack: like fork, but the child starts in the cgroup
+     * (no window outside it). No fallback to fork (§6). */
+    struct clone_args a;
+    memset(&a, 0, sizeof a);
+    a.flags = CLONE_INTO_CGROUP;
+    a.exit_signal = SIGCHLD;
+    a.cgroup = (uint64_t)cgfd;
+    return (pid_t)syscall(SYS_clone3, &a, sizeof a);
+#else
+    (void)cgfd;
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+
+int hv_cgroup_evidence(const HvConfig *c, const HvSlotRec *r)
+{
+#ifndef __linux__
+    (void)c;
+    (void)r;
+    return HV_EV_UNKNOWN;
+#else
+    if (!c->cgroup_vms[0] || r->evidence != HV_LE_CGROUP) return HV_EV_UNKNOWN;
+    char vms[700], want[800];
+    snprintf(vms, sizeof vms, CG_ROOT "/%s", c->cgroup_vms);
+    if (snprintf(want, sizeof want, "%s/%s", vms, r->generation) >= (int)sizeof want || strcmp(want, r->cgroup))
+        return HV_EV_UNKNOWN;                       /* not the runner's current subtree */
+    int dfd = open(vms, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd < 0) return HV_EV_UNKNOWN;
+    struct statfs sf;
+    if (fstatfs(dfd, &sf) != 0 || sf.f_type != CGROUP2_SUPER_MAGIC) {
+        close(dfd);
+        return HV_EV_UNKNOWN;
+    }
+    int res = HV_EV_UNKNOWN;
+    int g = openat(dfd, r->generation, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (g < 0) {
+        /* Absent in an accessible cgroup2 hierarchy: T1 preceded the mkdir,
+         * and the mkdir the only fork, so no process of g can exist. */
+        res = errno == ENOENT ? HV_EV_GONE : HV_EV_UNKNOWN;
+    } else {
+        char buf[256];
+        int ev = openat(g, "cgroup.events", O_RDONLY | O_CLOEXEC);
+        ssize_t n = ev >= 0 ? read(ev, buf, sizeof buf - 1) : -1;
+        if (ev >= 0) close(ev);
+        int populated = -1;
+        if (n > 0) {
+            buf[n] = 0;
+            char *pp = strstr(buf, "populated ");
+            if (pp && (pp[10] == '0' || pp[10] == '1') && (pp[11] == '\n' || pp[11] == 0)) populated = pp[10] - '0';
+        }
+        if (populated == 1) {
+            int k = openat(g, "cgroup.kill", O_WRONLY | O_CLOEXEC);
+            if (k >= 0) {
+                (void)!write(k, "1", 1);
+                close(k);
+            }
+            res = HV_EV_ALIVE;
+        } else if (populated == 0) {
+            if (unlinkat(dfd, r->generation, AT_REMOVEDIR) == 0 || errno == ENOENT) res = HV_EV_GONE;
+            else if (errno == EBUSY) res = HV_EV_ALIVE;
+        }
+        close(g);
+    }
+    close(dfd);
+    if (res == HV_EV_GONE && hv_uid_has_process((uid_t)(c->vm.jail_uid_base + r->slot))) res = HV_EV_UNKNOWN;
+    return res;
+#endif
+}
+
+int hv_cgroup_orphans(const HvConfig *c, int (*named)(void *ctx, const char *name), void *ctx)
+{
+    if (!c->cgroup_vms[0]) return 0;
+    char vms[700];
+    snprintf(vms, sizeof vms, CG_ROOT "/%s", c->cgroup_vms);
+    DIR *d = opendir(vms);
+    if (!d) return errno == ENOENT ? 0 : 1;
+    int left = 0;
+    struct dirent *de;
+    while ((de = readdir(d))) {
+        if (de->d_name[0] == '.' || de->d_type != DT_DIR || named(ctx, de->d_name)) continue;
+        char p[1000], k[1100];
+        snprintf(p, sizeof p, "%s/%s", vms, de->d_name);
+        snprintf(k, sizeof k, "%s/cgroup.kill", p);
+        /* Never mapped to a slot by guesswork: ended, whatever it is. */
+        (void)write_str(k, "1");
+        int gone = 0;
+        for (int i = 0; i < 50 && !(gone = rmdir(p) == 0 || errno == ENOENT); i++) usleep(100000);
+        if (!gone) left++;
+        hv_log(gone ? "slot ledger: an orphan cgroup was ended" : "slot ledger: an orphan cgroup cannot be ended",
+               "\"cgroup\":\"%s\"", de->d_name);
+    }
+    closedir(d);
+    return left;
 }

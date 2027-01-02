@@ -3,10 +3,16 @@
  * (runner/src/confine.c) on macOS: it starts one VM's hull-vm-vz helper as
  * the VM's pool account, under a deny-by-default sandbox profile.
  *
- *   hull-vm-sandbox --uid U --gid G --root ROOT -- HELPER [ARGS...]
+ *   hull-vm-sandbox [--no-root] --uid U --gid G --root ROOT -- HELPER [ARGS...]
  *
  * Run by the root runner, never setuid. It fails closed: any step that does
  * not succeed ends it with status 125 before HELPER is executed.
+ *
+ * --no-root (the slot ledger's option A, docs/proposals/2026-12-30-slot-
+ * ledger.md §12): the runner's gated child has already dropped to U:G with
+ * no supplementary groups. Step 1 then requires exactly that identity
+ * instead of root, and step 2 only checks it; every other check is the
+ * same.
  *   1. Started as root. U is a pool account (_hullvm*, shell /usr/bin/false,
  *      primary gid U = G), not 0. ROOT is an absolute directory (not a
  *      symlink) owned by U:G with mode 0700. HELPER is a canonical absolute
@@ -141,7 +147,11 @@ int main(int argc, char **argv)
     uid_t uid = 0;
     gid_t gid = 0;
     const char *root = NULL;
-    int i = 1;
+    int no_root = 0, i = 1;
+    if (i < argc && !strcmp(argv[i], "--no-root")) {
+        no_root = 1;
+        i++;
+    }
     for (; i + 1 < argc && strcmp(argv[i], "--"); i += 2) {
         if (!strcmp(argv[i], "--uid")) uid = (uid_t)num(argv[i + 1], "uid");
         else if (!strcmp(argv[i], "--gid")) gid = (gid_t)num(argv[i + 1], "gid");
@@ -149,12 +159,20 @@ int main(int argc, char **argv)
         else die("unknown option %s", argv[i]);
     }
     if (i >= argc || strcmp(argv[i], "--") || i + 1 >= argc || !uid || !gid || !root)
-        die("usage: hull-vm-sandbox --uid U --gid G --root ROOT -- HELPER [ARGS...]");
+        die("usage: hull-vm-sandbox [--no-root] --uid U --gid G --root ROOT -- HELPER [ARGS...]");
     const char *helper = argv[i + 1];
     char **hargv = argv + i + 1;
 
     /* 1. Who and what. */
-    if (getuid() != 0 || geteuid() != 0) die("must be started by root (uid %d)", (int)getuid());
+    if (no_root) {
+        gid_t groups[2];
+        int ng = getgroups(2, groups);
+        if (getuid() != uid || geteuid() != uid || getgid() != gid || getegid() != gid)
+            die("--no-root: must already run as %u:%u (uid %d)", (unsigned)uid, (unsigned)gid, (int)getuid());
+        if (ng < 0 || ng > 1 || (ng == 1 && groups[0] != gid)) die("--no-root: supplementary groups remain");
+    } else if (getuid() != 0 || geteuid() != 0) {
+        die("must be started by root (uid %d)", (int)getuid());
+    }
     struct passwd *pw = getpwuid(uid);
     if (!pw || strncmp(pw->pw_name, POOL_PREFIX, strlen(POOL_PREFIX)) || strcmp(pw->pw_shell, "/usr/bin/false") ||
         pw->pw_gid != gid || (gid_t)uid != gid)
@@ -166,10 +184,12 @@ int main(int argc, char **argv)
     const char *why = helper_unsafe(helper);
     if (why) die("helper %s: %s", helper, why);
 
-    /* 2. Drop. */
-    if (setgroups(0, NULL) != 0) die("setgroups: %s", strerror(errno));
-    if (setgid(gid) != 0) die("setgid: %s", strerror(errno));
-    if (setuid(uid) != 0) die("setuid: %s", strerror(errno));
+    /* 2. Drop (done already with --no-root: only checked). */
+    if (!no_root) {
+        if (setgroups(0, NULL) != 0) die("setgroups: %s", strerror(errno));
+        if (setgid(gid) != 0) die("setgid: %s", strerror(errno));
+        if (setuid(uid) != 0) die("setuid: %s", strerror(errno));
+    }
     if (getuid() != uid || geteuid() != uid || getgid() != gid || getegid() != gid) die("ids did not change");
     if (setuid(0) == 0 || seteuid(0) == 0) die("root could be regained");
 

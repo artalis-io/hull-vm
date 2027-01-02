@@ -1004,6 +1004,7 @@ typedef struct Job {
     int exit_code, has_exit, signal_no, has_signal, recovered;
     double admitted_at, started_at, ended_at;
     int slot, fenced;
+    HvSlotHold hold;                       /* its slot generation in the ledger */
     HvVmSpec spec;
     HvVmRef vm;
     pid_t vm_pid;
@@ -1049,13 +1050,6 @@ static int jobs_active_of(uid_t uid)
 {
     int n = 0;
     for (Job *j = J.jobs; j; j = j->next) n += j->owner == uid && !JS_TERMINAL(j->state);
-    return n;
-}
-
-int hv_jobs_vms(void)
-{
-    int n = 0;
-    for (Job *j = J.jobs; j; j = j->next) n += j->slot >= 0 && !j->fenced;
     return n;
 }
 
@@ -1203,6 +1197,7 @@ static int job_write(Job *j)
     sh_json_write_key(w, "artifacts");
     write_artifacts(w, j);
     sh_json_write_kv_int(w, "slot", j->slot);
+    if (j->hold.gen[0]) sh_json_write_kv_string(w, "slot_generation", j->hold.gen);
     sh_json_write_kv_bool(w, "fenced", j->fenced);
     sh_json_write_key(w, "drives");
     sh_json_write_object_start(w);
@@ -1798,7 +1793,7 @@ static void job_start(void *ud)
         job_finish(j, JS_ABORTED, j->err.reason[0] ? j->err.reason : "transport");
         return;
     }
-    if (hv_priv_start(j->vm, &j->vm_pid, &cfd, &j->err) != 0) {
+    if (hv_priv_start(j->vm, &j->hold, &j->vm_pid, &cfd, &j->err) != 0) {
         j->vm_started = 1;
         job_finish(j, JS_ABORTED, j->err.reason[0] ? j->err.reason : "vmm_start");
         return;
@@ -1831,6 +1826,7 @@ static void job_prep_done(void *ud)
     if (j->cancel_requested) return job_finish(j, JS_CANCELLED, "cancelled before the VM started");
     HvVmSpec *sp = &j->spec;
     snprintf(sp->run_id, sizeof sp->run_id, "%s", j->id);
+    snprintf(sp->instance, sizeof sp->instance, "%s", j->hold.gen);
     snprintf(sp->kind, sizeof sp->kind, "job");
     snprintf(sp->kernel, sizeof sp->kernel, "%s", J.c->vm.kernel);
     snprintf(sp->rootfs, sizeof sp->rootfs, "%s", J.c->vm.build_rootfs);
@@ -2193,7 +2189,9 @@ static void job_finish(Job *j, int state, const char *reason)
     job_end_events(j);                     /* after J5: the end event reports it */
     if (j->vm_started) hv_priv_remove(j->vm);
     j->vm_started = 0;
-    if (j->slot >= 0 && !j->fenced) hv_manager_slot_free(J.m, j->slot);
+    /* The ledger releases the slot only on evidence; a VMM not seen to exit
+     * (fenced) leaves it fenced there. */
+    if (j->hold.slot >= 0) hv_priv_slot_end(&j->hold, j->vm_exited);
     if (!j->fenced) j->slot = -1;
     if (j->sink) {
         hv_logsink_free(j->sink);
@@ -2382,7 +2380,7 @@ static void h_jobs(KlHttpRequest *req, KlHttpResponse *res, void *ud)
     JobReq r;
     int64_t eff[HV_LIM_VALUED];
     Input *in = NULL;
-    int slot = -1;
+    HvSlotHold hold = {.slot = -1};
     if (job_shape(v, &r, &e) == 0 &&
         hv_admit_limits(&J.facts, &J.table, r.lim.req, r.lim.req_set, r.lim.mandatory, eff, &e) == 0) {
         if (!J.facts.jobs)
@@ -2397,8 +2395,10 @@ static void h_jobs(KlHttpRequest *req, KlHttpResponse *res, void *ud)
         else if ((in = job_input(uid, &r, eff, &e)) == NULL)
             ;
         else if (hv_manager_vms_total(J.m) >= J.c->limits.max_runs ||
-                 (slot = hv_manager_slot_alloc(J.m)) < 0)
+                 hv_priv_slot_reserve(HV_LO_JOB, id, &hold, &e) != 0) {
+            hv_err_clear(&e);
             hv_err_set(&e, HV_BUSY, "no_slots", "no free VM slot; retry later with a new op");
+        }
     }
     sh_arena_free(a);
     if (e.code) {
@@ -2420,7 +2420,8 @@ static void h_jobs(KlHttpRequest *req, KlHttpResponse *res, void *ud)
     snprintf(j->input, sizeof j->input, "%s", in->id);
     snprintf(j->manifest, sizeof j->manifest, "%s", in->manifest);
     j->state = JS_ADMITTED;
-    j->slot = slot;
+    j->slot = hold.slot;
+    j->hold = hold;
     j->timer = -1;
     j->flush_timer = -1;
     j->ev.fd = -1;
@@ -2436,7 +2437,7 @@ static void h_jobs(KlHttpRequest *req, KlHttpResponse *res, void *ud)
         job_write(j) != 0) {
         hv_evlog_close(&j->ev);
         hv_rmtree(j->dir);
-        hv_manager_slot_free(J.m, slot);
+        hv_priv_slot_end(&hold, 0);    /* reserved, nothing made: abandoned on evidence */
         free(j->receipt);
         free(j);
         hv_err_set(&e, HV_FAILED, "journal", "cannot record the job");
@@ -2991,6 +2992,12 @@ static Job *job_load(const char *dir, const char *name)
     snprintf(j->manifest, sizeof j->manifest, "%s", man);
     j->state = state;
     j->slot = (int)slot;
+    j->hold.slot = -1;
+    const char *sg = hv_json_str(v, "slot_generation");
+    if (slot >= 0 && sg && strlen(sg) == HV_LEDGER_GEN_LEN) {
+        j->hold.slot = (int)slot;
+        memcpy(j->hold.gen, sg, sizeof j->hold.gen);
+    }
     j->timer = -1;
     j->flush_timer = -1;
     j->ev.fd = -1;
@@ -3122,14 +3129,16 @@ static void job_recover_live(Job *j)
     }
     if (!j->stale_gone) {
         /* Not confirmed gone: never reuse its slot until it is. */
-        j->fenced = j->slot >= 0 && hv_manager_slot_take(J.m, j->slot) >= 0;
+        j->fenced = j->slot >= 0;      /* the ledger keeps its slot fenced until evidence */
         j->state = JS_UNKNOWN;
         snprintf(j->reason, sizeof j->reason, "vmm_not_confirmed_gone");
         j->ended_at = hv_wall();
         return;
     }
     int st = -1;
-    if (j->spec.ndrives == 2 && j->slot >= 0 && hv_manager_slot_take(J.m, j->slot) >= 0) {
+    /* Before serving, the ledger still naming this job's generation means no
+     * one else has the slot: its uid is the job's alone for the extraction. */
+    if (j->spec.ndrives == 2 && j->slot >= 0 && hv_priv_slot_held(&j->hold)) {
         /* The same slot, so extraction runs as the uid the job ran as. Only
          * the out drive was kept, and only it is read: the VM is prepared
          * with it alone (a copy: the journal keeps naming both). */
@@ -3137,6 +3146,7 @@ static void job_recover_live(Job *j)
         sp->drives[0] = sp->drives[1];
         sp->ndrives = 1;
         snprintf(sp->run_id, sizeof sp->run_id, "%s", j->id);
+        snprintf(sp->instance, sizeof sp->instance, "%s", j->hold.gen);
         snprintf(sp->kind, sizeof sp->kind, "job");
         snprintf(sp->kernel, sizeof sp->kernel, "%s", J.c->vm.kernel);
         snprintf(sp->rootfs, sizeof sp->rootfs, "%s", J.c->vm.build_rootfs);
@@ -3156,7 +3166,6 @@ static void job_recover_live(Job *j)
             hv_priv_remove(vm);
         }
         hv_err_clear(&e);
-        hv_manager_slot_free(J.m, j->slot);
     }
     if (j->forced >= 0) {
         /* A stop was recorded first: it is the outcome, whatever the guest
@@ -3270,8 +3279,6 @@ int hv_jobs_recover(int *jobs_ended)
             (*jobs_ended)++;
             if (!j->fenced) j->slot = -1;
             job_write(j);
-        } else if (j->fenced) {
-            hv_manager_slot_take(J.m, j->slot);
         }
         /* Its output to events, then its end: a job that ended before the
          * restart and has no end event yet (a crash between J5 and the end)
@@ -3347,6 +3354,7 @@ void hv_jobs_shutdown(void)
         j->state = j->forced >= 0 ? j->forced : JS_ABORTED;
         if (j->state == JS_ABORTED) snprintf(j->reason, sizeof j->reason, "runner_shutdown");
         j->ended_at = hv_wall();
+        if (j->hold.slot >= 0) hv_priv_slot_end(&j->hold, j->vm_exited);
         if (!j->fenced) j->slot = -1;
         job_write(j);
         job_end_events(j);

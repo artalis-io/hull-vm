@@ -177,6 +177,15 @@ static int vz_start(const HvConfig *c, HvVm *vm, HvErr *e)
         if (null >= 0) dup2(null, 0);
         dup2(cp[1], 1);
         dup2(cp[1], 2);
+        hv_gate_child(vm);                 /* the launch gate: exits unless authorized */
+        /* Option A (slot-ledger proposal §12): the child itself drops to the
+         * slot's pool identity, then execs the wrapper in its no-root mode. */
+        if (vm->be.jailed) {
+            if (setgroups(0, NULL) != 0 || setgid(vm->be.gid) != 0 || setuid(vm->be.uid) != 0) _exit(126);
+            if (getuid() != vm->be.uid || geteuid() != vm->be.uid || getgid() != vm->be.gid ||
+                getegid() != vm->be.gid || setuid(0) == 0)
+                _exit(126);
+        }
         hv_close_from3();
         if (chdir(vm->be.root) != 0) _exit(126);
         sigset_t none;
@@ -285,6 +294,37 @@ static int vz_meta_json(HvVm *vm, ShJsonWriter *w)
     return sh_json_write_object_end(w);
 }
 
+/* The slot ledger's evidence kind: the pool uid (§12). There is no cheap
+ * predicate for the loop: a VZ slot is fenced at its VM's end and released
+ * by the ordered termination protocol (§12.3, vz_reclaim), which blocks and
+ * so runs only on a worker (the scheduler's probes) or at startup. */
+static HvLedgerEvidence vz_evidence_kind(const HvConfig *c) { (void)c; return HV_LE_POOL; }
+/* §7 step 5: no process with the slot's pool uid (a complete sysctl table).
+ * A slot that is not quiet is fenced; nothing here releases one. */
+/* §7 step 6: the pool's per-VM resources are its accounts. Those inside
+ * the range are the slots' (the quiet check); those outside are orphans. */
+static int vz_orphans(const HvConfig *c, int (*named)(void *ctx, const char *name), void *ctx)
+{
+    (void)named;
+    (void)ctx;
+    if (strcmp(c->vm.isolation, "sandbox")) return 0;
+    return hv_pool_orphans(c);
+}
+/* §12.3, on a worker or at startup only (blocking). */
+static int vz_reclaim(const HvConfig *c, const HvSlotRec *r, const char *caller)
+{
+    if (strcmp(c->vm.isolation, "sandbox") || r->evidence != HV_LE_POOL) return HV_EV_UNKNOWN;
+    return hv_pool_reclaim(c, r, caller);
+}
+static void vz_quiet(const HvConfig *c, int n, signed char *q)
+{
+    if (strcmp(c->vm.isolation, "sandbox")) {
+        memset(q, 1, (size_t)n);
+        return;
+    }
+    hv_uids_quiet((uid_t)c->vm.sandbox_uid_base, n, q);
+}
+
 static const HvBackend VZ = {
     .name = "vz",
     .hypervisor = "hvf",
@@ -299,6 +339,11 @@ static const HvBackend VZ = {
     .kill = vz_kill,
     .cleanup = vz_cleanup,
     .reap_stale = vz_reap_stale,
+    .evidence_kind = vz_evidence_kind,
+    .evidence = NULL,
+    .quiet = vz_quiet,
+    .reclaim = vz_reclaim,
+    .orphans = vz_orphans,
     .sweep = vz_sweep,
     .meta_json = vz_meta_json,
 };

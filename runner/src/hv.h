@@ -19,8 +19,12 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>
+#include <grp.h>
+#include <pwd.h>
 
 #include <keel/keel.h>
+#include "ledger.h"
+#include <stdio.h>
 #include <sh_json.h>
 
 #define HV_VERSION "0.5.0"
@@ -99,6 +103,8 @@ int  hv_check_host_file(const char *path, int system, HvErr *e);
  * on the way to it, before and after resolving links, owned by root (or by
  * `owner`) and not writable by group or others. 0, or -1 with insecure_path. */
 int  hv_check_trusted_path(const char *path, uid_t owner, HvErr *e);
+/* The same walk to a directory, which must itself be one (not a link). */
+int  hv_check_trusted_dir(const char *path, uid_t owner, HvErr *e);
 /* Whether code acting for `uid` (an extracting or caller uid) must drop to
  * it: whenever this runner is root and `uid` is not (system mode, or a root
  * dev runner whose VMs run as their own accounts). */
@@ -133,6 +139,7 @@ typedef struct {
     const char *cwd;
     uid_t uid; gid_t gid; int drop;     /* drop to uid/gid (no supplementary groups) */
     int timeout_s;
+    uint64_t deadline_ms;               /* > 0: an absolute bound (hv_now_ms), in place of timeout_s */
     size_t out_max;                     /* combined stdout+stderr capture */
     int stdout_fd;                      /* >= 0: stdout goes here, not captured */
     uint64_t fsize_max;                 /* > 0: RLIMIT_FSIZE for the child (SIGXFSZ ends it) */
@@ -144,10 +151,36 @@ int hv_run(const HvSpawn *s, int *status_out, char **out, size_t *out_len);  /* 
  * uid can stop itself, so a plain waitpid could block forever. Returns 1 if it
  * had to kill, 0 if the child exited by itself, -1 on error. */
 int hv_reap_bounded(pid_t pid, int group, int *status, uint64_t deadline_ms);
+
+/* Account lookups that are safe on any thread (getpwuid_r, getpwnam_r,
+ * getgrnam_r): the record and its strings live in storage this call owns
+ * (buf), valid until hv_pw_free / hv_gr_free. The buffer starts at cap
+ * bytes (0: 1024) and doubles on ERANGE up to HV_LOOKUP_MAX. Returns 0
+ * found, 1 no such entry, -1 the lookup failed (errno; ERANGE past the
+ * bound): callers fail closed on both 1 and -1, and say which. */
+#define HV_LOOKUP_MAX (1u << 20)
+typedef struct { struct passwd pw; char *buf; size_t cap; } HvPw;
+typedef struct { struct group gr; char *buf; size_t cap; } HvGr;
+int  hv_getpwuid(uid_t uid, HvPw *o);
+int  hv_getpwnam(const char *name, HvPw *o);
+int  hv_getgrnam(const char *name, HvGr *o);
+void hv_pw_free(HvPw *o);
+void hv_gr_free(HvGr *o);
 /* Process identity (host plumbing): a value that differs between two
  * processes that had the same pid. 0 if the process does not exist. Linux:
  * /proc/<pid>/stat start time; macOS: sysctl KERN_PROC start time. */
 uint64_t hv_proc_starttime(pid_t pid);
+/* Whether any process has uid u (Linux: real, effective or saved, /proc;
+ * macOS: effective or real, sysctl). Errors count as yes. */
+int hv_uid_has_process(uid_t u);
+/* The same for every uid in [base, base + n) in one pass: busy[i] = 1 if
+ * uid base + i has a process. 0, or -1 if the table cannot be read (every
+ * uid unknown). */
+int hv_uids_busy(uid_t base, int n, unsigned char *busy);
+/* The ledger's quiet answer (HvBackend.quiet) for n slots with uids base..:
+ * q[s] = 1 no process, 0 a process, -1 unknown. */
+void hv_uids_quiet(uid_t base, int n, signed char *q);
+
 
 /* ── config / trust / policy ────────────────────────────────────────────── */
 
@@ -282,6 +315,13 @@ int hv_copy_in(const HvConfig *c, const char *src, int is_file, const char *dest
                HvErr *e);
 int hv_stage_worker_main(int argc, char **argv);            /* "stage-worker" mode */
 int hv_parse_worker_main(int argc, char **argv);            /* "parse-worker" mode */
+/* A ledger file's checked bytes, parsed by the sealed worker as the helper
+ * uid; a fixed-size binary answer that the caller accepts only through
+ * hv_ledger_accept (helpers.c). */
+int hv_ledger_worker(const HvConfig *c, int marker, const char *bytes, size_t len, uint64_t request,
+                     int slot, void *answer, size_t answer_size, HvErr *e);
+int hv_ledger_worker_batch(const HvConfig *c, int n, const int *slots, const char *const *bytes,
+                           const size_t *lens, uint64_t request_base, HvLedgerAnswer *answers, HvErr *e);
 /* Untrusted JSON (package.sig, a build guest's result.json) is parsed only by
  * the sealed parse worker (parse_worker.c), run as uid/gid (drop=1) with the
  * file on its stdin. *out is the worker's fixed-shape summary (an object with
@@ -329,17 +369,13 @@ int hv_mkfs_ext4(const HvConfig *c, const char *tree, const char *img, const cha
 
 /* ── backend ────────────────────────────────────────────────────────────── */
 
-/* slots.c: the VM slot table (n entries, 0 free, 1 in use). hv_slot_alloc
- * takes the lowest free slot, or returns -1 when none is free (nothing
- * changes). hv_slot_free of a free or out-of-range slot changes nothing. */
-int hv_slot_alloc(unsigned char *slots, int n);
-void hv_slot_free(unsigned char *slots, int n, int s);
-/* A run's slot at finalize: released (and *slot = -1) unless its VMM was
- * started and has not been seen to exit; returns 1 if released. At the VMM's
- * exit: a slot finalize had to keep is released then. Together they keep a
- * slot from being reused while its VMM may be alive. */
-int hv_slot_release_at_finalize(unsigned char *slots, int n, int *slot, int vm_started, int vm_gone);
-void hv_slot_release_at_exit(unsigned char *slots, int n, int *slot, int finalized);
+/* slots.c: when a holder ends its slot hold (the ledger releases the slot
+ * on evidence). Each returns 1 and clears *slot if the holder must call
+ * hv_priv_slot_end now; 0 (nothing changed) otherwise.
+ *   at finalize: not while a started VMM is unreaped (vm_started && !vm_gone);
+ *   at exit: the VMM was reaped and finalize already ran (it kept the hold). */
+int hv_slot_release_at_finalize(int *slot, int vm_started, int vm_gone);
+int hv_slot_release_at_exit(int *slot, int finalized);
 
 /* The guest contract's guest-initiated ports (docs/architecture.md): a run's
  * egress stream, and a job's stdout and stderr (raw bytes). A backend whose
@@ -355,6 +391,9 @@ typedef struct {
     char kernel[512], rootfs[512];
     HvDrive drives[4]; int ndrives;
     int vcpus, mem_mib, slot;
+    /* The slot generation this VM runs under (the ledger's): names its jail
+     * and per-VM cgroup. Empty: the run id does (a pre-ledger record). */
+    char instance[HV_LEDGER_GEN_LEN + 1];
     char guest_args[256];                   /* "hullvm.mode=run hullvm.port=8080 ..." */
     char log_path[512];
 } HvVmSpec;
@@ -374,8 +413,23 @@ typedef struct HvVm {
     HvVmSpec spec;                          /* what the core asks for */
     pid_t pid; int exited;                  /* the VMM process, as the core watches it */
     int console_fd;                         /* read end of the VMM's stdout/stderr, or -1 */
+    /* The launch gate (slot-ledger proposal §6), set by the authorizer
+     * (hv_priv_start) for the one start call: the forked child waits on it
+     * with hv_gate_child before it execs anything. */
+    int gated, gate_r, gate_w;
     HvVmPriv be;                            /* backend-private */
 } HvVm;
+
+/* A run's, build's or job's hold on one slot generation in the slot ledger
+ * (priv_ledger.c). */
+typedef struct { int slot; char gen[HV_LEDGER_GEN_LEN + 1]; } HvSlotHold;   /* slot -1: none */
+
+/* In a backend's forked VMM child, after stdio is set up and before
+ * hv_close_from3 and exec: close the gate's write end, read exactly one
+ * byte (no retry on EINTR). 'g' returns (the authorizer recorded T2); EOF
+ * exits 120 (the authorizer is gone or refused), any other byte 121, a read
+ * error 122. The child never execs otherwise. A VM without a gate: returns. */
+void hv_gate_child(const HvVm *vm);
 
 /* A VM on the privileged side: its slot, and a generation that changes each
  * time the slot is prepared, so a stale reference is refused. */
@@ -423,6 +477,10 @@ typedef struct {
     int kept;
 } HvKeep;
 
+/* Termination evidence for one slot generation (docs/proposals/
+ * 2026-12-30-slot-ledger.md §8): only GONE releases a slot. */
+enum { HV_EV_GONE = 0, HV_EV_ALIVE = 1, HV_EV_UNKNOWN = -1 };
+
 typedef struct HvBackend {
     const char *name;
     const char *hypervisor;      /* what the VMM needs ("kvm"), probed by host.c; NULL: no VM */
@@ -464,6 +522,24 @@ typedef struct HvBackend {
      * that drive is kept first (HvKeep). Returns 1 if it killed a live VMM, 0
      * if there was none. */
     int  (*reap_stale)(const HvConfig *c, const ShJsonValue *meta, HvKeep *keep);
+    /* The slot ledger's evidence kind for this backend's slots, and whether
+     * the generation a record names is gone (HV_EV_*), from kernel or OS
+     * state only. NULL evidence: always unknown (the slot stays fenced). */
+    HvLedgerEvidence (*evidence_kind)(const HvConfig *c);
+    int  (*evidence)(const HvConfig *c, const HvSlotRec *r);
+    /* §7 step 5, for slots 0..n-1 at once (one process-table pass, not one
+     * per slot): q[s] = 1 if slot s's identity (its jail or pool uid) has no
+     * process, 0 if one does, -1 unknown. NULL: quiet (no separate identity). */
+    void (*quiet)(const HvConfig *c, int n, signed char *q);
+    /* §7 step 6: end every per-VM resource that `named` does not claim
+     * (named(ctx, name) != 0: an outstanding generation's). Returns the
+     * ones that could not be ended. NULL: none to check. */
+    int  (*orphans)(const HvConfig *c, int (*named)(void *ctx, const char *name), void *ctx);
+    /* A blocking reclamation of one generation (macOS §12.3: seconds, a
+     * privileged command): HV_EV_*. Called only where blocking is allowed
+     * (startup reconciliation; the scheduler's workers), never on the loop,
+     * where `evidence` is used. NULL: `evidence` everywhere. */
+    int  (*reclaim)(const HvConfig *c, const HvSlotRec *r, const char *caller);
     /* At startup, after reap_stale, with nothing live: remove everything this
      * backend could have left (records or not). Returns the VMMs it killed. */
     int  (*sweep)(const HvConfig *c);
@@ -550,6 +626,62 @@ void hv_cgroup_remove(const HvConfig *c, const char *run_id);
  * remove the cgroups. Returns the cgroups that still held processes. */
 int  hv_cgroup_sweep(const HvConfig *c);
 void hv_cgroup_expose(const HvConfig *c, const char *run_id);
+/* The slot ledger's Linux evidence (proposal §6, §8): the per-VM cgroup
+ * <cgroup_vms>/<generation>, made after T1 (hv_cgroup_vm_create: refuses an
+ * existing one), the VMM forked straight into it (hv_fork_into_cgroup:
+ * clone3(CLONE_INTO_CGROUP), no fallback), and the predicate: gone iff the
+ * runner's current subtree is cgroup2 and <generation> is absent, or
+ * reports populated 0 and is removed, and no process has the slot's uid;
+ * alive iff populated 1 (cgroup.kill is written); unknown otherwise. */
+int  hv_cgroup_vm_create(const HvConfig *c, const char *instance, HvErr *e);
+int  hv_cgroup_vm_open(const HvConfig *c, const char *instance);
+pid_t hv_fork_into_cgroup(int cgfd);
+int  hv_cgroup_evidence(const HvConfig *c, const HvSlotRec *r);
+/* Every cgroup under cgroup_vms not claimed by `named`: killed
+ * (cgroup.kill), waited for (bounded) and removed. Returns those left. */
+int  hv_cgroup_orphans(const HvConfig *c, int (*named)(void *ctx, const char *name), void *ctx);
+
+/* pool_reclaim.c: the macOS termination protocol (slot-ledger proposal §12.2,
+ * §12.3). Automatic release is a build setting (HV_POOL_RECLAIM_AUTO, off by
+ * default; on only in a qualification candidate): on, every caller runs the
+ * same steps and needs the same evidence. */
+int hv_pool_reclaim_auto(void);   /* the build's setting: 0 or 1 */
+/* U from configuration and the record only, every check of §12.2: 0 or -1 (why). */
+int hv_pool_uid_ok(const HvConfig *c, int slot, uint32_t rec_uid, char *why, size_t n);
+/* `launchctl bootout user/U` for slot and generation: U validated, each run
+ * classified and audited (the event log). The whole teardown has a hard 2 s
+ * monotonic budget from its first attempt: each run may use only what is
+ * left of it (past that the run is killed and reaped: the wrapper's timeout,
+ * never an exit status), each retry interval is clamped to it, and no run
+ * starts once it is spent. Only launchd's transient "tearing down" is
+ * retried, every 100 ms. HV_BOOTOUT_TORN_DOWN (exit 0, the domain absent
+ * included) or HV_BOOTOUT_FAILED (anything else, the budget spent included). */
+int hv_pool_bootout(const HvConfig *c, int slot, const char *gen, uint32_t rec_uid, const char *caller);
+/* A complete snapshot of the processes whose effective or real uid is u
+ * (proc_listpids by uid and by ruid, each retried until a call returns fewer
+ * than the buffer holds): 0 with *count (and up to cap pids), or -1 if
+ * incomplete. */
+int hv_pool_snapshot(uid_t u, pid_t *pids, int cap, int *count);
+/* 0.5 s for launchd to drop torn-down domains (an observed bound, macOS 26;
+ * production 0002a4c's settle), before the final enumeration. */
+void hv_pool_settle(void);
+/* §12.3's sequence for one generation: the helper gone, the domain torn
+ * down, a complete empty snapshot, 0.5 s for launchd to drop the domain and
+ * a second complete empty snapshot; a remaining process of U is killed (its
+ * uid verified) and the teardown and snapshots repeated, 3 rounds at most.
+ * Returns the decision (HV_EV_*), logged, with the step it stopped at.
+ * act 0: observe only (the helper's identity and a snapshot; no teardown,
+ * no kill, never "gone"). */
+int hv_pool_reclaim_decide(const HvConfig *c, const HvSlotRec *r, const char *caller, int act, const char **step);
+/* The caller of an operator's `ledger release`. The scheduler is "probe",
+ * startup "reconcile". */
+#define HV_RECLAIM_OPERATOR "operator"
+/* The sequence for the backend: acting, for every caller, with automatic
+ * release on; with it off, only the operator acts and nothing is released. */
+int hv_pool_reclaim(const HvConfig *c, const HvSlotRec *r, const char *caller);
+/* §7 step 6 on macOS: processes on _hullvm* accounts outside the configured
+ * range, ended; returns the accounts left with one (or not enumerable). */
+int hv_pool_orphans(const HvConfig *c);
 
 /* ── capped logs ────────────────────────────────────────────────────────── */
 
@@ -663,7 +795,11 @@ int  hv_priv_hull_verify(const char *pkg_dir, const char *app, const char *key_h
 int  hv_priv_seal(const char *root, HvFileSet *fs, gid_t group, int private_, HvErr *e);
 int  hv_priv_prepare(const HvVmSpec *spec, HvVmRef *ref, HvErr *e);   /* spec->slot */
 int  hv_priv_listen(HvVmRef ref, uint32_t port, HvErr *e);
-int  hv_priv_start(HvVmRef ref, pid_t *pid, int *console_fd, HvErr *e);
+/* Start the VM's VMM behind the launch gate: fork, record T2 for hold
+ * (durable), and only then authorize the child to exec. If T2 cannot be
+ * recorded the child is refused (it exits 120) and the start still returns
+ * 0 with its pid: the process exists until the caller reaps it. */
+int  hv_priv_start(HvVmRef ref, const HvSlotHold *hold, pid_t *pid, int *console_fd, HvErr *e);
 int  hv_priv_dial(KlEventCtx *ev, HvVmRef ref, uint32_t port, int timeout_ms, HvDialCb cb, void *ud);
 int  hv_priv_stop(HvVmRef ref);
 int  hv_priv_kill(HvVmRef ref);
@@ -686,6 +822,41 @@ int  hv_priv_sweep(void);                     /* VMMs killed */
 int  hv_priv_stage_capped(const char *src, int is_file, const char *dest_dir, uid_t uid, gid_t gid,
                           int drop, const HvStageCaps *caps, HvFileSet *out, HvErr *e);
 void hv_priv_facts(HvHostFacts *f);           /* what this host enforces */
+const HvConfig *hv_priv_config(void);
+const HvBackend *hv_priv_backend(void);
+
+/* The slot ledger (priv_ledger.c, docs/proposals/2026-12-30-slot-ledger.md).
+ * A run, build or job holds one slot generation; it never frees the slot
+ * itself: it ends its hold, and the slot is released only on evidence. */
+int  hv_priv_ledger_open(HvErr *e);           /* startup, before recovery: -1 refuses to serve */
+int  hv_priv_slot_reserve(int owner_kind, const char *owner_id, HvSlotHold *h, HvErr *e);   /* T1 */
+int  hv_priv_slot_launched(const HvSlotHold *h, pid_t pid, HvErr *e);                    /* T2 */
+/* The owner is done with the slot; exit_seen: it reaped the VMM. h cleared. */
+void hv_priv_slot_end(HvSlotHold *h, int exit_seen);
+int  hv_priv_slot_held(const HvSlotHold *h);  /* the ledger still names this generation */
+int  hv_priv_slots_used(void);                /* §2 `used`: every slot not durably released */
+int  hv_priv_ledger_reconcile(void);          /* after recovery (§7 steps 4-6); slots left fenced */
+/* After reconciliation: 0 if the runner may serve; -1 (why in e) if an
+ * orphan could not be ended (§7 step 6). */
+int  hv_priv_ledger_ok(HvErr *e);
+int  hv_ledger_pid_evidence(const HvSlotRec *r);   /* the development evidence (§8) */
+/* The re-probe schedule (§8): on the loop, hv_priv_ledger_due marks up to
+ * max due slots in flight (at most one per slot generation) and returns
+ * them; each runs on a worker (hv_priv_ledger_probe_run: evidence only,
+ * may block) and is applied on the loop (hv_priv_ledger_probe_done: only to
+ * the same generation and seq, else discarded as stale). Backoff 1 s,
+ * doubling, 30 s cap, never stopping. */
+typedef struct { int slot; uint64_t attempt; HvSlotRec rec; int ev; } HvProbe;
+int  hv_priv_ledger_due(uint64_t now_ms, HvProbe *out, int max);
+void hv_priv_ledger_probe_run(HvProbe *p);
+void hv_priv_ledger_probe_done(HvProbe *p, uint64_t now_ms);
+int  hv_priv_ledger_probe_now(int slot);      /* reset a slot's backoff (ledger probe) */
+void hv_priv_ledger_health(ShJsonWriter *w, uint64_t now_ms);
+/* §9 step 1: no T1 after this returns (reserve refuses "draining"). */
+void hv_priv_ledger_drain(void);
+/* The ledger admin commands (§9, §10), with the runner stopped except for
+ * status: argv[0] is "status" or "release". 0 or -1 (e). */
+int  hv_priv_ledger_admin(int argc, char **argv, FILE *out, HvErr *e);
 
 typedef struct HvManager HvManager;
 HvManager *hv_manager_new(HvConfig *c, const HvBackend *be, KlHttpServer *srv,
@@ -708,9 +879,6 @@ void hv_reply_finish(HvReply *r, int status, char *body /* taken */);
 KlEventCtx *hv_manager_ev(HvManager *m);
 /* VM slots, shared by runs, builds and jobs. alloc: the lowest free slot, or
  * -1. take: that slot if it is free (recovery and fencing), else -1. */
-int  hv_manager_slot_alloc(HvManager *m);
-int  hv_manager_slot_take(HvManager *m, int s);
-void hv_manager_slot_free(HvManager *m, int s);
 int  hv_manager_vms_total(HvManager *m);     /* live VMs: runs, builds and jobs */
 
 /* hull-vm-jobs/1 (jobs.c): capability discovery, operation records, inputs,
@@ -728,7 +896,6 @@ void hv_jobs_reap(void);                      /* startup, before the purge and t
 int  hv_jobs_recover(int *jobs_ended);        /* before the API serves; operations failed */
 void hv_jobs_gc(void);
 int  hv_jobs_register(KlHttpServer *srv);
-int  hv_jobs_vms(void);                       /* jobs holding a slot */
 void hv_jobs_shutdown(void);                  /* kill and record every live job's VMM */
 
 #endif /* HV_H */

@@ -47,14 +47,18 @@ static int j_setup(HvConfig *c, HvErr *e)
 #endif
 }
 
+/* The jail's and the per-VM cgroup's name: the slot generation, or the run
+ * id for a VM recorded before the ledger. */
+static const char *jail_id(const HvVm *vm) { return vm->spec.instance[0] ? vm->spec.instance : vm->spec.run_id; }
+
 static int j_place(const HvConfig *c, HvVm *vm, const char *vmm, HvErr *e)
 {
     vm->be.jailed = 1;
     vm->be.confiner = "jailer";
     vm->be.uid = (uid_t)(c->vm.jail_uid_base + vm->spec.slot);
     vm->be.gid = (gid_t)(c->vm.jail_uid_base + vm->spec.slot);
-    if (snprintf(vm->be.root, sizeof vm->be.root, "%s/%s/%s/root", c->vm.jail_base, vmm,
-                 vm->spec.run_id) >= (int)sizeof vm->be.root) {
+    if (snprintf(vm->be.root, sizeof vm->be.root, "%s/%s/%s/root", c->vm.jail_base, vmm, jail_id(vm)) >=
+        (int)sizeof vm->be.root) {
         hv_err_set(e, HV_FAILED, "confine", "jail path too long");
         return -1;
     }
@@ -66,6 +70,9 @@ static int j_place(const HvConfig *c, HvVm *vm, const char *vmm, HvErr *e)
         hv_err_set(e, HV_FAILED, "confine", "cannot chown %s", vm->be.root);
         return -1;
     }
+    /* The per-VM cgroup, after T1 and before the only fork (slot-ledger
+     * proposal §6): the jailer uses it as it is (--parent-cgroup, --id). */
+    if (vm->spec.instance[0] && hv_cgroup_vm_create(c, vm->spec.instance, e) != 0) return -1;
     return 0;
 }
 
@@ -90,7 +97,7 @@ static int j_wrap(const HvConfig *c, HvVm *vm, const char *exec, const char **ar
     int k = 0;
     argv[k++] = c->vm.jailer;
     argv[k++] = "--id";
-    argv[k++] = vm->spec.run_id;
+    argv[k++] = jail_id(vm);
     argv[k++] = "--exec-file";
     argv[k++] = exec;
     argv[k++] = "--uid";
@@ -108,7 +115,7 @@ static int j_wrap(const HvConfig *c, HvVm *vm, const char *exec, const char **ar
 
 static void j_ready(const HvConfig *c, const HvVm *vm)
 {
-    hv_cgroup_expose(c, vm->spec.run_id);
+    hv_cgroup_expose(c, jail_id(vm));
 }
 
 /* The jail is <base>/<vmm>/<run>/root: remove its top, from the recorded root
@@ -186,15 +193,26 @@ static const HvConfiner JAILER = {
  * knows), so an accountless uid cannot be used. */
 #define SB_PREFIX "_hullvm"
 
+/* On launch workers, concurrently with the ledger's probes: the reentrant
+ * lookup, into storage this call owns. */
 static int sb_pool_account(uid_t uid, char *why, size_t n)
 {
-    struct passwd *pw = getpwuid(uid);
-    if (!pw) return snprintf(why, n, "uid %u has no account (the installer creates the pool)", uid), -1;
-    if (strncmp(pw->pw_name, SB_PREFIX, strlen(SB_PREFIX)) != 0 || strcmp(pw->pw_shell, "/usr/bin/false") ||
-        pw->pw_gid != (gid_t)uid || uid == 0)
-        return snprintf(why, n, "uid %u is %s (shell %s, gid %u): not a " SB_PREFIX "* pool account",
-                        uid, pw->pw_name, pw->pw_shell, (unsigned)pw->pw_gid), -1;
-    return 0;
+    HvPw a = {0};
+    int lr = hv_getpwuid(uid, &a);
+    if (lr != 0)
+        return snprintf(why, n, lr > 0 ? "uid %u has no account (the installer creates the pool)"
+                                       : "uid %u: the account lookup failed", uid), -1;
+    const struct passwd *pw = &a.pw;
+    int rc = 0;
+    if (!pw->pw_name || !pw->pw_shell || strncmp(pw->pw_name, SB_PREFIX, strlen(SB_PREFIX)) != 0 ||
+        strcmp(pw->pw_shell, "/usr/bin/false") || pw->pw_gid != (gid_t)uid || uid == 0)
+    {
+        snprintf(why, n, "uid %u is %s (shell %s, gid %u): not a " SB_PREFIX "* pool account", uid,
+                 pw->pw_name ? pw->pw_name : "?", pw->pw_shell ? pw->pw_shell : "?", (unsigned)pw->pw_gid);
+        rc = -1;
+    }
+    hv_pw_free(&a);
+    return rc;
 }
 
 /* Number of processes running as uid, or -1. */
@@ -214,40 +232,6 @@ static int sb_uid_procs(uid_t uid)
     (void)uid;
     return -1;
 #endif
-}
-
-/* End the account's launchd user domain: the per-user agents (distnoted, lsd,
- * trustd, ...) launchd starts for it outlive the helper, and a later VM on the
- * same account must not share them. Blocking: workers and startup only.
- * Returns the processes still running as uid afterwards (0 = clean), or -1.
- *
- * Nothing running as the uid means no agent to share: no bootout then. A
- * bootout of an absent domain creates it and tears it down asynchronously,
- * and a helper started in that window fails inside Virtualization.framework
- * (launchd: "Domain is tearing down"). After a real bootout, launchd removes
- * the domain shortly after its last process exits: wait for that too. */
-#define SB_DOMAIN_SETTLE_US 500000
-static int sb_bootout(uid_t uid)
-{
-    int running = sb_uid_procs(uid);
-    if (running <= 0) return running;
-    char dom[32];
-    snprintf(dom, sizeof dom, "user/%u", (unsigned)uid);
-    const char *argv[] = {"/bin/launchctl", "bootout", dom, NULL};
-    const char *envp[] = {"PATH=/usr/bin:/bin", NULL};
-    HvSpawn sp = {.argv = argv, .envp = envp, .timeout_s = 20, .out_max = 4096, .stdout_fd = -1};
-    int st = 0;
-    (void)hv_run(&sp, &st, NULL, NULL);       /* "no such domain" is fine: checked below */
-    for (int i = 0; i < 40; i++) {            /* up to 4 s for its processes to go */
-        int left = sb_uid_procs(uid);
-        if (left < 0) return left;
-        if (left == 0) {
-            usleep(SB_DOMAIN_SETTLE_US);      /* then for launchd to drop the domain */
-            return sb_uid_procs(uid);
-        }
-        usleep(100000);
-    }
-    return sb_uid_procs(uid);
 }
 
 static int sb_setup(HvConfig *c, HvErr *e)
@@ -305,13 +289,14 @@ static int sb_place(const HvConfig *c, HvVm *vm, const char *vmm, HvErr *e)
                    vm->spec.slot < 0 || vm->spec.slot >= c->vm.sandbox_uid_count ? "out of range" : why);
         return -1;
     }
-    /* The slot is free (the manager's table), so no VMM runs as this uid; what
-     * may remain is the last VM's launchd user domain. Fail closed if anything
-     * still runs as the uid after ending it. */
-    int left = sb_bootout(vm->be.uid);
+    /* The slot is released in the ledger, so its reclamation tore the pool
+     * domain down. The bootout runs only inside
+     * reclamation (slot-ledger proposal §12.2), never here: fail closed if
+     * anything still runs as the uid. */
+    int left = sb_uid_procs(vm->be.uid);
     if (left != 0) {
-        hv_err_set(e, HV_FAILED, "confine", "uid %u: %d process(es) still running as it after "
-                   "launchctl bootout", (unsigned)vm->be.uid, left);
+        hv_err_set(e, HV_FAILED, "confine", "uid %u: %s still running as it", (unsigned)vm->be.uid,
+                   left < 0 ? "cannot tell whether a process is" : "a process is");
         return -1;
     }
     if (snprintf(vm->be.root, sizeof vm->be.root, "%s/%s", c->vm.sandbox_base, vm->spec.run_id) >=
@@ -348,6 +333,7 @@ static int sb_wrap(const HvConfig *c, HvVm *vm, const char *exec, const char **a
     snprintf(store[1], 96, "%u", (unsigned)vm->be.gid);
     int k = 0;
     argv[k++] = c->vm.sandbox_wrapper;
+    argv[k++] = "--no-root";                  /* option A: the gated child dropped already */
     argv[k++] = "--uid";
     argv[k++] = store[0];
     argv[k++] = "--gid";
@@ -386,15 +372,23 @@ static void sb_remove(const HvConfig *c, const char *vmm, const char *root, cons
     hv_rmtree_deferred(p, trash);
 }
 
-/* Startup, nothing live: end every pool account's user domain and remove
- * every root under the base, and what removal had not finished (.trash).
- * Returns the accounts that still had processes. */
+/* Startup, nothing live: remove every root under the base, and what removal
+ * had not finished (.trash). Returns the pool accounts that have a process
+ * (or cannot be enumerated). Observe only: no pool domain is torn down and
+ * nothing is killed here. A process on a released slot's uid is the
+ * ledger's to act on: its quiet check (§7 step 5, after this) fences the
+ * slot with a fresh generation and releases it only through the full
+ * reclamation (helper, teardown, two complete empty enumerations). A
+ * teardown here would hide that process from the check (the #74 review,
+ * 2027-01-02). */
 static int sb_sweep(const HvConfig *c, const char *vmm)
 {
     (void)vmm;
     int dirty = 0;
-    for (int i = 0; i < c->vm.sandbox_uid_count; i++)
-        if (sb_bootout((uid_t)(c->vm.sandbox_uid_base + i)) != 0) dirty++;
+    for (int i = 0; i < c->vm.sandbox_uid_count; i++) {
+        int left = -1;
+        if (hv_pool_snapshot((uid_t)(c->vm.sandbox_uid_base + i), NULL, 0, &left) != 0 || left != 0) dirty++;
+    }
     char t[700];
     snprintf(t, sizeof t, "%s/.trash", c->vm.sandbox_base);
     hv_rmtree(t);

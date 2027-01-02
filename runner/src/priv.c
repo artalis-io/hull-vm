@@ -14,6 +14,7 @@
  */
 #include "hv.h"
 
+#include <errno.h>
 #include <pthread.h>
 #include <string.h>
 #include <unistd.h>
@@ -24,6 +25,9 @@ static struct {
 } P;
 
 static void vm_table_init(int n);
+
+const HvConfig *hv_priv_config(void) { return P.c; }
+const HvBackend *hv_priv_backend(void) { return P.be; }
 
 void hv_priv_init(const HvConfig *c, const HvBackend *be)
 {
@@ -161,7 +165,7 @@ int hv_priv_listen(HvVmRef ref, uint32_t port, HvErr *e)
     return P.be->stream_listen(P.c, &vm, port, e);
 }
 
-int hv_priv_start(HvVmRef ref, pid_t *pid, int *console_fd, HvErr *e)
+int hv_priv_start(HvVmRef ref, const HvSlotHold *hold, pid_t *pid, int *console_fd, HvErr *e)
 {
     HvVm vm;
     *pid = -1;
@@ -170,7 +174,41 @@ int hv_priv_start(HvVmRef ref, pid_t *pid, int *console_fd, HvErr *e)
         hv_err_set(e, HV_FAILED, "start", "no such VM");
         return -1;
     }
+    /* The gate (slot-ledger proposal §6): its write end exists only here.
+     * Both ends are close-on-exec; every other child the runner forks
+     * closes inherited descriptors before it does anything
+     * (tests/check_fork_sites.sh), and the VMM child closes its copy of the
+     * write end before it reads. */
+    int g[2];
+    if (pipe(g) != 0) {
+        hv_err_set(e, HV_FAILED, "vmm_start", "cannot create the launch gate");
+        return -1;
+    }
+    hv_set_cloexec(g[0]);
+    hv_set_cloexec(g[1]);
+    vm.gated = 1;
+    vm.gate_r = g[0];
+    vm.gate_w = g[1];
     int rc = P.be->start(P.c, &vm, e);
+    close(g[0]);
+    vm.gated = 0;
+    vm.gate_r = vm.gate_w = -1;
+    if (rc == 0) {
+        /* T2, durable, before the byte. If it fails the child gets EOF and
+         * exits 120 without exec; it is still a process the caller reaps. */
+        HvErr t2 = {0};
+        if (hv_priv_slot_launched(hold, vm.pid, &t2) == 0) {
+            ssize_t w;
+            do w = write(g[1], "g", 1);
+            while (w < 0 && errno == EINTR);
+            if (w != 1) hv_log("launch gate: cannot authorize the VMM; it exits", "\"pid\":%d", (int)vm.pid);
+        } else {
+            hv_log("launch gate: T2 not durable; the VMM is refused", "\"pid\":%d,\"reason\":\"%s\"",
+                   (int)vm.pid, t2.reason);
+        }
+        hv_err_clear(&t2);
+    }
+    close(g[1]);
     *pid = vm.pid;
     *console_fd = vm.console_fd;
     vm.console_fd = -1;           /* the caller's now */

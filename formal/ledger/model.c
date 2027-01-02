@@ -33,6 +33,9 @@
 #define LM_SLOTS 2
 #endif
 #define LM_PROCS 2
+#ifndef LM_RETRY
+#define LM_RETRY 2              /* "tearing down" retries before the deadline (runtime: 100 ms, 2 s) */
+#endif
 
 int lm_choose(int n);           /* harness: any value in 0..n-1 */
 
@@ -45,6 +48,7 @@ typedef struct { int st, gen, proc, boot, seq, mig; } Rec;
 typedef struct { int alive, gen, exec; } Proc;
 typedef struct { int st, gen, seq, gated; } Cache;
 typedef struct { int active, gen, seq, step, id; } Reclaim;
+enum { TD_TORN, TD_TEARING, TD_FAILED };      /* one `launchctl bootout user/U` result */
 
 typedef struct {
     /* durable */
@@ -60,6 +64,12 @@ typedef struct {
     int next_gen;               /* ghost: getentropy never repeats a generation */
     int next_id;                /* reclamation attempt ids, never repeated */
     int ghost_ok[LM_SLOTS];     /* ghost: evidence steps that truly succeeded, this attempt */
+    int ghost_transient;        /* ghost: a teardown met "tearing down" and then succeeded */
+    /* operator commands (§10), each one operation (runner stopped) */
+    int next_op;                /* operation ids, never repeated */
+    int ghost_td[LM_SLOTS];     /* ghost: the operation of each slot's last teardown that truly succeeded */
+    int ghost_admin;            /* ghost: the evidence steps an operator's evidence release truly passed */
+    int ghost_quiescent_torn;   /* ghost: the last quiescent release's teardowns all truly held, this op */
     int det;                    /* every provider succeeds and the worker is faithful */
     int cfg_fixed;              /* the next starts keep max_runs and cfg_slots (same configuration) */
 } L;
@@ -78,6 +88,24 @@ static int alive_gen(const L *l, int s, int g)
     for (int p = 0; p < LM_PROCS; p++)
         if (l->proc[s][p].alive && l->proc[s][p].gen == g) return 1;
     return 0;
+}
+
+/* One pool-domain teardown (§12.2): each run is torn down (exit 0, the domain
+ * absent included), tearing down (launchd still tearing it down: transient)
+ * or failed (anything else). Tearing down is retried at most LM_RETRY times;
+ * still tearing down at the deadline is failed. *truth: whether the last run
+ * truly returned torn down (ghost). It terminates no process: on macOS the
+ * VMM ends with its helper (window 1), so the teardown carries no process
+ * fact here; steps 0 and 2 do. Returns the runner's decision. */
+static int teardown_run(L *l, int *truth)
+{
+    int o = l->det ? TD_TORN : lm_choose(3);
+    int met_tearing = o == TD_TEARING;
+    for (int r = 0; r < LM_RETRY && o == TD_TEARING; r++) o = l->det ? TD_TORN : lm_choose(3);
+    *truth = o == TD_TORN;
+    if (*truth && met_tearing) l->ghost_transient = 1;
+    if (o == TD_TEARING) o = TD_FAILED;          /* still tearing down at the deadline */
+    return o != TD_FAILED;
 }
 
 static int used(const L *l)
@@ -231,9 +259,12 @@ static void ev_start(L *l)
             cache_set(l, s, C_FENCED, r.gen);
             break;
         case R_RELEASING:
+            /* §7 step 4 completes the release; step 5 below then checks it
+             * quiet like any released slot (runtime: hv_priv_ledger_reconcile,
+             * one quiet pass after step 4). */
             cache_set(l, s, C_RELEASING, r.gen);
-            if (dwrite(l, s, R_RELEASED, r.gen, r.proc, r.mig)) cache_set(l, s, C_RELEASED, r.gen);
-            break;
+            if (!dwrite(l, s, R_RELEASED, r.gen, r.proc, r.mig)) break;
+            /* fall through */
         case R_RELEASED:
             /* Released slots must be quiet (§7 step 5): a runner without the
              * ledger may have used them. */
@@ -351,9 +382,17 @@ static void ev_stop(L *l, int s)               /* the runner stops its VM */
 static void ev_reclaim_issue(L *l, int s)
 {
     if (!l->up) return;
-    if (l->c[s].st == C_RELEASING) {          /* retry the released write */
-        if (dwrite(l, s, R_RELEASED, l->c[s].gen, l->rec[s].proc, l->rec[s].mig))
-            cache_set(l, s, C_RELEASED, l->c[s].gen);
+    if (l->c[s].st == C_RELEASING) {          /* retry the released write, then §7 step 5 */
+        if (dwrite(l, s, R_RELEASED, l->c[s].gen, l->rec[s].proc, l->rec[s].mig)) {
+            int quiet = !alive_on(l, s) && ok(l);
+            if (quiet) {
+                cache_set(l, s, C_RELEASED, l->c[s].gen);
+            } else {                           /* not quiet, or unknown: REFENCE */
+                int g = l->next_gen++;
+                (void)dwrite(l, s, R_FENCED, g, 0, l->rec[s].mig);
+                cache_set(l, s, C_FENCED, g);
+            }
+        }
         return;
     }
     if (l->c[s].st != C_FENCED || l->rc[s].active) return;
@@ -367,7 +406,8 @@ static void ev_reclaim_issue(L *l, int s)
 
 /* One evidence step completes (§12.3 order; Linux is the degenerate case).
  * Step 0: the generation's helper terminated (waitpid, or identity gone).
- * Step 1: the pool domain torn down or proven absent (launchd; any result).
+ * Step 1: the pool domain torn down (teardown_run: bounded retry of the
+ *         transient result; only torn down succeeds).
  * Step 2: a complete snapshot shows no process on the slot.
  * The answer's binding (gen, seq) may be forged or stale; only a bound,
  * successful answer is tied to the host truth. Returns 1 if the slot was
@@ -387,6 +427,8 @@ static int ev_reclaim_done(L *l, int s)
     }
     int success = ok(l);
     int step = l->rc[s].step;
+    int truth = 1;                             /* ghost: step 1's last run truly torn down */
+    if (step == 1) success = teardown_run(l, &truth);
     if (bound) {                               /* the trusted OS facts */
         if (step == 0 && alive_gen(l, s, l->rc[s].gen)) {
             kill_slot(l, s);                   /* alive: kill, then re-probe */
@@ -396,7 +438,7 @@ static int ev_reclaim_done(L *l, int s)
             kill_slot(l, s);
             success = 0;
         }
-        if (success) l->ghost_ok[s] |= 1 << step;   /* ghost: what the provider truly said */
+        if (success && truth) l->ghost_ok[s] |= 1 << step;   /* ghost: what the provider truly said */
     }
     if (id != l->rc[s].id || gen != l->c[s].gen || seq != l->rc[s].seq || l->rc[s].gen != l->c[s].gen ||
         l->c[s].st != C_FENCED)
@@ -420,21 +462,58 @@ static void ev_drain(L *l)
     if (l->up) l->draining = 1;
 }
 
-/* Operator recovery (§10), runner stopped (the lock). */
-static void ev_admin_release(L *l, int s)
+/* Operator recovery (§10), runner stopped (the lock): `ledger release
+ * --host-quiescent`. The quiet-host check needs every slot quiet and every
+ * slot's domain torn down afresh in this operation; no earlier teardown is
+ * reused (a process may have run since). Returns 1 if released without a
+ * reboot. */
+static int ev_admin_release(L *l, int s)
 {
-    if (l->up || l->marker != M_INIT || s >= l->slot_count) return;
-    if (l->rec[s].st == R_RELEASED && !l->corrupted[s]) return;
+    if (l->up || l->marker != M_INIT || s >= l->slot_count) return 0;
+    if (l->rec[s].st == R_RELEASED && !l->corrupted[s]) return 0;
     int readable = l->rec[s].st != R_NONE && !l->corrupted[s];
     int rebooted = readable && l->rec[s].boot != l->boot;
-    int quiet = 1;
-    for (int t = 0; t < LM_SLOTS; t++)
+    int op = ++l->next_op, truth;
+    int quiet = 1, torn = 1, all_true = 1;
+    for (int t = 0; t < LM_SLOTS; t++) {
         if (alive_on(l, t)) quiet = 0;
-    if (!(rebooted || (quiet && ok(l)))) return;
+        if (t >= l->slot_count) continue;
+        if (teardown_run(l, &truth)) {
+            if (truth) l->ghost_td[t] = op;
+        } else {
+            torn = 0;
+        }
+        if (l->ghost_td[t] != op) all_true = 0;
+    }
+    if (!(rebooted || (quiet && torn && ok(l)))) return 0;
+    l->ghost_quiescent_torn = all_true;
     if (dwrite(l, s, R_RELEASED, l->next_gen++, 0, l->rec[s].mig)) {
         l->corrupted[s] = 0;
         l->tampered[s] = 0;
+        return !rebooted;
     }
+    return 0;
+}
+
+/* An operator's `ledger release SLOT --generation G` on evidence, runner
+ * stopped: the same three steps and the same evidence as the scheduler's
+ * reclamation (§12.3), for the slot's recorded generation. Returns 1 if
+ * released (ghost_admin: the steps that truly held). */
+static int ev_admin_evidence(L *l, int s)
+{
+    if (l->up || l->marker != M_INIT || s >= l->slot_count) return 0;
+    int st = l->rec[s].st;
+    if (l->corrupted[s] || st == R_NONE || st == R_RELEASED) return 0;
+    int g = l->rec[s].gen, truth, ghost = 0;
+    if (!alive_gen(l, s, g)) ghost |= 1;                   /* ghost: the helper truly gone */
+    if (alive_gen(l, s, g) || !ok(l)) return 0;            /* step 0: the helper gone */
+    if (!teardown_run(l, &truth)) return 0;                /* step 1: the domain torn down */
+    if (truth) ghost |= 2;
+    if (!alive_on(l, s)) ghost |= 4;                       /* ghost: truly no process on the slot */
+    if (alive_on(l, s) || !ok(l)) return 0;                /* step 2: a complete, empty snapshot */
+    l->ghost_admin = ghost;
+    if (!dwrite(l, s, R_RELEASING, g, l->rec[s].proc, l->rec[s].mig)) return 0;
+    return dwrite(l, s, R_RELEASED, g, l->rec[s].proc, l->rec[s].mig);
 }
 
 /* The rollback procedure (§9). */

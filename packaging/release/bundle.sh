@@ -66,6 +66,16 @@ case "$PLAT" in
         [ "$(cat "$build/toolchain" 2>/dev/null)" = "$(sha "$here/macos-toolchain" | cut -d' ' -f1)" ] ||
             die "the runner and CLI were not built by packaging/release/build-macos.sh" ;;
 esac
+# The runner carries no test-only fault hooks (hull-vm-runner-hooked is never bundled).
+sh "$repo/runner/tests/check_fault_hooks.sh" "$build/hull-vm-runner" >/dev/null ||
+    die "hull-vm-runner has test-only fault hooks"
+# The build setting (runner/Makefile POOL_RECLAIM_AUTO): what the caller
+# asks for (0 unless set), and 1 only in a dev build, never in a release.
+PRA=${POOL_RECLAIM_AUTO:-0}
+case "$PRA" in 0|1) ;; *) die "POOL_RECLAIM_AUTO is 0 or 1, not '$PRA'" ;; esac
+[ "$("$build/hull-vm-runner" build-config)" = "pool_reclaim_auto=$PRA" ] ||
+    die "hull-vm-runner reports '$("$build/hull-vm-runner" build-config)', not pool_reclaim_auto=$PRA"
+case "$VER" in *-dev.*) ;; *) [ "$PRA" = 0 ] || die "automatic pool release is only for a dev qualification candidate, not $VER" ;; esac
 # A release's binaries report its version (a dev build, X.Y.Z-dev.SHA, reports X.Y.Z).
 base=${VER%%[-+]*}
 [ "$("$build/hull-vm-runner" version)" = "hull-vm-runner $base" ] ||

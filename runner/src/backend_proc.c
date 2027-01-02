@@ -330,6 +330,7 @@ static int p_start(const HvConfig *c, HvVm *vm, HvErr *e)
         if (null >= 0) dup2(null, 0);
         dup2(log, 1);
         dup2(log, 2);
+        hv_gate_child(vm);                 /* the launch gate: exits unless authorized */
         hv_close_from3();
         if (chdir(cwd) != 0) _exit(126);
         sigset_t none;
@@ -418,6 +419,11 @@ static int p_meta_json(HvVm *vm, ShJsonWriter *w)
     return sh_json_write_object_end(w);
 }
 
+/* Development only: the pid evidence (§8 of the slot-ledger proposal),
+ * documented as weaker; system mode refuses this backend. */
+static HvLedgerEvidence p_evidence_kind(const HvConfig *c) { (void)c; return HV_LE_PID; }
+static int p_evidence(const HvConfig *c, const HvSlotRec *r) { (void)c; return hv_ledger_pid_evidence(r); }
+
 static const HvBackend PROC = {
     .name = "process",
     .jobs = 1,
@@ -431,6 +437,8 @@ static const HvBackend PROC = {
     .kill = p_kill,
     .cleanup = p_cleanup,
     .reap_stale = p_reap_stale,
+    .evidence_kind = p_evidence_kind,
+    .evidence = p_evidence,
     .meta_json = p_meta_json,
 };
 

@@ -473,6 +473,13 @@ int hv_config_load(HvConfig *c, const char *path, HvErr *e)
         hv_err_set(e, HV_USAGE, "bad_backend", "the process backend is test-only (dev mode)");
         goto out;
     }
+    /* The slot ledger's Linux evidence is the per-VM cgroup (slot-ledger
+     * proposal §8): without it no slot could ever be released on evidence. */
+    if (c->system && !strcmp(c->vm.backend, "firecracker") && !strcmp(c->vm.cgroups, "off")) {
+        hv_err_set(e, HV_USAGE, "bad_value",
+                   "system mode requires vm.cgroups \"auto\" (the slot ledger's evidence is the per-VM cgroup)");
+        goto out;
+    }
     /* Base paths are capped so every path derived from them fits its buffer. */
     if (strlen(c->state_dir) > 200 || strlen(c->vm.jail_base) > 200 || strlen(c->socket) > 100 ||
         strlen(c->vm.sandbox_base) > 60) {
@@ -510,14 +517,18 @@ int hv_config_preflight(HvConfig *c, HvErr *e)
         return -1;
     }
     if (c->system) {
-        struct passwd *pw = getpwnam(c->helper_user);
-        if (!pw || pw->pw_uid == 0) {
-            hv_err_set(e, HV_DEPENDENCY, "helper_user", "helper_user %s must exist and not be root",
+        HvPw a = {0};
+        int lr = hv_getpwnam(c->helper_user, &a);
+        if (lr != 0 || a.pw.pw_uid == 0) {
+            if (lr == 0) hv_pw_free(&a);
+            hv_err_set(e, HV_DEPENDENCY, "helper_user", lr < 0 ? "helper_user %s: the account lookup failed"
+                                                             : "helper_user %s must exist and not be root",
                        c->helper_user);
             return -1;
         }
-        c->helper_uid = pw->pw_uid;
-        c->helper_gid = pw->pw_gid;
+        c->helper_uid = a.pw.pw_uid;
+        c->helper_gid = a.pw.pw_gid;
+        hv_pw_free(&a);
     } else {
         c->helper_uid = getuid();
         c->helper_gid = getgid();

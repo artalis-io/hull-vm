@@ -202,7 +202,21 @@ static int fc_start(const HvConfig *c, HvVm *vm, HvErr *e)
     argv[k++] = "Warning";
     argv[k++] = "--show-level";
     argv[k] = NULL;
-    pid_t pid = fork();
+    /* System mode: straight into the VM's own cgroup, made after T1 (the
+     * slot ledger's evidence, proposal §6); the child is in it before it
+     * reads the gate. Without per-VM cgroups (development): a plain fork. */
+    int cgfd = -1;
+    if (c->cgroup_vms[0] && vm->spec.instance[0]) {
+        cgfd = hv_cgroup_vm_open(c, vm->spec.instance);
+        if (cgfd < 0) {
+            close(log);
+            close(cp[0]);
+            hv_err_set(e, HV_FAILED, "vmm_start", "cannot open the VM's cgroup");
+            return -1;
+        }
+    }
+    pid_t pid = cgfd >= 0 ? hv_fork_into_cgroup(cgfd) : fork();
+    if (cgfd >= 0 && pid != 0) close(cgfd);
     if (pid < 0) {
         close(log);
         close(cp[0]);
@@ -215,6 +229,7 @@ static int fc_start(const HvConfig *c, HvVm *vm, HvErr *e)
         if (null >= 0) dup2(null, 0);
         dup2(log, 1);
         dup2(log, 2);
+        hv_gate_child(vm);                 /* the launch gate: exits unless authorized */
         hv_close_from3();
         if (chdir(vm->be.root) != 0) _exit(126);
         sigset_t none;
@@ -307,7 +322,8 @@ static int fc_kill(HvVm *vm)
 
 static int fc_cleanup(const HvConfig *c, HvVm *vm)
 {
-    hv_confiner_select(c)->remove(c, "firecracker", vm->be.root, vm->spec.run_id);
+    hv_confiner_select(c)->remove(c, "firecracker", vm->be.root,
+                                  vm->spec.instance[0] ? vm->spec.instance : vm->spec.run_id);
     return 0;
 }
 
@@ -320,7 +336,8 @@ static int fc_reap_stale(const HvConfig *c, const ShJsonValue *meta, HvKeep *kee
         killed = kill(pid, SIGKILL) == 0;
         for (int i = 0; i < 50 && (double)hv_proc_starttime(pid) == st; i++) usleep(100000);
     }
-    const char *root = hv_json_str(meta, "root"), *id = hv_json_str(meta, "run_id");
+    const char *root = hv_json_str(meta, "root"), *id = hv_json_str(meta, "instance");
+    if (!id) id = hv_json_str(meta, "run_id");     /* recorded before the ledger */
     /* Only once that process is gone: nothing else runs as the jail's uid. */
     int gone = !(pid > 0 && st > 0 && (double)hv_proc_starttime(pid) == st);
     if (keep && gone) hv_ext4_keep_drive(root, keep);
@@ -346,6 +363,7 @@ static int fc_meta_json(HvVm *vm, ShJsonWriter *w)
     sh_json_write_object_start(w);
     sh_json_write_kv_string(w, "backend", "firecracker");
     sh_json_write_kv_string(w, "run_id", vm->spec.run_id);
+    if (vm->spec.instance[0]) sh_json_write_kv_string(w, "instance", vm->spec.instance);
     sh_json_write_kv_string(w, "root", vm->be.root);
     sh_json_write_kv_string(w, "confinement", vm->be.confiner ? vm->be.confiner : "none");
     sh_json_write_kv_bool(w, "jailed", vm->be.jailed);
@@ -353,6 +371,29 @@ static int fc_meta_json(HvVm *vm, ShJsonWriter *w)
     sh_json_write_kv_int(w, "pid", vm->pid);
     sh_json_write_kv_int(w, "starttime", (int64_t)vm->be.starttime);
     return sh_json_write_object_end(w);
+}
+
+/* The slot ledger's evidence kind: the per-VM cgroup (§8). */
+static HvLedgerEvidence fc_evidence_kind(const HvConfig *c) { return c->cgroup_vms[0] ? HV_LE_CGROUP : HV_LE_PID; }
+/* System mode: the per-VM cgroup (§8). Development without cgroups: the pid
+ * evidence, documented as weaker. */
+static int fc_evidence(const HvConfig *c, const HvSlotRec *r)
+{
+    return r->evidence == HV_LE_CGROUP ? hv_cgroup_evidence(c, r) : hv_ledger_pid_evidence(r);
+}
+/* §7 step 5: no process with the slot's jail uid (without the jailer the
+ * VMM runs as the runner: nothing to check per slot). */
+static void fc_quiet(const HvConfig *c, int n, signed char *q)
+{
+    if (strcmp(c->vm.isolation, "jailer")) {
+        memset(q, 1, (size_t)n);
+        return;
+    }
+    hv_uids_quiet((uid_t)c->vm.jail_uid_base, n, q);
+}
+static int fc_orphans(const HvConfig *c, int (*named)(void *ctx, const char *name), void *ctx)
+{
+    return hv_cgroup_orphans(c, named, ctx);
 }
 
 static const HvBackend FC = {
@@ -369,6 +410,10 @@ static const HvBackend FC = {
     .kill = fc_kill,
     .cleanup = fc_cleanup,
     .reap_stale = fc_reap_stale,
+    .evidence_kind = fc_evidence_kind,
+    .evidence = fc_evidence,
+    .quiet = fc_quiet,
+    .orphans = fc_orphans,
     .sweep = fc_sweep,
     .ready = fc_ready,
     .meta_json = fc_meta_json,

@@ -39,6 +39,18 @@
         "length": 1,
         "unwind": 6,
         "expect": "reachable"
+      },
+      {
+        "function": "witness_transient_teardown",
+        "length": 1,
+        "unwind": 6,
+        "expect": "reachable"
+      },
+      {
+        "function": "witness_operator_evidence_release",
+        "length": 1,
+        "unwind": 6,
+        "expect": "reachable"
       }
     ],
     "mutants": [
@@ -157,8 +169,8 @@
       {
         "name": "admin-release-without-quiescence",
         "file": "formal/ledger/model.c",
-        "from": "    if (!(rebooted || (quiet && ok(l)))) return;\n",
-        "to": "    if (!(rebooted || ok(l))) return;\n",
+        "from": "    if (!(rebooted || (quiet && torn && ok(l)))) return 0;\n",
+        "to": "    if (!(rebooted || (torn && ok(l)))) return 0;\n",
         "check": "check_safety_steady"
       },
       {
@@ -187,6 +199,69 @@
         "file": "formal/ledger/model.c",
         "from": "            if (alive_on(l, s)) kill_slot(l, s);              /* orphan: kill, or refuse */\n            if (alive_on(l, s)) {\n",
         "to": "            if (0) {\n",
+        "check": "check_safety"
+      },
+      {
+        "name": "teardown-tearing-as-torn-down",
+        "file": "formal/ledger/model.c",
+        "from": "    if (o == TD_TEARING) o = TD_FAILED;          /* still tearing down at the deadline */\n",
+        "to": "",
+        "check": "check_safety"
+      },
+      {
+        "name": "teardown-retry-unbounded",
+        "file": "formal/ledger/model.c",
+        "from": "    for (int r = 0; r < LM_RETRY && o == TD_TEARING; r++) o = l->det ? TD_TORN : lm_choose(3);\n",
+        "to": "    for (int r = 0; o == TD_TEARING; r++) o = l->det ? TD_TORN : lm_choose(3);\n",
+        "check": "check_safety"
+      },
+      {
+        "name": "quiescent-ignores-teardown",
+        "file": "formal/ledger/model.c",
+        "from": "    if (!(rebooted || (quiet && torn && ok(l)))) return 0;\n",
+        "to": "    if (!(rebooted || (quiet && ok(l)))) return 0;\n",
+        "check": "check_safety_steady"
+      },
+      {
+        "name": "operator-skips-helper",
+        "file": "formal/ledger/model.c",
+        "from": "    if (alive_gen(l, s, g) || !ok(l)) return 0;            /* step 0: the helper gone */\n",
+        "to": "    if (!ok(l)) return 0;\n",
+        "check": "check_safety_steady"
+      },
+      {
+        "name": "operator-skips-snapshot",
+        "file": "formal/ledger/model.c",
+        "from": "    if (alive_on(l, s) || !ok(l)) return 0;                /* step 2: a complete, empty snapshot */\n",
+        "to": "    if (!ok(l)) return 0;\n",
+        "check": "check_safety_steady"
+      },
+      {
+        "name": "operator-skips-teardown",
+        "file": "formal/ledger/model.c",
+        "from": "    if (!teardown_run(l, &truth)) return 0;                /* step 1: the domain torn down */\n",
+        "to": "    (void)teardown_run(l, &truth);\n",
+        "check": "check_safety_steady"
+      },
+      {
+        "name": "quiescent-reuses-an-old-teardown",
+        "file": "formal/ledger/model.c",
+        "from": "            if (truth) l->ghost_td[t] = op;\n        } else {\n            torn = 0;\n        }\n",
+        "to": "            if (truth) l->ghost_td[t] = op;\n        } else if (l->ghost_td[t] == 0) {\n            torn = 0;\n        }\n",
+        "check": "check_safety_steady"
+      },
+      {
+        "name": "releasing-skips-quiet-check",
+        "file": "formal/ledger/model.c",
+        "from": "            if (!dwrite(l, s, R_RELEASED, r.gen, r.proc, r.mig)) break;\n",
+        "to": "            if (dwrite(l, s, R_RELEASED, r.gen, r.proc, r.mig)) cache_set(l, s, C_RELEASED, r.gen);\n            break;\n",
+        "check": "check_safety"
+      },
+      {
+        "name": "releasing-retry-skips-quiet-check",
+        "file": "formal/ledger/model.c",
+        "from": "            int quiet = !alive_on(l, s) && ok(l);\n",
+        "to": "            int quiet = 1;\n",
         "check": "check_safety"
       }
     ]

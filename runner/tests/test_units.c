@@ -9,6 +9,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -551,32 +552,8 @@ UTEST(admission, run_limits_owner_first)
 
 /* ── slots.c ── */
 
-UTEST(slots, lowest_free_slot_and_exhaustion)
-{
-    unsigned char t[4] = {0};
-    ASSERT_EQ(0, hv_slot_alloc(t, 4));
-    ASSERT_EQ(1, hv_slot_alloc(t, 4));
-    ASSERT_EQ(2, hv_slot_alloc(t, 4));
-    ASSERT_EQ(3, hv_slot_alloc(t, 4));
-    ASSERT_EQ(-1, hv_slot_alloc(t, 4));               /* none free: refused */
-    for (int i = 0; i < 4; i++) ASSERT_EQ(1, t[i]);   /* and nothing changed */
-    hv_slot_free(t, 4, 1);
-    ASSERT_EQ(1, hv_slot_alloc(t, 4));                /* the lowest free one again */
-    ASSERT_EQ(-1, hv_slot_alloc(t, 0));               /* an empty table admits nothing */
-}
-
-UTEST(slots, free_is_bounded_and_idempotent)
-{
-    unsigned char t[4] = {1, 1, 0, 1};
-    hv_slot_free(t, 4, -1);                           /* out of range: nothing */
-    hv_slot_free(t, 4, 4);
-    hv_slot_free(t, 4, 2);                            /* already free: nothing */
-    ASSERT_EQ(1, t[0]); ASSERT_EQ(1, t[1]); ASSERT_EQ(0, t[2]); ASSERT_EQ(1, t[3]);
-    hv_slot_free(t, 4, 3);
-    hv_slot_free(t, 4, 3);                            /* twice: same as once */
-    ASSERT_EQ(0, t[3]);
-    ASSERT_EQ(2, hv_slot_alloc(t, 4));
-}
+/* Allocation is the slot ledger's (test_ledger_store.c); slots.c only
+ * decides when a holder ends its hold. */
 
 UTEST(admission, build_limits_host_first)
 {
@@ -587,28 +564,189 @@ UTEST(admission, build_limits_host_first)
     ASSERT_EQ(HV_ADMIT_HOST_LIMIT, hv_admit_build(32, 2, 32, 2));   /* both: the host's limit is reported */
 }
 
-UTEST(slots, release_waits_for_the_vmm)
+UTEST(slots, hold_ends_only_once_the_vmm_is_reaped)
 {
-    unsigned char t[4] = {1, 1, 0, 0};
     int s = 1;
-    ASSERT_EQ(0, hv_slot_release_at_finalize(t, 4, &s, 1, 0));   /* VMM alive: kept */
-    ASSERT_EQ(1, s); ASSERT_EQ(1, t[1]);
-    hv_slot_release_at_exit(t, 4, &s, 1);                       /* exit seen after finalize */
-    ASSERT_EQ(-1, s); ASSERT_EQ(0, t[1]);
-    hv_slot_release_at_exit(t, 4, &s, 1);                       /* nothing left to release */
-    ASSERT_EQ(0, t[1]);
+    ASSERT_EQ(0, hv_slot_release_at_finalize(&s, 1, 0));   /* VMM alive: kept */
+    ASSERT_EQ(1, s);
+    ASSERT_EQ(1, hv_slot_release_at_exit(&s, 1));          /* exit seen after finalize: end now */
+    ASSERT_EQ(-1, s);
+    ASSERT_EQ(0, hv_slot_release_at_exit(&s, 1));          /* ended already: nothing */
     s = 0;
-    ASSERT_EQ(1, hv_slot_release_at_finalize(t, 4, &s, 1, 1));   /* VMM gone: released */
-    ASSERT_EQ(-1, s); ASSERT_EQ(0, t[0]);
-    s = 2; t[2] = 1;
-    ASSERT_EQ(1, hv_slot_release_at_finalize(t, 4, &s, 0, 0));   /* never started: released */
-    ASSERT_EQ(0, t[2]);
+    ASSERT_EQ(1, hv_slot_release_at_finalize(&s, 1, 1));   /* VMM gone: end */
+    ASSERT_EQ(-1, s);
+    s = 2;
+    ASSERT_EQ(1, hv_slot_release_at_finalize(&s, 0, 0));   /* never started: end */
+    ASSERT_EQ(-1, s);
     s = -1;
-    ASSERT_EQ(1, hv_slot_release_at_finalize(t, 4, &s, 0, 0));   /* no slot: nothing to free */
-    s = 3; t[3] = 1;
-    hv_slot_release_at_exit(t, 4, &s, 0);                       /* not finalized yet: kept */
-    ASSERT_EQ(3, s); ASSERT_EQ(1, t[3]);
+    ASSERT_EQ(0, hv_slot_release_at_finalize(&s, 0, 0));   /* no hold: nothing */
+    s = 3;
+    ASSERT_EQ(0, hv_slot_release_at_exit(&s, 0));          /* not finalized yet: kept */
+    ASSERT_EQ(3, s);
 }
+
+/* The development evidence (priv_ledger.c, proposal §8): gone only when the
+ * recorded process is positively absent, or the pid is another process. */
+UTEST(ledger, pid_evidence)
+{
+    HvSlotRec r;
+    memset(&r, 0, sizeof r);
+    ASSERT_EQ(HV_EV_GONE, hv_ledger_pid_evidence(&r));          /* no process recorded */
+    pid_t p = fork();
+    ASSERT_GE(p, 0);
+    if (p == 0) {
+        pause();
+        _exit(0);
+    }
+    for (int i = 0; i < 100 && hv_proc_starttime(p) == 0; i++) usleep(10000);
+    r.has_process = 1;
+    r.pid = p;
+    r.starttime = hv_proc_starttime(p);
+    ASSERT_TRUE(r.starttime != 0);
+    EXPECT_EQ(HV_EV_ALIVE, hv_ledger_pid_evidence(&r));
+    HvSlotRec other = r;
+    other.starttime = r.starttime + 1;                           /* the pid, another process */
+    EXPECT_EQ(HV_EV_GONE, hv_ledger_pid_evidence(&other));
+    HvSlotRec nostart = r;
+    nostart.starttime = 0;                                      /* no identity: never "another process" */
+    EXPECT_EQ(HV_EV_UNKNOWN, hv_ledger_pid_evidence(&nostart));
+    kill(p, SIGKILL);
+    int st;
+    waitpid(p, &st, 0);
+    EXPECT_EQ(HV_EV_GONE, hv_ledger_pid_evidence(&r));            /* reaped: ESRCH */
+}
+
+/* The launch gate's child side (slot-ledger proposal §6): 'g' lets it go on;
+ * EOF exits 120, another byte 121; it closes its copy of the write end
+ * first, so the authorizer's close alone is EOF. */
+static int gate_run(int action)
+{
+    int g[2];
+    if (pipe(g) != 0) return -1;
+    HvVm vm;
+    memset(&vm, 0, sizeof vm);
+    vm.gated = 1;
+    vm.gate_r = g[0];
+    vm.gate_w = g[1];
+    pid_t p = fork();
+    if (p < 0) return -1;
+    if (p == 0) {
+        hv_gate_child(&vm);
+        _exit(7);                                 /* authorized */
+    }
+    close(g[0]);
+    if (action == 1) (void)!write(g[1], "g", 1);
+    if (action == 2) (void)!write(g[1], "x", 1);
+    close(g[1]);                                  /* action 0: refused, no byte */
+    int st = 0;
+    if (waitpid(p, &st, 0) != p || !WIFEXITED(st)) return -1;
+    return WEXITSTATUS(st);
+}
+
+UTEST(ledger, launch_gate_child)
+{
+    ASSERT_EQ(7, gate_run(1));
+    ASSERT_EQ(120, gate_run(0));
+    ASSERT_EQ(121, gate_run(2));
+    HvVm none;
+    memset(&none, 0, sizeof none);
+    hv_gate_child(&none);                         /* no gate: returns */
+}
+
+/* The slot ledger's quiet check (procs.c): this test's own uid has a
+ * process; a uid nothing uses has none. */
+UTEST(ledger, uid_has_process)
+{
+    ASSERT_EQ(1, hv_uid_has_process(getuid()));
+    ASSERT_EQ(0, hv_uid_has_process((uid_t)63987));
+}
+
+/* The one-pass form the ledger's startup uses: the same answer per uid as
+ * hv_uid_has_process, for a range holding this test's uid and unused uids. */
+UTEST(ledger, uids_busy_one_pass)
+{
+    uid_t me = getuid(), base = me > 2 ? me - 2 : 0;
+    unsigned char busy[5];
+    ASSERT_EQ(0, hv_uids_busy(base, 5, busy));
+    for (int i = 0; i < 5; i++) ASSERT_EQ(hv_uid_has_process(base + (uid_t)i), (int)busy[i]);
+    ASSERT_EQ(1, (int)busy[me - base]);
+    ASSERT_EQ(0, hv_uids_busy((uid_t)63987, 3, busy));
+    ASSERT_EQ(0, busy[0] | busy[1] | busy[2]);
+    ASSERT_EQ(0, hv_uids_busy(base, 0, NULL));
+    ASSERT_EQ(-1, hv_uids_busy(base, -1, busy));
+    ASSERT_EQ(-1, hv_uids_busy(base, 2, NULL));
+    signed char q[3];
+    hv_uids_quiet(me, 3, q);
+    ASSERT_EQ(0, (int)q[0]);                  /* this process: not quiet */
+    hv_uids_quiet((uid_t)63987, 3, q);
+    ASSERT_EQ(1, q[0] + q[1] + q[2] == 3);    /* nothing runs there: quiet */
+}
+
+/* The macOS termination protocol's pure and local parts (pool_reclaim.c,
+ * proposal §12.2, §12.3). The privileged teardown itself runs only in the
+ * macOS system-mode qualification. */
+UTEST(pool, bootout_classification)
+{
+    ASSERT_EQ(HV_BOOTOUT_FAILED, hv_ledger_bootout_classify(0, 0, 0, "", 0));      /* did not run */
+    ASSERT_EQ(HV_BOOTOUT_TORN_DOWN, hv_ledger_bootout_classify(1, 0, 0, "", 0));   /* exit 0 */
+    ASSERT_EQ(HV_BOOTOUT_FAILED, hv_ledger_bootout_classify(1, 0, 3 << 8, "Boot-out failed: 3: No such process\n", 36));
+    ASSERT_EQ(HV_BOOTOUT_FAILED, hv_ledger_bootout_classify(1, 0, 9, "", 0));      /* killed */
+    ASSERT_EQ(HV_BOOTOUT_FAILED, hv_ledger_bootout_classify(1, 1, -1, "", 0));     /* the wrapper's timeout */
+}
+
+UTEST(pool, uid_only_from_configuration_and_record)
+{
+    static HvConfig c;
+    c.vm.sandbox_uid_base = (int)getuid();
+    c.vm.sandbox_uid_count = 2;
+    char why[200];
+    ASSERT_EQ(-1, hv_pool_uid_ok(&c, 2, (uint32_t)getuid() + 2, why, sizeof why));   /* outside the pool */
+    ASSERT_EQ(-1, hv_pool_uid_ok(&c, -1, (uint32_t)getuid() - 1, why, sizeof why));
+    ASSERT_EQ(-1, hv_pool_uid_ok(&c, 0, (uint32_t)getuid() + 1, why, sizeof why));   /* not uid_base + slot */
+    ASSERT_EQ(-1, hv_pool_uid_ok(&c, 0, (uint32_t)getuid(), why, sizeof why));       /* not a _hullvm account */
+    ASSERT_TRUE(strstr(why, "pool account") != NULL);
+    c.vm.sandbox_uid_base = 0;
+    ASSERT_EQ(-1, hv_pool_uid_ok(&c, 0, 0, why, sizeof why));                        /* never root */
+}
+
+#ifdef __APPLE__
+UTEST(pool, complete_snapshot)
+{
+    int n = -1;
+    ASSERT_EQ(0, hv_pool_snapshot(getuid(), NULL, 0, &n));
+    ASSERT_GE(n, 1);
+    ASSERT_EQ(0, hv_pool_snapshot((uid_t)63987, NULL, 0, &n));
+    ASSERT_EQ(0, n);
+}
+
+/* hull-vm-sandbox --no-root: it must already run as U:G; as anyone else it
+ * refuses before anything else, and a right identity still meets the
+ * pool-account check. */
+UTEST(pool, wrapper_no_root_mode)
+{
+    char self[32], other[32], cmd[700];
+    snprintf(self, sizeof self, "%u", (unsigned)getuid());
+    snprintf(other, sizeof other, "%u", (unsigned)getuid() + 1);
+    const char *w = HV_TEST_BUILD "/hull-vm-sandbox";
+    snprintf(cmd, sizeof cmd, "%s --no-root --uid %s --gid %u --root /tmp -- /usr/bin/true 2>&1", w, other,
+             (unsigned)getgid());
+    FILE *f = popen(cmd, "r");
+    ASSERT_TRUE(f != NULL);
+    char out[512] = "";
+    size_t k = fread(out, 1, sizeof out - 1, f);
+    out[k] = 0;
+    ASSERT_EQ(125 << 8, pclose(f));
+    ASSERT_TRUE(strstr(out, "--no-root: must already run as") != NULL);
+    snprintf(cmd, sizeof cmd, "%s --no-root --uid %s --gid %u --root /tmp -- /usr/bin/true 2>&1", w, self,
+             (unsigned)getgid());
+    f = popen(cmd, "r");
+    ASSERT_TRUE(f != NULL);
+    k = fread(out, 1, sizeof out - 1, f);
+    out[k] = 0;
+    ASSERT_EQ(125 << 8, pclose(f));
+    ASSERT_TRUE(strstr(out, "pool account") != NULL || strstr(out, "supplementary groups") != NULL);
+}
+#endif
 
 /* hv_check_trusted_path, with the test's own uid as the allowed owner. The
  * positive cases need a checkout whose directories are safe for this uid;
@@ -698,6 +836,62 @@ UTEST(trusted, paths_and_parents)
     EXPECT_EQ(-1, hv_check_trusted_path(p, me, &e));
     if (safe) EXPECT_STREQ("missing_file", e.reason);   /* else an unsafe directory comes first */
 
+    hv_rmtree(base);
+}
+
+/* hv_check_trusted_dir (the ledger's state_dir, proposal §3.1): the same
+ * walk, ending in a directory that is not a link. */
+UTEST(trusted, directories)
+{
+    char cwd[1024], base[1200], p[1400], q[1400];
+    ASSERT_TRUE(getcwd(cwd, sizeof cwd) != NULL);
+    snprintf(base, sizeof base, "%s/build/trustdir.XXXXXX", cwd);
+    ASSERT_TRUE(mkdtemp(base) != NULL);
+    ASSERT_EQ(0, chmod(base, 0755));
+    uid_t me = getuid();
+    HvErr e = {0};
+    snprintf(p, sizeof p, "%s/Makefile", cwd);
+    int safe = hv_check_trusted_path(p, me, &e) == 0;
+
+    snprintf(p, sizeof p, "%s/state", base);
+    ASSERT_EQ(0, mkdir(p, 0711));
+    ASSERT_EQ(0, chmod(p, 0711));
+    memset(&e, 0, sizeof e);
+    if (safe) EXPECT_EQ(0, hv_check_trusted_dir(p, me, &e));
+    else printf("# trusted: %s is not safe for this uid: refusals only\n", cwd);
+    memset(&e, 0, sizeof e);
+    EXPECT_EQ(-1, hv_check_trusted_path(p, me, &e));   /* the file check refuses a directory */
+
+    /* The directory itself group- or world-writable. */
+    ASSERT_EQ(0, chmod(p, 0775));
+    memset(&e, 0, sizeof e);
+    EXPECT_EQ(-1, hv_check_trusted_dir(p, me, &e));
+    EXPECT_STREQ("insecure_path", e.reason);
+    ASSERT_EQ(0, chmod(p, 0711));
+
+    /* A link as the last entry, even to a safe directory. */
+    snprintf(q, sizeof q, "%s/state-link", base);
+    ASSERT_EQ(0, symlink("state", q));
+    memset(&e, 0, sizeof e);
+    EXPECT_EQ(-1, hv_check_trusted_dir(q, me, &e));
+    EXPECT_STREQ("insecure_path", e.reason);
+
+    /* A regular file; a group-writable parent; not absolute; missing. */
+    snprintf(q, sizeof q, "%s/file", base);
+    mkfile(q, 0644);
+    memset(&e, 0, sizeof e);
+    EXPECT_EQ(-1, hv_check_trusted_dir(q, me, &e));
+    ASSERT_EQ(0, chmod(base, 0775));
+    memset(&e, 0, sizeof e);
+    EXPECT_EQ(-1, hv_check_trusted_dir(p, me, &e));
+    EXPECT_STREQ("insecure_path", e.reason);
+    ASSERT_EQ(0, chmod(base, 0755));
+    memset(&e, 0, sizeof e);
+    EXPECT_EQ(-1, hv_check_trusted_dir("relative/state", me, &e));
+    snprintf(q, sizeof q, "%s/absent", base);
+    memset(&e, 0, sizeof e);
+    EXPECT_EQ(-1, hv_check_trusted_dir(q, me, &e));
+    if (safe) EXPECT_STREQ("missing_file", e.reason);
     hv_rmtree(base);
 }
 
@@ -1599,6 +1793,80 @@ UTEST(image_pin, match_mismatch_replace_and_rewrite)
     ASSERT_STREQ(want, got);
     hv_image_pin_free(p);
     hv_rmtree(dir);
+}
+
+/* ── account lookups on any thread (L7, 2027-01-02) ─────────────────────── */
+
+UTEST(lookup, grows_from_a_tiny_buffer_and_owns_its_storage)
+{
+    HvPw a = {.cap = 8};                 /* forces ERANGE and growth */
+    ASSERT_EQ(0, hv_getpwuid(getuid(), &a));
+    EXPECT_EQ(getuid(), a.pw.pw_uid);
+    EXPECT_GT(a.cap, (size_t)8);
+    EXPECT_TRUE(a.pw.pw_name >= a.buf && a.pw.pw_name < a.buf + a.cap);   /* in the call's own buffer */
+    char name[256];
+    snprintf(name, sizeof name, "%s", a.pw.pw_name);
+    hv_pw_free(&a);
+    EXPECT_TRUE(a.buf == NULL);
+    HvPw b = {0};
+    ASSERT_EQ(0, hv_getpwnam(name, &b));
+    EXPECT_EQ(getuid(), b.pw.pw_uid);
+    hv_pw_free(&b);
+}
+
+UTEST(lookup, no_such_entry_is_one_not_an_error)
+{
+    HvPw a = {0};
+    EXPECT_EQ(1, hv_getpwuid((uid_t)2147480001u, &a));
+    EXPECT_TRUE(a.buf == NULL);
+    EXPECT_EQ(1, hv_getpwnam("hv-no-such-user-xq7", &a));
+    HvGr g = {0};
+    EXPECT_EQ(1, hv_getgrnam("hv-no-such-group-xq7", &g));
+    EXPECT_TRUE(g.buf == NULL);
+#ifdef __APPLE__
+    const char *known = "wheel";
+#else
+    const char *known = "root";
+#endif
+    HvGr k = {.cap = 4};
+    ASSERT_EQ(0, hv_getgrnam(known, &k));
+    EXPECT_EQ((gid_t)0, k.gr.gr_gid);
+    hv_gr_free(&k);
+}
+
+static char lk_name[256];
+static int lk_bad;
+static void *lk_thread(void *arg)
+{
+    (void)arg;
+#ifdef __APPLE__
+    const char *known = "wheel";
+#else
+    const char *known = "root";
+#endif
+    for (int i = 0; i < 400; i++) {
+        HvPw a = {.cap = (size_t)(i % 3 ? 0 : 16)};
+        if (hv_getpwuid(getuid(), &a) != 0 || strcmp(a.pw.pw_name, lk_name)) __atomic_add_fetch(&lk_bad, 1, __ATOMIC_RELAXED);
+        HvGr g = {0};
+        if (hv_getgrnam(known, &g) != 0 || g.gr.gr_gid != 0) __atomic_add_fetch(&lk_bad, 1, __ATOMIC_RELAXED);
+        HvPw n = {0};
+        if (hv_getpwuid((uid_t)2147480001u, &n) != 1) __atomic_add_fetch(&lk_bad, 1, __ATOMIC_RELAXED);
+        if (a.buf) hv_pw_free(&a);
+        if (g.buf) hv_gr_free(&g);
+    }
+    return NULL;
+}
+
+UTEST(lookup, concurrent_lookups_each_keep_their_own_record)
+{
+    HvPw a = {0};
+    ASSERT_EQ(0, hv_getpwuid(getuid(), &a));
+    snprintf(lk_name, sizeof lk_name, "%s", a.pw.pw_name);
+    hv_pw_free(&a);
+    pthread_t t[8];
+    for (int i = 0; i < 8; i++) ASSERT_EQ(0, pthread_create(&t[i], NULL, lk_thread, NULL));
+    for (int i = 0; i < 8; i++) pthread_join(t[i], NULL);
+    EXPECT_EQ(0, lk_bad);
 }
 
 UTEST_MAIN();

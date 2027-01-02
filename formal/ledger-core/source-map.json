@@ -1,0 +1,49 @@
+{
+  "scope": "runner/src/ledger.c and ledger.h: the slot ledger's pure core (implementation-level proofs of the transition table and the record validator). The encoder and hv_ledger_accept are not covered until the snprintf model is validated.",
+  "files": {
+    "runner/src/ledger.c": "5a55fd55aac66dfb792816c1521a01ce7f9c4e6c3ec2f72a1013f5c748831ef6",
+    "runner/src/ledger.h": "39688010517e694137827d67e3ec46c9a42cdbf698fa3a9e0838cfb7ea86d48a"
+  },
+  "reviews": [
+    {
+      "date": "2026-12-30",
+      "files": {
+        "runner/src/ledger.c": "7961b37b4a49d7854df66875a2bc30a6268c0c695b22c9c691d0887e80c5e6b7",
+        "runner/src/ledger.h": "9d4c8b189c78841b4274f284e3c7d0d7449461eced7cae65422aae87ada9d71f"
+      },
+      "note": "first review: runner/src/ledger.c and runner/src/ledger.h (the pure core), harness formal/ledger-core/harness.c"
+    },
+    {
+      "date": "2026-12-30",
+      "files": {
+        "runner/src/ledger.c": "e0a1a52d54bfcbed9ae4c615b21c8406d415645550485048189c00523a3edee0",
+        "runner/src/ledger.h": "cc35786d9297cceedbf7a8fb265ad0fcd156d75e88e92c1badaa8d5f3a0da9e6"
+      },
+      "note": "runner/src/ledger.c: new hv_ledger_marker_accept, and the answer digest is now hex (char[65], memcmp of 65); runner/src/ledger.h: HvLedgerMarkerAnswer and the hex digest. hv_ledger_step and hv_ledger_rec_valid (the proven functions) unchanged."
+    },
+    {
+      "date": "2026-12-30",
+      "files": {
+        "runner/src/ledger.c": "560af546ead50b4e6705c6fa6161ecdcc6643a93ae9dc91df2cb47839fb1a915",
+        "runner/src/ledger.h": "989640c928b4c9f280e8bb311476db52f1ff5c1fd57aa052fe57fffbb65e0c26"
+      },
+      "note": "runner/src/ledger.c: unowned generations (migration, REFENCE) have no owner; the validator and the harness's independent spec_valid gain the same rule (no owner => not reserved/launched, no process, fence only recovery or migration; a migration fence is never owned); the encoder omits the owner key. New mutant unowned-launch-accepted. runner/src/ledger.h: HV_LO_NONE = 0 added; other enum values unchanged."
+    },
+    {
+      "date": "2026-12-31",
+      "files": {
+        "runner/src/ledger.c": "8e98082979471720b1b2660c2b5a4488c2004d26ae244aa9b5730882ffd38b06",
+        "runner/src/ledger.h": "e1ebe288905a4b2b01e27d8268b89501c11d66ffe8bf27ca14478950d223b2d6"
+      },
+      "note": "runner/src/ledger.c: hv_ledger_bootout_classify moved here from pool_reclaim.c (pure: the \u00a712.2 classification; the wait status decoded explicitly, bits 0..6 and 8..15), now proved by the new check_bootout_classify against an independent spec using the system's WIFEXITED/WEXITSTATUS; three new mutants. runner/src/ledger.h: its declaration and the HV_BOOTOUT_* constants (moved from hv.h)."
+    },
+    {
+      "date": "2027-01-02",
+      "files": {
+        "runner/src/ledger.c": "5a55fd55aac66dfb792816c1521a01ce7f9c4e6c3ec2f72a1013f5c748831ef6",
+        "runner/src/ledger.h": "39688010517e694137827d67e3ec46c9a42cdbf698fa3a9e0838cfb7ea86d48a"
+      },
+      "note": "runner/src/ledger.c: hv_ledger_bootout_classify(ran, timed_out, status, out, out_len): torn_down on exit 0 (the domain absent included), tearing_down on exit 124 with exactly HV_BOOTOUT_TEARING_DOWN_OUT, failed otherwise (not run, the wrapper's timeout, a signal, any other exit or output) \u2014 the macOS window 1 pins. runner/src/ledger.h: its declaration, HV_BOOTOUT_TEARING_DOWN replacing HV_BOOTOUT_ABSENT, the message. check_bootout_classify rewritten against an independent spec (system wait macros, its own copy of the message, any output up to 48 bytes or none); unwind 50; eight mutants replace the three. hv_ledger_step and hv_ledger_rec_valid unchanged."
+    }
+  ]
+}

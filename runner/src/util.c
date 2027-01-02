@@ -369,6 +369,19 @@ static int rmtree_at(int dfd, const char *name, int depth)
 
 /* In a forked child: close every fd above 2, however many the parent had.
  * Async-signal-safe. */
+void hv_gate_child(const HvVm *vm)
+{
+    if (!vm->gated) return;
+    /* Async-signal-safe only: close, read, _exit. */
+    close(vm->gate_w);
+    char b;
+    ssize_t r = read(vm->gate_r, &b, 1);
+    if (r == 0) _exit(120);
+    if (r < 0) _exit(122);
+    if (b != 'g') _exit(121);
+    close(vm->gate_r);
+}
+
 void hv_close_from3(void)
 {
 #if defined(__linux__) && defined(SYS_close_range)
@@ -590,6 +603,39 @@ int hv_check_trusted_path(const char *path, uid_t owner, HvErr *e)
     return trusted_chain(path, real, owner, 1, e);
 }
 
+/* The directory itself: not a link, a directory, root's (or owner's), not
+ * writable by group or others. */
+static int trusted_dir_entry(const char *what, const char *p, uid_t owner, HvErr *e)
+{
+    struct stat st;
+    if (lstat(p, &st) != 0) {
+        hv_err_set(e, HV_DEPENDENCY, "missing_file", "%s: %s: %s", what, p, strerror(errno));
+        return -1;
+    }
+    if (!S_ISDIR(st.st_mode)) {
+        hv_err_set(e, HV_REFUSED, "insecure_path", "%s: %s is not a directory", what, p);
+        return -1;
+    }
+    return trusted_entry(what, p, &st, owner, 0, e);
+}
+
+int hv_check_trusted_dir(const char *path, uid_t owner, HvErr *e)
+{
+    if (!path || path[0] != '/') {
+        hv_err_set(e, HV_REFUSED, "insecure_path", "%s: not an absolute path", path ? path : "(null)");
+        return -1;
+    }
+    /* As configured (a link as the last entry is refused: the ledger's
+     * directory is named, not redirected), then as resolved. */
+    if (trusted_chain(path, path, owner, 0, e) != 0 || trusted_dir_entry(path, path, owner, e) != 0) return -1;
+    char real[PATH_MAX];
+    if (!realpath(path, real)) {
+        hv_err_set(e, HV_DEPENDENCY, "missing_file", "%s: %s", path, strerror(errno));
+        return -1;
+    }
+    return trusted_chain(path, real, owner, 0, e) != 0 ? -1 : trusted_dir_entry(path, real, owner, e);
+}
+
 int hv_drop_for(uid_t uid) { return geteuid() == 0 && uid != 0; }
 
 /* A host-controlled file (config, trust, policy) must not be writable by
@@ -792,6 +838,56 @@ uint64_t hv_proc_starttime(pid_t pid)
 }
 
 
+/* ── account lookups on any thread ──────────────────────────────────────── */
+
+/* One _r lookup into o's own buffer, grown on ERANGE. by: 0 uid, 1 user name,
+ * 2 group name. */
+static int lookup(int by, uid_t uid, const char *name, void *rec, char **bufp, size_t *capp)
+{
+    size_t cap = *capp ? *capp : 1024;
+    *bufp = NULL;
+    for (;;) {
+        char *b = malloc(cap);
+        if (!b) {
+            errno = ENOMEM;
+            return -1;
+        }
+        void *res = NULL;
+        int rc;
+        if (by == 0) rc = getpwuid_r(uid, rec, b, cap, (struct passwd **)&res);
+        else if (by == 1) rc = getpwnam_r(name, rec, b, cap, (struct passwd **)&res);
+        else rc = getgrnam_r(name, rec, b, cap, (struct group **)&res);
+        if (rc == 0 && res) {
+            *bufp = b;
+            *capp = cap;
+            return 0;
+        }
+        free(b);
+        /* No entry: rc 0 with no result (POSIX), or one of the codes some
+         * libcs return for "not found". */
+        if (rc == 0 || rc == ENOENT || rc == ESRCH || rc == EBADF || rc == EPERM) return 1;
+        if (rc != ERANGE || cap >= HV_LOOKUP_MAX) {
+            errno = rc;
+            return -1;
+        }
+        cap *= 2;
+    }
+}
+
+int hv_getpwuid(uid_t uid, HvPw *o) { return lookup(0, uid, NULL, &o->pw, &o->buf, &o->cap); }
+int hv_getpwnam(const char *name, HvPw *o) { return lookup(1, 0, name, &o->pw, &o->buf, &o->cap); }
+int hv_getgrnam(const char *name, HvGr *o) { return lookup(2, 0, name, &o->gr, &o->buf, &o->cap); }
+void hv_pw_free(HvPw *o)
+{
+    free(o->buf);
+    o->buf = NULL;
+}
+void hv_gr_free(HvGr *o)
+{
+    free(o->buf);
+    o->buf = NULL;
+}
+
 int hv_reap_bounded(pid_t pid, int group, int *status, uint64_t deadline_ms)
 {
     for (;;) {
@@ -850,7 +946,8 @@ int hv_run(const HvSpawn *s, int *status_out, char **out, size_t *out_len)
     }
     close(pfd[1]);
     HvBuf b = {0};
-    uint64_t deadline = hv_now_ms() + (uint64_t)(s->timeout_s > 0 ? s->timeout_s : 60) * 1000u;
+    uint64_t deadline = s->deadline_ms > 0 ? s->deadline_ms
+                                           : hv_now_ms() + (uint64_t)(s->timeout_s > 0 ? s->timeout_s : 60) * 1000u;
     int timed_out = 0;
     char tmp[8192];
     for (;;) {
