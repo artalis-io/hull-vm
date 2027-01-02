@@ -991,8 +991,8 @@ export HULL_VM_TEST_RECORD_KEEP_S=2
 start_runner
 
 r=$(japi http://x/v1/jobs/capabilities)
-[ "$(echo "$r" | jq -r '[.quotas.operations_per_user, .quotas.operations_cleanup_reserve, .retention.operation_s_after_cleanup] | join(" ")')" = "8 2 2" ] \
-    && ok "op-lifecycle: capabilities advertise reduced quota (8, reserve 2) and retention (2s)" \
+[ "$(echo "$r" | jq -r '[.quotas.operations_per_user, .quotas.operations_accounting, .retention.operation_s_after_cleanup] | join(" ")')" = "8 obligation_aware 2" ] \
+    && ok "op-lifecycle: capabilities advertise obligation-aware quota (8) and retention (2s)" \
     || bad "op-lifecycle: capabilities" "$r"
 
 # 1. Successful job deletion: receipt replays before expiration, then GC reaps both delete and job ops.
@@ -1079,54 +1079,85 @@ C_AFTER=$(jq -r .cleaned "$UDIR/op76-hist-can-old01.json")
     && ok "op-lifecycle: restart reconciliation is idempotent across crash/restart ($C_AFTER)" \
     || bad "op-lifecycle: reconciliation idempotence" "before=$C_BEFORE after=$C_AFTER"
 
-# 4. Full ordinary admission quota (6 of 8): ordinary admission refused, unauthorized/unknown
-#    DELETE refused without consuming reserve, authorized cancel + DELETE of owned job succeed
-#    using reserved headroom (7/8, 8/8), hard ceiling 8/8 refuses new ops while replay still works.
+# 4. Worst-case multi-job obligation saturation under ops_limit=8:
+#    1 input + 2 uncleaned terminal jobs + 1 active running job => ops=4, obligations=4 (4+4=8).
+#    Ordinary admission (input/job) is refused, unknown/foreign DELETE consumes 0 slots,
+#    and ALL 3 jobs retire cleanly with 4 distinct durable receipts (cancel + 3 deletes => 8/8),
+#    while hard ceiling 8/8 refuses redundant DELETE and idempotent replay still works.
 kill "$RPID"; wait "$RPID" 2>/dev/null; RPID=""
 rm -rf "$W/state/ops" "$W/state/jobs" "$W/state/inputs"
 export HULL_VM_TEST_OPS_PER_USER=8
 export HULL_VM_TEST_RECORD_KEEP_S=60
 start_runner
-printf '%s\n' 'sleep 15' > "$W/job-script"
 Q_IN=$(jinput op76-q-input-000001 "$W/jfx" "$L")
-Q_J=$(japi -d "$(jobreq op76-q-job-00000001 "$Q_IN" test "$L")" http://x/v1/jobs | jq -r '.job // empty')
-wait_state "$Q_J" running >/dev/null || true
-# Fill remaining 4 ordinary admission slots (total 6/8 = admit_limit).
-for n in 2 3 4 5; do
-    jinput "op76-q-input-00000$n" "$W/jfx" "$L" >/dev/null
-done
+Q_J1=$(japi -d "$(jobreq op76-q-job-00000001 "$Q_IN" test "$L")" http://x/v1/jobs | jq -r '.job // empty')
+wait_job "$Q_J1" >/dev/null
+Q_J2=$(japi -d "$(jobreq op76-q-job-00000002 "$Q_IN" test "$L")" http://x/v1/jobs | jq -r '.job // empty')
+wait_job "$Q_J2" >/dev/null
+printf '%s\n' 'sleep 15' > "$W/job-script"
+Q_J3=$(japi -d "$(jobreq op76-q-job-00000003 "$Q_IN" test "$L")" http://x/v1/jobs | jq -r '.job // empty')
+wait_state "$Q_J3" running >/dev/null || true
+# Now ops=4, obligations=4 (Q_J1:1, Q_J2:1, Q_J3:2) => headroom=0.
 r=$(japi -d "$(jq -nc --arg p "$W/jfx" '{protocol:"hull-vm-jobs/1",op:"op76-q-over-0000001",path:$p,profile:"hull-build-test-v1",limits:{wall_ms:300000}}')" http://x/v1/inputs)
 [ "$(echo "$r" | jq -r .reason)" = over_quota ] \
-    && ok "op-lifecycle: ordinary admission refused at admit_limit (6 of 8)" \
-    || bad "op-lifecycle: admit_limit refusal" "$r"
-# Unauthorized/unknown job DELETE at full admission quota: 404 not_found, consumes 0 reserve slots!
+    && ok "op-lifecycle: ordinary admission refused at obligation saturation (ops=4, obl=4, limit=8)" \
+    || bad "op-lifecycle: obligation saturation refusal" "$r"
+# Unauthorized/unknown job DELETE at saturation: 404 not_found, consumes 0 slots!
 r=$(japi -X DELETE -d '{"protocol":"hull-vm-jobs/1","op":"op76-q-unauth-00001"}' "http://x/v1/jobs/j-deadbeef0001")
 [ "$(echo "$r" | jq -r .reason)" = not_found ] \
     && [ "$(japi "http://x/v1/operations/op76-q-unauth-00001" | jq -r .reason)" = not_found ] \
-    && ok "op-lifecycle: unknown/foreign DELETE at full quota refused (not_found) without consuming reserve" \
-    || bad "op-lifecycle: unauth delete at quota" "$r"
-# Authorized cancel of active owned job succeeds using reserve slot #1 (7/8).
-r=$(japi -d '{"protocol":"hull-vm-jobs/1","op":"op76-q-cancel-00001"}' "http://x/v1/jobs/$Q_J/cancel")
+    && ok "op-lifecycle: unknown/foreign DELETE at saturation refused (not_found) without consuming slots" \
+    || bad "op-lifecycle: unauth delete at saturation" "$r"
+# Retire ALL 3 jobs with 4 distinct durable receipts (5/8, 6/8, 7/8, 8/8):
+r=$(japi -d '{"protocol":"hull-vm-jobs/1","op":"op76-q-cancel-00003"}' "http://x/v1/jobs/$Q_J3/cancel")
 [ "$(echo "$r" | jq -r .ok)" = true ] \
-    && ok "op-lifecycle: authorized cancel succeeds at full admission quota (reserve slot 7/8)" \
+    && ok "op-lifecycle: authorized cancel of active Q_J3 succeeds at saturation (5/8)" \
     || bad "op-lifecycle: reserve cancel" "$r"
-wait_job "$Q_J" >/dev/null
+wait_job "$Q_J3" >/dev/null
 rm -f "$W/job-script"
-# Authorized DELETE of owned uncleaned job succeeds using reserve slot #2 (8/8).
-r=$(japi -X DELETE -d '{"protocol":"hull-vm-jobs/1","op":"op76-q-delete-00001"}' "http://x/v1/jobs/$Q_J")
-[ "$(echo "$r" | jq -r .ok)" = true ] && [ "$(echo "$r" | jq -r .cleanup.reason)" = deleted ] \
-    && ok "op-lifecycle: authorized DELETE succeeds at full admission quota (reserve slot 8/8)" \
-    || bad "op-lifecycle: reserve delete" "$r"
-# Hard ceiling 8/8: brand-new DELETE op refused over_quota (no unbounded creation),
-# while idempotent replay of the existing DELETE op still returns 200!
-r=$(japi -X DELETE -d '{"protocol":"hull-vm-jobs/1","op":"op76-q-delete-00002"}' "http://x/v1/jobs/$Q_J")
+r3=$(japi -X DELETE -d '{"protocol":"hull-vm-jobs/1","op":"op76-q-delete-00003"}' "http://x/v1/jobs/$Q_J3")
+r2=$(japi -X DELETE -d '{"protocol":"hull-vm-jobs/1","op":"op76-q-delete-00002"}' "http://x/v1/jobs/$Q_J2")
+r1=$(japi -X DELETE -d '{"protocol":"hull-vm-jobs/1","op":"op76-q-delete-00001"}' "http://x/v1/jobs/$Q_J1")
+[ "$(echo "$r3" | jq -r .cleanup.reason)" = deleted ] && [ "$(echo "$r2" | jq -r .cleanup.reason)" = deleted ] \
+    && [ "$(echo "$r1" | jq -r .cleanup.reason)" = deleted ] \
+    && ok "op-lifecycle: all 3 uncleaned jobs retired cleanly with distinct durable receipts (6/8, 7/8, 8/8)" \
+    || bad "op-lifecycle: multi-job retirement" "$r3 $r2 $r1"
+# Hard ceiling 8/8: redundant DELETE refused over_quota (bounded), while replay still works!
+r=$(japi -X DELETE -d '{"protocol":"hull-vm-jobs/1","op":"op76-q-delete-00004"}' "http://x/v1/jobs/$Q_J1")
 [ "$(echo "$r" | jq -r .reason)" = over_quota ] \
     && ok "op-lifecycle: hard ceiling (8/8) refuses redundant DELETE (bounded)" \
     || bad "op-lifecycle: hard ceiling" "$r"
-r=$(japi -X DELETE -d '{"protocol":"hull-vm-jobs/1","op":"op76-q-delete-00001"}' "http://x/v1/jobs/$Q_J")
+r=$(japi -X DELETE -d '{"protocol":"hull-vm-jobs/1","op":"op76-q-delete-00001"}' "http://x/v1/jobs/$Q_J1")
 [ "$(echo "$r" | jq -r .ok)" = true ] && [ "$(echo "$r" | jq -r .cleanup.reason)" = deleted ] \
     && ok "op-lifecycle: idempotent replay still works at hard ceiling (8/8)" \
     || bad "op-lifecycle: replay at hard ceiling" "$r"
+
+# 4b. Reconciliation persistence failure rollback: if ops/<uid> is unwritable, failed op_write()
+#     must NOT leave an uncommitted reconciled timestamp in memory or prematurely reap the record.
+if [ "$(id -u)" != 0 ]; then
+    kill "$RPID"; wait "$RPID" 2>/dev/null; RPID=""
+    rm -rf "$W/state/ops" "$W/state/jobs" "$W/state/inputs"
+    UDIR="$W/state/ops/$(id -u)"
+    mkdir -p "$UDIR" && chmod 700 "$UDIR"
+    OLD_S=$(($(date +%s) - 100))
+    cat > "$UDIR/op76-ro-del-0000001.json" <<EOF
+{"op":"op76-ro-del-0000001","uid":$(id -u),"verb":"DELETE /v1/jobs/j-dead00000099","object":"j-dead00000099","request_digest":"sha256:9999","state":"done","status":200,"created":${OLD_S}.000,"finished":${OLD_S}.000,"cleaned":0.000,"receipt":{"ok":true,"op":"op76-ro-del-0000001","job":"j-dead00000099","state":"exited","cleanup":{"reason":"deleted"}},"cleanup":null}
+EOF
+    chmod 600 "$UDIR/op76-ro-del-0000001.json"
+    chmod 500 "$UDIR"
+    export HULL_VM_TEST_RECORD_KEEP_S=2
+    start_runner
+    [ "$(japi "http://x/v1/operations/op76-ro-del-0000001" | jq -r .state)" = done ] \
+        && [ "$(jq -r .cleaned "$UDIR/op76-ro-del-0000001.json")" = "0" ] \
+        && ok "op-lifecycle: failed reconciliation write rolls back in-memory state (not prematurely reaped)" \
+        || bad "op-lifecycle: persistence failure rollback" "$(japi "http://x/v1/operations/op76-ro-del-0000001")"
+    chmod 700 "$UDIR"
+    kill "$RPID"; wait "$RPID" 2>/dev/null; RPID=""
+    start_runner
+    [ "$(japi "http://x/v1/operations/op76-ro-del-0000001" | jq -r .reason)" = not_found ] \
+        && ok "op-lifecycle: after writeability restored, restart reconciles and reaps cleanly" \
+        || bad "op-lifecycle: post-ro recovery" "$(japi "http://x/v1/operations/op76-ro-del-0000001")"
+fi
 
 # 5. Recovered pending cancel across restart + mid-reconciliation crash state +
 #    bounded operation-record consumption over repeated live job lifecycles.

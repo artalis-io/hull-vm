@@ -1614,34 +1614,40 @@ UTEST(op_lifecycle, verb_classification_and_quota_bounds)
     ASSERT_EQ((int)HV_OP_UNKNOWN, (int)hv_op_kind("POST /v1/jobs/j-1/other"));
     ASSERT_EQ((int)HV_OP_UNKNOWN, (int)hv_op_kind(NULL));
 
-    /* Reserve sizing: bounded inside ops_limit. */
-    ASSERT_EQ(16, hv_op_cleanup_reserve(1024));
-    ASSERT_EQ(1008, hv_op_admit_limit(1024));
-    ASSERT_EQ(2, hv_op_cleanup_reserve(8));
-    ASSERT_EQ(6, hv_op_admit_limit(8));
-    ASSERT_EQ(1, hv_op_cleanup_reserve(4));
-    ASSERT_EQ(3, hv_op_admit_limit(4));
-    ASSERT_EQ(0, hv_op_cleanup_reserve(1));
+    /* Per-job retirement obligations. */
+    ASSERT_EQ(2, hv_op_job_obligation(0, 0, 0, 0)); /* active, uncancelled, uncleaned */
+    ASSERT_EQ(1, hv_op_job_obligation(0, 1, 0, 0)); /* active, cancel already requested */
+    ASSERT_EQ(1, hv_op_job_obligation(1, 0, 0, 0)); /* terminal, uncleaned */
+    ASSERT_EQ(0, hv_op_job_obligation(1, 0, 1, 0)); /* cleaned */
+    ASSERT_EQ(0, hv_op_job_obligation(0, 0, 0, 1)); /* delete already in flight */
 
-    /* Below admit_limit: normal admission for all verbs. */
-    ASSERT_EQ((int)HV_OP_QUOTA_ALLOW, (int)hv_op_quota_decide(HV_OP_INPUT, 5, 8, 0));
-    ASSERT_EQ((int)HV_OP_QUOTA_ALLOW, (int)hv_op_quota_decide(HV_OP_JOB, 5, 8, 0));
-    ASSERT_EQ((int)HV_OP_QUOTA_ALLOW, (int)hv_op_quota_decide(HV_OP_DELETE, 5, 8, 0));
-    ASSERT_EQ((int)HV_OP_QUOTA_ALLOW, (int)hv_op_quota_decide(HV_OP_CANCEL, 5, 8, 0));
+    /* Below obligation-aware headroom: normal admission. */
+    ASSERT_EQ((int)HV_OP_QUOTA_ALLOW, (int)hv_op_quota_decide(HV_OP_INPUT, 5, 2, 8, 0));
+    ASSERT_EQ((int)HV_OP_QUOTA_ALLOW, (int)hv_op_quota_decide(HV_OP_JOB, 3, 2, 8, 0));
+    ASSERT_EQ((int)HV_OP_QUOTA_DENY_ADMIT, (int)hv_op_quota_decide(HV_OP_JOB, 4, 2, 8, 0));
 
-    /* At admit_limit (6 of 8): ordinary admission refused; authorized cleanup allowed;
-     * unauthorized/invalid/redundant cleanup refused without consuming reserve. */
-    ASSERT_EQ((int)HV_OP_QUOTA_DENY_ADMIT, (int)hv_op_quota_decide(HV_OP_INPUT, 6, 8, 0));
-    ASSERT_EQ((int)HV_OP_QUOTA_DENY_ADMIT, (int)hv_op_quota_decide(HV_OP_JOB, 6, 8, 0));
-    ASSERT_EQ((int)HV_OP_QUOTA_ALLOW_RESERVE, (int)hv_op_quota_decide(HV_OP_CANCEL, 6, 8, 1));
-    ASSERT_EQ((int)HV_OP_QUOTA_ALLOW_RESERVE, (int)hv_op_quota_decide(HV_OP_DELETE, 7, 8, 1));
-    ASSERT_EQ((int)HV_OP_QUOTA_DENY_RESERVE, (int)hv_op_quota_decide(HV_OP_CANCEL, 6, 8, 0));
-    ASSERT_EQ((int)HV_OP_QUOTA_DENY_RESERVE, (int)hv_op_quota_decide(HV_OP_DELETE, 7, 8, 0));
-
-    /* Hard ceiling (8 of 8): no unlimited exemption for any verb. */
-    ASSERT_EQ((int)HV_OP_QUOTA_DENY_HARD, (int)hv_op_quota_decide(HV_OP_INPUT, 8, 8, 1));
-    ASSERT_EQ((int)HV_OP_QUOTA_DENY_HARD, (int)hv_op_quota_decide(HV_OP_DELETE, 8, 8, 1));
-    ASSERT_EQ((int)HV_OP_QUOTA_DENY_HARD, (int)hv_op_quota_decide(HV_OP_CANCEL, 8, 8, 1));
+    /* Worst-case multi-job saturation under OPS_PER_USER = 1024:
+     * 1 input + 511 uncleaned terminal jobs => ops=512, obligations=511, headroom=1.
+     * Another job (cost 3) is refused, and all 511 distinct DELETEs succeed. */
+    int ops = 512, obl = 511;
+    ASSERT_EQ((int)HV_OP_QUOTA_DENY_ADMIT, (int)hv_op_quota_decide(HV_OP_JOB, ops, obl, 1024, 0));
+    /* Fill the last 1 free headroom slot with an input: ops=513, obl=511, headroom=0. */
+    ASSERT_EQ((int)HV_OP_QUOTA_ALLOW, (int)hv_op_quota_decide(HV_OP_INPUT, ops, obl, 1024, 0));
+    ops++;
+    ASSERT_EQ((int)HV_OP_QUOTA_DENY_ADMIT, (int)hv_op_quota_decide(HV_OP_INPUT, ops, obl, 1024, 0));
+    ASSERT_EQ((int)HV_OP_QUOTA_DENY_RESERVE, (int)hv_op_quota_decide(HV_OP_DELETE, ops, obl, 1024, 0));
+    for (int i = 0; i < 511; i++) {
+        ASSERT_EQ((int)HV_OP_QUOTA_ALLOW_RESERVE, (int)hv_op_quota_decide(HV_OP_DELETE, ops, obl, 1024, 1));
+        ops++;
+        obl--;
+        ASSERT_LE(ops + obl, 1024);
+    }
+    ASSERT_EQ(1024, ops);
+    ASSERT_EQ(0, obl);
+    /* Hard ceiling 1024: no unlimited exemption for any verb. */
+    ASSERT_EQ((int)HV_OP_QUOTA_DENY_HARD, (int)hv_op_quota_decide(HV_OP_INPUT, 1024, 0, 1024, 1));
+    ASSERT_EQ((int)HV_OP_QUOTA_DENY_HARD, (int)hv_op_quota_decide(HV_OP_DELETE, 1024, 0, 1024, 1));
+    ASSERT_EQ((int)HV_OP_QUOTA_DENY_HARD, (int)hv_op_quota_decide(HV_OP_CANCEL, 1024, 0, 1024, 1));
 }
 
 UTEST(op_lifecycle, done_cleaned_and_gc_boundaries)
@@ -1677,74 +1683,77 @@ UTEST(op_lifecycle, historical_reconciliation_and_idempotence)
     const int64_t now   = 1700100000000LL;
     int64_t out = -1;
 
-    /* Historical leaked DELETE with durable finished_ms: uses finished_ms (no fabrication). */
+    /* Historical leaked DELETE with durable 200 receipt + finished_ms: uses finished_ms. */
     ASSERT_EQ((int)HV_OP_RECONCILE_SET_CLEANED,
-              (int)hv_op_reconcile(HV_OP_DELETE, HV_OP_ST_DONE, 0, t_fin, 0, 0, 0, 0, now, &out));
+              (int)hv_op_reconcile(HV_OP_DELETE, HV_OP_ST_DONE, 0, 1, t_fin, 0, 0, 0, 0, now, &out));
     ASSERT_EQ(t_fin, out);
     /* Re-running after applying is strictly idempotent. */
     ASSERT_EQ((int)HV_OP_RECONCILE_NONE,
-              (int)hv_op_reconcile(HV_OP_DELETE, HV_OP_ST_DONE, 0, t_fin, out, 0, 0, 0, now + 5000, &out));
+              (int)hv_op_reconcile(HV_OP_DELETE, HV_OP_ST_DONE, 0, 1, t_fin, out, 0, 0, 0, now + 5000, &out));
 
-    /* Historical leaked DELETE with missing finished_ms: conservative now_ms. */
+    /* Historical leaked DELETE missing 200 receipt OR missing finished_ms: conservative now_ms. */
     ASSERT_EQ((int)HV_OP_RECONCILE_SET_CLEANED,
-              (int)hv_op_reconcile(HV_OP_DELETE, HV_OP_ST_DONE, 0, 0, 0, 0, 0, 0, now, &out));
+              (int)hv_op_reconcile(HV_OP_DELETE, HV_OP_ST_DONE, 0, 0, t_fin, 0, 0, 0, 0, now, &out));
+    ASSERT_EQ(now, out);
+    ASSERT_EQ((int)HV_OP_RECONCILE_SET_CLEANED,
+              (int)hv_op_reconcile(HV_OP_DELETE, HV_OP_ST_DONE, 0, 1, 0, 0, 0, 0, 0, now, &out));
     ASSERT_EQ(now, out);
 
     /* Historical leaked DELETE with uncleaned job present: never premature. */
     ASSERT_EQ((int)HV_OP_RECONCILE_NONE,
-              (int)hv_op_reconcile(HV_OP_DELETE, HV_OP_ST_DONE, 0, t_fin, 0, 1, 0, 0, now, &out));
+              (int)hv_op_reconcile(HV_OP_DELETE, HV_OP_ST_DONE, 0, 1, t_fin, 0, 1, 0, 0, now, &out));
 
     /* Historical leaked CANCEL with uncleaned job: never premature. */
     ASSERT_EQ((int)HV_OP_RECONCILE_NONE,
-              (int)hv_op_reconcile(HV_OP_CANCEL, HV_OP_ST_DONE, 0, t_fin, 0, 1, 0, 0, now, &out));
+              (int)hv_op_reconcile(HV_OP_CANCEL, HV_OP_ST_DONE, 0, 0, t_fin, 0, 1, 0, 0, now, &out));
 
     /* Historical leaked CANCEL with cleaned job: uses max(finished, job_cleaned_at). */
     ASSERT_EQ((int)HV_OP_RECONCILE_SET_CLEANED,
-              (int)hv_op_reconcile(HV_OP_CANCEL, HV_OP_ST_DONE, 0, t_fin, 0, 1, 1, t_cln, now, &out));
+              (int)hv_op_reconcile(HV_OP_CANCEL, HV_OP_ST_DONE, 0, 0, t_fin, 0, 1, 1, t_cln, now, &out));
     ASSERT_EQ(t_cln, out);
     ASSERT_EQ((int)HV_OP_RECONCILE_NONE,
-              (int)hv_op_reconcile(HV_OP_CANCEL, HV_OP_ST_DONE, 0, t_fin, out, 1, 1, t_cln, now, &out));
+              (int)hv_op_reconcile(HV_OP_CANCEL, HV_OP_ST_DONE, 0, 0, t_fin, out, 1, 1, t_cln, now, &out));
 
     /* Historical leaked CANCEL with missing job: conservative now_ms (does not fabricate). */
     ASSERT_EQ((int)HV_OP_RECONCILE_SET_CLEANED,
-              (int)hv_op_reconcile(HV_OP_CANCEL, HV_OP_ST_DONE, 0, t_fin, 0, 0, 0, 0, now, &out));
+              (int)hv_op_reconcile(HV_OP_CANCEL, HV_OP_ST_DONE, 0, 0, t_fin, 0, 0, 0, 0, now, &out));
     ASSERT_EQ(now, out);
 
     /* Historical POST /v1/jobs: crash between job_clean and op_write copies j->cleanup + j->cleaned_at. */
     ASSERT_EQ((int)HV_OP_RECONCILE_COPY_JOB_CLEANUP,
-              (int)hv_op_reconcile(HV_OP_JOB, HV_OP_ST_DONE, 0, t_fin, 0, 1, 1, t_cln, now, &out));
+              (int)hv_op_reconcile(HV_OP_JOB, HV_OP_ST_DONE, 0, 0, t_fin, 0, 1, 1, t_cln, now, &out));
     ASSERT_EQ(t_cln, out);
     ASSERT_EQ((int)HV_OP_RECONCILE_NONE,
-              (int)hv_op_reconcile(HV_OP_JOB, HV_OP_ST_DONE, 1, t_fin, out, 1, 1, t_cln, now, &out));
+              (int)hv_op_reconcile(HV_OP_JOB, HV_OP_ST_DONE, 1, 0, t_fin, out, 1, 1, t_cln, now, &out));
     /* POST /v1/jobs with uncleaned job: untouched. */
     ASSERT_EQ((int)HV_OP_RECONCILE_NONE,
-              (int)hv_op_reconcile(HV_OP_JOB, HV_OP_ST_DONE, 0, t_fin, 0, 1, 0, 0, now, &out));
+              (int)hv_op_reconcile(HV_OP_JOB, HV_OP_ST_DONE, 0, 0, t_fin, 0, 1, 0, 0, now, &out));
     /* POST /v1/jobs orphaned (missing job): conservative now_ms. */
     ASSERT_EQ((int)HV_OP_RECONCILE_ORPHAN_JOB,
-              (int)hv_op_reconcile(HV_OP_JOB, HV_OP_ST_DONE, 0, t_fin, 0, 0, 0, 0, now, &out));
+              (int)hv_op_reconcile(HV_OP_JOB, HV_OP_ST_DONE, 0, 0, t_fin, 0, 0, 0, 0, now, &out));
     ASSERT_EQ(now, out);
 
     /* Historical POST /v1/inputs: runner_restarted if uncleaned, idempotent afterwards. */
     ASSERT_EQ((int)HV_OP_RECONCILE_RESTART_INPUT,
-              (int)hv_op_reconcile(HV_OP_INPUT, HV_OP_ST_DONE, 0, t_fin, 0, 0, 0, 0, now, &out));
+              (int)hv_op_reconcile(HV_OP_INPUT, HV_OP_ST_DONE, 0, 0, t_fin, 0, 0, 0, 0, now, &out));
     ASSERT_EQ(now, out);
     ASSERT_EQ((int)HV_OP_RECONCILE_NONE,
-              (int)hv_op_reconcile(HV_OP_INPUT, HV_OP_ST_DONE, 1, t_fin, out, 0, 0, 0, now, &out));
+              (int)hv_op_reconcile(HV_OP_INPUT, HV_OP_ST_DONE, 1, 0, t_fin, out, 0, 0, 0, now, &out));
 
     /* OP_FAILED with missing finished_ms: conservative now_ms; valid finished_ms: no-op. */
     ASSERT_EQ((int)HV_OP_RECONCILE_SET_FINISHED,
-              (int)hv_op_reconcile(HV_OP_INPUT, HV_OP_ST_FAILED, 0, 0, 0, 0, 0, 0, now, &out));
+              (int)hv_op_reconcile(HV_OP_INPUT, HV_OP_ST_FAILED, 0, 0, 0, 0, 0, 0, 0, now, &out));
     ASSERT_EQ(now, out);
     ASSERT_EQ((int)HV_OP_RECONCILE_NONE,
-              (int)hv_op_reconcile(HV_OP_INPUT, HV_OP_ST_FAILED, 0, out, 0, 0, 0, 0, now, &out));
+              (int)hv_op_reconcile(HV_OP_INPUT, HV_OP_ST_FAILED, 0, 0, out, 0, 0, 0, 0, now, &out));
 }
 
 UTEST(op_lifecycle, bounded_records_over_repeated_job_lifecycles)
 {
     /* Simulate 500 complete input -> job -> cancel -> delete lifecycles under a
-     * tight reduced quota (ops_limit = 16, admit_limit = 12, reserve = 4) with
-     * a controllable clock: verify ops stay strictly bounded and drop to 0 at
-     * quiescence with zero leaked records. */
+     * tight reduced quota (ops_limit = 16) with obligation-aware admission and
+     * controllable clock: ops + obligations <= limit holds at every step and
+     * drops to 0 at quiescence with zero leaked records. */
     struct {
         int active;
         HvOpKind kind;
@@ -1759,8 +1768,7 @@ UTEST(op_lifecycle, bounded_records_over_repeated_job_lifecycles)
     int count = 0;
 
     for (int cycle = 0; cycle < 500; cycle++) {
-        /* Advance clock enough for the oldest cycle to expire once we near admit_limit. */
-        if (count + 4 > hv_op_admit_limit(limit)) {
+        if (count + 4 > limit) {
             clock_ms += keep + 1000LL;
             for (int i = 0; i < limit; i++) {
                 if (ops[i].active &&
@@ -1770,12 +1778,12 @@ UTEST(op_lifecycle, bounded_records_over_repeated_job_lifecycles)
                 }
             }
         }
-        /* Admit input, job, cancel (uncleaned), delete (cleans job + cancel + input). */
         int idx[4] = {-1, -1, -1, -1};
+        int obl = 0;
         HvOpKind kinds[4] = {HV_OP_INPUT, HV_OP_JOB, HV_OP_CANCEL, HV_OP_DELETE};
         for (int k = 0; k < 4; k++) {
             int retirable = (kinds[k] == HV_OP_CANCEL || kinds[k] == HV_OP_DELETE);
-            HvOpQuotaDecision d = hv_op_quota_decide(kinds[k], count, limit, retirable);
+            HvOpQuotaDecision d = hv_op_quota_decide(kinds[k], count, obl, limit, retirable);
             ASSERT_TRUE(d == HV_OP_QUOTA_ALLOW || d == HV_OP_QUOTA_ALLOW_RESERVE);
             for (int i = 0; i < limit; i++) {
                 if (!ops[i].active) { idx[k] = i; break; }
@@ -1788,18 +1796,18 @@ UTEST(op_lifecycle, bounded_records_over_repeated_job_lifecycles)
             ops[idx[k]].finished_ms = clock_ms;
             ops[idx[k]].cleaned_ms = hv_op_done_cleaned_at_ms(kinds[k], clock_ms, kinds[k] == HV_OP_DELETE);
             count++;
-            ASSERT_LE(count, limit);
+            if (kinds[k] == HV_OP_JOB) obl += 2;
+            else if (kinds[k] == HV_OP_CANCEL) obl -= 1;
+            else if (kinds[k] == HV_OP_DELETE) obl -= 1;
+            ASSERT_LE(count + obl, limit);
         }
-        /* Cancel was created while job was uncleaned: must not be prematurely cleaned. */
         ASSERT_EQ(0LL, ops[idx[2]].cleaned_ms);
-        /* DELETE cleaned the job (and input expires at clock_ms + 3600s). */
         ASSERT_EQ(ops[idx[3]].finished_ms, ops[idx[3]].cleaned_ms);
-        ops[idx[1]].cleaned_ms = clock_ms; /* job_clean -> POST /v1/jobs */
-        ops[idx[2]].cleaned_ms = clock_ms; /* job_clean -> POST /v1/jobs/{j}/cancel */
-        ops[idx[0]].cleaned_ms = clock_ms + 3600000LL; /* input expiry */
+        ops[idx[1]].cleaned_ms = clock_ms;
+        ops[idx[2]].cleaned_ms = clock_ms;
+        ops[idx[0]].cleaned_ms = clock_ms + 3600000LL;
     }
 
-    /* Advance past input expiry + RECORD_KEEP_MS and sweep: zero leaks. */
     clock_ms += 3600000LL + keep + 1000LL;
     for (int i = 0; i < limit; i++) {
         if (ops[i].active &&

@@ -43,7 +43,7 @@
         "unwind": 8
       },
       {
-        "function": "witness_cleanup_at_admit_full",
+        "function": "witness_multi_job_obligation_saturation",
         "length": 1,
         "unwind": 8,
         "expect": "reachable"
@@ -57,17 +57,24 @@
     ],
     "mutants": [
       {
-        "name": "reserve-zero",
+        "name": "job-obligation-underestimates",
         "file": "runner/src/op_lifecycle.c",
-        "from": "    int r = ops_limit / 4;\n    if (r > HV_OPS_CLEANUP_RESERVE_MAX) r = HV_OPS_CLEANUP_RESERVE_MAX;\n    return r;",
-        "to": "    return 0;",
+        "from": "    if (!is_terminal && !cancel_requested) return 2;",
+        "to": "    if (!is_terminal && !cancel_requested) return 1;",
+        "check": "check_quota_bounds"
+      },
+      {
+        "name": "job-admit-cost-too-low",
+        "file": "runner/src/op_lifecycle.c",
+        "from": "        return headroom >= 3 ? HV_OP_QUOTA_ALLOW : HV_OP_QUOTA_DENY_ADMIT;",
+        "to": "        return headroom >= 2 ? HV_OP_QUOTA_ALLOW : HV_OP_QUOTA_DENY_ADMIT;",
         "check": "check_quota_bounds"
       },
       {
         "name": "hard-ceiling-off-by-one",
         "file": "runner/src/op_lifecycle.c",
-        "from": "    if (ops_limit <= 0 || ops_count < 0 || ops_count >= ops_limit) return HV_OP_QUOTA_DENY_HARD;",
-        "to": "    if (ops_limit <= 0 || ops_count < 0 || ops_count > ops_limit) return HV_OP_QUOTA_DENY_HARD;",
+        "from": "    if (ops_limit <= 0 || ops_count < 0 || obligations < 0 || ops_count >= ops_limit)",
+        "to": "    if (ops_limit <= 0 || ops_count < 0 || obligations < 0 || ops_count > ops_limit)",
         "check": "check_quota_bounds"
       },
       {
@@ -78,10 +85,10 @@
         "check": "check_quota_bounds"
       },
       {
-        "name": "admit-uses-hard-limit",
+        "name": "input-ignores-obligations",
         "file": "runner/src/op_lifecycle.c",
-        "from": "    return ops_count < admit ? HV_OP_QUOTA_ALLOW : HV_OP_QUOTA_DENY_ADMIT;",
-        "to": "    return ops_count < ops_limit ? HV_OP_QUOTA_ALLOW : HV_OP_QUOTA_DENY_ADMIT;",
+        "from": "    int64_t headroom = (int64_t)ops_limit - (int64_t)ops_count - (int64_t)obligations;",
+        "to": "    int64_t headroom = (int64_t)ops_limit - (int64_t)ops_count;",
         "check": "check_quota_bounds"
       },
       {
@@ -99,17 +106,17 @@
         "check": "check_reconcile_safety_and_idempotence"
       },
       {
+        "name": "reconcile-delete-ignores-receipt",
+        "file": "runner/src/op_lifecycle.c",
+        "from": "            int64_t ts = (finished_ms > 0 && has_delete_receipt) ? finished_ms : now_ms;",
+        "to": "            int64_t ts = finished_ms > 0 ? finished_ms : now_ms;",
+        "check": "check_reconcile_safety_and_idempotence"
+      },
+      {
         "name": "reconcile-cancel-fabricates-ts",
         "file": "runner/src/op_lifecycle.c",
         "from": "        /* !job_present: cannot verify historical job cleanup time; retain conservatively. */\n        if (out_ms) *out_ms = now_ms;",
         "to": "        /* !job_present: cannot verify historical job cleanup time; retain conservatively. */\n        if (out_ms) *out_ms = finished_ms > 0 ? finished_ms : now_ms;",
-        "check": "check_reconcile_safety_and_idempotence"
-      },
-      {
-        "name": "reconcile-cleans-active-cancel",
-        "file": "runner/src/op_lifecycle.c",
-        "from": "    case HV_OP_CANCEL:\n        if (cleaned_ms > 0) return HV_OP_RECONCILE_NONE;\n        if (job_present && !job_is_cleaned) return HV_OP_RECONCILE_NONE;",
-        "to": "    case HV_OP_CANCEL:\n        if (cleaned_ms > 0) return HV_OP_RECONCILE_NONE;",
         "check": "check_reconcile_safety_and_idempotence"
       },
       {

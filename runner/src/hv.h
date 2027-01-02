@@ -730,11 +730,10 @@ int  hv_image_pin_check(HvImagePin *p, char got[65], HvErr *e);
 unsigned hv_image_pin_hashes(HvImagePin *p);  /* how many times it hashed (tests) */
 
 /* hull-vm-jobs/1 operation lifecycle policy (op_lifecycle.c): verb
- * classification, bounded quota with reserved cleanup headroom, terminal
+ * classification, obligation-aware bounded quota accounting, terminal
  * cleanup-eligibility timestamps, conservative historical recovery, and GC
  * expiration. Pure functions checked by formal/op-lifecycle. */
 #define HV_OPS_PER_USER_DEFAULT 1024
-#define HV_OPS_CLEANUP_RESERVE_MAX 16
 #define HV_OP_RECORD_KEEP_S (24.0 * 3600.0)
 #define HV_OP_RECORD_KEEP_MS (86400LL * 1000LL)
 
@@ -770,12 +769,12 @@ typedef enum {
 } HvOpReconcileAction;
 
 HvOpKind hv_op_kind(const char *verb);
-int  hv_op_cleanup_reserve(int ops_limit);
-int  hv_op_admit_limit(int ops_limit);
-HvOpQuotaDecision hv_op_quota_decide(HvOpKind kind, int ops_count, int ops_limit, int target_retirable);
+int  hv_op_job_obligation(int is_terminal, int cancel_requested, int is_cleaned, int delete_in_flight);
+HvOpQuotaDecision hv_op_quota_decide(HvOpKind kind, int ops_count, int obligations,
+                                     int ops_limit, int target_retirable);
 int64_t hv_op_done_cleaned_at_ms(HvOpKind kind, int64_t finished_ms, int job_is_cleaned);
 HvOpReconcileAction hv_op_reconcile(HvOpKind kind, HvOpState state, int has_cleanup_note,
-                                    int64_t finished_ms, int64_t cleaned_ms,
+                                    int has_delete_receipt, int64_t finished_ms, int64_t cleaned_ms,
                                     int job_present, int job_is_cleaned, int64_t job_cleaned_ms,
                                     int64_t now_ms, int64_t *out_ms);
 int  hv_op_gc_expired(HvOpState state, int64_t finished_ms, int64_t cleaned_ms,

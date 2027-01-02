@@ -77,15 +77,20 @@ Every mutation carries `op`: 16 to 64 characters of `[A-Za-z0-9_-]`, chosen by t
 A job has its own journal (below) for J2 to J5.
 
 Records live in `state/ops/<uid>/<op>.json` (0600). Each caller may hold at most 1024
-(`quotas.operations_per_user`). Within that hard ceiling, 16 slots
-(`quotas.operations_cleanup_reserve`) are reserved for authorized job retirement
-(`POST /v1/jobs/{j}/cancel` and `DELETE /v1/jobs/{j}`): ordinary admission
-(`POST /v1/inputs`, `POST /v1/jobs`) stops at `1008`, so admission exhaustion cannot block
-retiring an active or uncleaned job. In the reserved band, shape, ownership (`not_found` for
-unknown or foreign jobs) and retirement eligibility (active/uncleaned job) are checked before
-creating any operation record, so unauthorized or redundant cleanup requests consume zero
-reserve slots; the hard ceiling of 1024 is never exceeded. Idempotent replay of an existing
-operation always succeeds even at the hard ceiling.
+(`quotas.operations_per_user`), accounted with **obligation-aware admission**
+(`quotas.operations_accounting: "obligation_aware"`). Every uncleaned job without an in-flight
+`DELETE` carries an exact retirement obligation: `2` while active and uncancelled (`1` cancel
++ `1` delete, distinct durable receipts) and `1` once terminal or already cancelling (`1`
+delete); cleaned jobs and jobs with an in-flight `DELETE` carry `0`. Ordinary admission
+requires `ops + obligations + cost <= 1024` (`cost = 1` for `POST /v1/inputs`; `cost = 3` for
+`POST /v1/jobs` because it adds 1 op and 2 obligations). Every authorized retirement increases
+`ops` by 1 and decreases `obligations` by 1 or 2, preserving `ops + obligations <= 1024` so
+ordinary admission exhaustion can never block retiring any number of admitted uncleaned jobs.
+At saturation (`ops + obligations >= 1024`), shape, ownership (`not_found` for unknown or
+foreign jobs) and retirement eligibility are checked before creating any operation record, so
+unauthorized or redundant cleanup requests consume zero slots; the hard ceiling of 1024 is
+never exceeded. Idempotent replay of an existing operation always succeeds even at the hard
+ceiling.
 
 **At startup, before the API serves:**
 - a `pending` record becomes `failed` (`runner_restarted_before_admission`), and anything it
@@ -94,10 +99,12 @@ operation always succeeds even at the hard ceiling.
   finishes against its job, which recovery has ended by then;
 - inputs don't survive a restart, so a `done` input's record keeps its receipt and gains
   `cleanup: {"reason":"runner_restarted"}`;
-- terminal records are reconciled idempotently without fabricating historical timestamps:
-  - `DELETE /v1/jobs/{j}` only reaches `done` after `job_clean()` finishes, so its durable
-    `finished` timestamp anchors its 24-hour retention (or recovery time conservatively if
-    missing);
+- terminal records are reconciled idempotently without fabricating historical timestamps, and
+  a failed `op_write()` rolls back the in-memory update so unpersisted state is never treated
+  as committed:
+  - `DELETE /v1/jobs/{j}` only reaches `done` (HTTP 200 with receipt) after `job_clean()`
+    finishes, so its durable `finished` timestamp anchors its 24-hour retention when a 200
+    receipt is present (or recovery time conservatively if missing);
   - `POST /v1/jobs/{j}/cancel` is never marked cleaned while its job remains uncleaned; once
     the job is cleaned, its retention is anchored to `max(finished, job.cleaned_at)` (or
     conservatively to recovery time if the job record is already absent);
@@ -575,7 +582,7 @@ name two jobs.
   - `DELETE /v1/jobs/{j}` and `POST /v1/jobs` record expiration after `RECORD_KEEP_S` (using dev-only `HULL_VM_TEST_OPS_PER_USER` and `HULL_VM_TEST_RECORD_KEEP_S`, both refused in system mode), with idempotent replay before expiration;
   - `POST /v1/jobs/{j}/cancel` stays uncleaned while its job exists and expires only after job cleanup + retention;
   - recovered pending cancel across restart, historical leaked `DELETE`/`cancel` reconciliation, mid-reconciliation crash idempotence, and startup reaping of already-expired historical records;
-  - full ordinary admission quota (`6/8`), unauthorized/unknown `DELETE` refused (`not_found`) with zero reserve consumption, authorized `cancel` + `DELETE` succeeding in the reserved band (`7/8`, `8/8`), hard ceiling (`8/8`) bounding new ops while replay still succeeds;
+  - worst-case multi-job obligation saturation (`1` input + `2` uncleaned terminal jobs + `1` active job => `ops=4, obligations=4, limit=8`), unauthorized/unknown `DELETE` refused (`not_found`) with zero slot consumption, all 3 jobs retiring cleanly with 4 distinct durable receipts (`5/8..8/8`), hard ceiling (`8/8`) bounding new ops while replay still succeeds, and persistence-failure rollback when `ops/<uid>` is unwritable;
   - concurrent pending admission across a GC tick, and bounded operation-record consumption across repeated live job lifecycles.
 - `runner/tests/test_units.c` (`jobs.*`, `op_lifecycle.*`, `spool.*`, `evlog.*`): the canonical form, limit
   names, enforcement by host facts, admission's refusals, the guest's reading of its command
