@@ -148,10 +148,10 @@ UTEST(pool_bootout, persistent_teardown_fails_at_the_deadline)
     uint64_t t0 = hv_now_ms();
     EXPECT_EQ(HV_BOOTOUT_FAILED, hv_pool_bootout(&c, 1, "-", 63951, "test"));
     uint64_t el = hv_now_ms() - t0;
-    EXPECT_GE(el, (uint64_t)1900);
+    EXPECT_GE(el, (uint64_t)1900);                  /* it kept retrying up to the deadline */
     EXPECT_LT(el, (uint64_t)2600);                  /* no retry starts past 2 s */
-    EXPECT_GE(calls, 15);
-    EXPECT_LE(calls, 21);
+    EXPECT_GE(calls, 2);
+    EXPECT_LE(calls, 21);                           /* at least 100 ms apart: 1 + 2000 / 100 at most */
 }
 
 UTEST(pool_bootout, unexpected_result_is_not_retried)

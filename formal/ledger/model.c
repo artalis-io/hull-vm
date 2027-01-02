@@ -259,9 +259,12 @@ static void ev_start(L *l)
             cache_set(l, s, C_FENCED, r.gen);
             break;
         case R_RELEASING:
+            /* §7 step 4 completes the release; step 5 below then checks it
+             * quiet like any released slot (runtime: hv_priv_ledger_reconcile,
+             * one quiet pass after step 4). */
             cache_set(l, s, C_RELEASING, r.gen);
-            if (dwrite(l, s, R_RELEASED, r.gen, r.proc, r.mig)) cache_set(l, s, C_RELEASED, r.gen);
-            break;
+            if (!dwrite(l, s, R_RELEASED, r.gen, r.proc, r.mig)) break;
+            /* fall through */
         case R_RELEASED:
             /* Released slots must be quiet (§7 step 5): a runner without the
              * ledger may have used them. */
@@ -379,9 +382,17 @@ static void ev_stop(L *l, int s)               /* the runner stops its VM */
 static void ev_reclaim_issue(L *l, int s)
 {
     if (!l->up) return;
-    if (l->c[s].st == C_RELEASING) {          /* retry the released write */
-        if (dwrite(l, s, R_RELEASED, l->c[s].gen, l->rec[s].proc, l->rec[s].mig))
-            cache_set(l, s, C_RELEASED, l->c[s].gen);
+    if (l->c[s].st == C_RELEASING) {          /* retry the released write, then §7 step 5 */
+        if (dwrite(l, s, R_RELEASED, l->c[s].gen, l->rec[s].proc, l->rec[s].mig)) {
+            int quiet = !alive_on(l, s) && ok(l);
+            if (quiet) {
+                cache_set(l, s, C_RELEASED, l->c[s].gen);
+            } else {                           /* not quiet, or unknown: REFENCE */
+                int g = l->next_gen++;
+                (void)dwrite(l, s, R_FENCED, g, 0, l->rec[s].mig);
+                cache_set(l, s, C_FENCED, g);
+            }
+        }
         return;
     }
     if (l->c[s].st != C_FENCED || l->rc[s].active) return;

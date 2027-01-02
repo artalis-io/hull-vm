@@ -249,6 +249,20 @@
         "from": "            if (truth) l->ghost_td[t] = op;\n        } else {\n            torn = 0;\n        }\n",
         "to": "            if (truth) l->ghost_td[t] = op;\n        } else if (l->ghost_td[t] == 0) {\n            torn = 0;\n        }\n",
         "check": "check_safety_steady"
+      },
+      {
+        "name": "releasing-skips-quiet-check",
+        "file": "formal/ledger/model.c",
+        "from": "            if (!dwrite(l, s, R_RELEASED, r.gen, r.proc, r.mig)) break;\n",
+        "to": "            if (dwrite(l, s, R_RELEASED, r.gen, r.proc, r.mig)) cache_set(l, s, C_RELEASED, r.gen);\n            break;\n",
+        "check": "check_safety"
+      },
+      {
+        "name": "releasing-retry-skips-quiet-check",
+        "file": "formal/ledger/model.c",
+        "from": "            int quiet = !alive_on(l, s) && ok(l);\n",
+        "to": "            int quiet = 1;\n",
+        "check": "check_safety"
       }
     ]
   }

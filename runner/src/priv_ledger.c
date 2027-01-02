@@ -428,6 +428,37 @@ static int named(void *ctx, const char *name)
 
 static int orphans_left;
 
+/* §7 step 5 for one released slot: q is its quiet check (1 quiet, 0 a
+ * process has its identity, -1 unknown). One that is not quiet is fenced
+ * with a fresh generation (REFENCE) and settled on evidence. Under LL. */
+static void refence_unless_quiet(int s, int q)
+{
+    HvLedgerSlot *x = &G.L.slot[s];
+    if (q == 1 || !x->known || x->rec.state != HV_LS_RELEASED) return;
+    HvSlotRec n = x->rec;
+    n.state = HV_LS_FENCED;
+    char why[200];
+    if (hv_ledger_commit(&G.L, s, HV_LT_REFENCE, &n, why, sizeof why) != -1) {
+        hv_log("slot ledger: a released slot is not quiet; fenced", "\"slot\":%d,\"check\":\"%s\"", s,
+               q == 0 ? "process" : "unknown");
+        settle(s, 0, HV_LF_RECOVERY);
+    }
+}
+
+/* The backend's quiet check for slot s alone (as in reconcile's step 5):
+ * 1, 0 or -1. A slot beyond vm.slots, or a backend without the check, is not
+ * checked (1), as in reconcile. */
+static int slot_quiet(int s)
+{
+    if (!G.be->quiet || s >= G.c->vm.slots) return 1;
+    signed char *q = malloc((size_t)s + 1);
+    if (!q) return -1;
+    G.be->quiet(G.c, s + 1, q);
+    int r = q[s];
+    free(q);
+    return r;
+}
+
 /* After recovery, before serving (§7 steps 4-6):
  *   6. every per-VM resource no outstanding generation names is ended
  *      (never mapped to a slot); one that cannot be ended refuses service;
@@ -456,19 +487,8 @@ int hv_priv_ledger_reconcile(void)
     if (qs) G.be->quiet(G.c, nq, qs);
     for (int s = 0; G.open && s < G.L.m.slot_count; s++) {
         HvLedgerSlot *x = &G.L.slot[s];
-        if (x->known && x->rec.state == HV_LS_RELEASED && s < nq) {
-            int q = qs ? qs[s] : -1;           /* no memory for the snapshot: unknown, fenced */
-            if (q != 1) {
-                HvSlotRec n = x->rec;
-                n.state = HV_LS_FENCED;
-                char why[200];
-                if (hv_ledger_commit(&G.L, s, HV_LT_REFENCE, &n, why, sizeof why) != -1) {
-                    hv_log("slot ledger: a released slot is not quiet; fenced", "\"slot\":%d,\"check\":\"%s\"",
-                           s, q == 0 ? "process" : "unknown");
-                    settle(s, 0, HV_LF_RECOVERY);
-                }
-            }
-        }
+        if (x->known && x->rec.state == HV_LS_RELEASED && s < nq)
+            refence_unless_quiet(s, qs ? qs[s] : -1);   /* no memory for the snapshot: unknown, fenced */
         if (x->known && x->uncertain) (void)hv_ledger_rewrite(&G.L, s, NULL, 0);
         fenced += !x->known || !hv_ledger_allocatable(x->rec.state) || x->uncertain;
     }
@@ -542,7 +562,12 @@ int hv_priv_ledger_due(uint64_t now_ms, HvProbe *out, int max)
             continue;
         }
         if (x->rec.state == HV_LS_RELEASING) {
+            /* The release completes (T7), then §7 step 5 as at startup: a
+             * runner without the ledger may have used the slot since its
+             * evidence held (a restart in between, the released write
+             * failing then). Both under LL: no admission between them. */
             release(s);
+            refence_unless_quiet(s, slot_quiet(s));
             continue;
         }
         /* At most one probe per (s, g) in flight; the result is applied only
