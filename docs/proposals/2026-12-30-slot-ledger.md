@@ -754,7 +754,8 @@ observations, not guarantees, and no latency below is a bound.
 - **Result classification** (a pure function, proved in the implementation level of §11):
   - `torn_down`: exit 0;
   - `absent`: only a positively identified "no such domain" result, whose exact exit code and
-    message are pinned by the qualification (§12.4) and matched exactly;
+    message are pinned by the qualification (§12.4) and matched exactly *(superseded by
+    §12.5: no such result exists; exit 0 covers an absent domain)*;
   - `failed`: everything else, including timeout, signal, an unknown code or unparseable output.
 
   Only `torn_down` and `absent` let reclamation continue. `failed` keeps the fence, and the
@@ -768,7 +769,9 @@ observations, not guarantees, and no latency below is a bound.
   - the result is no longer ignored (`(void)hv_run`), and is classified as above;
   - bootout is no longer skipped when no process runs as U. It was skipped to avoid launchd's
     asynchronous teardown of a freshly created domain. Qualification pins that behaviour, and
-    the sequencer then waits for the domain to be positively gone before any launch;
+    the sequencer then waits for the domain to be positively gone before any launch *(amended
+    by §12.5: launchd gives no positive signal; the sequencer waits an observed settle and
+    enumerates again)*;
   - it runs only inside reclamation, never inside `place`.
 - **Threat model:** the operation is added to `docs/security.md`, under system mode and root
   actions. Its asset is launchd state for the pool uids. Its adversaries are a guest, a package,
@@ -789,7 +792,8 @@ ledger, and neither state is allocatable.
      T2 (12.1's A3 cases).
    - An ambiguous identity (the lookup fails, or the start time is unreadable) means `unknown`,
      so the fence stays.
-2. **Pool domain torn down or proven absent:** §12.2 returns `torn_down` or `absent`.
+2. **Pool domain torn down or proven absent:** §12.2 returns `torn_down` or `absent` *(amended
+   by §12.5: `torn_down` only, after a bounded retry of the transient result)*.
 3. **Complete snapshot, empty:** `proc_listpids(PROC_UID_ONLY, U)`, retried while the buffer
    was too small, until a call returns fewer pids than the buffer holds. A complete result with
    zero pids is evidence. An error, a short buffer after retries, or any pid is not. Any pid
@@ -803,7 +807,8 @@ failure keeps the fence. Until §12.4 passes and its evidence is reviewed, macOS
 protocol in **report-only** mode. It logs what reclamation would decide, but does not release;
 release is operator-mediated, under §10's rules.
 
-*Amendment (pending review, 2027-01-01; the 2026-12-31 C audit's M5):* in report-only mode
+*Amendment (pending review, 2027-01-01; the 2026-12-31 C audit's M5; superseded for candidate
+qualification by §12.5):* in report-only mode
 the runner **observes only**. The re-probe schedule and the startup pass run the read-only
 steps (step 1, and a complete snapshot of U's processes) and log what steps 2 and 3 would tear
 down or kill, with the pids. They never tear down a pool domain and never kill a process.
@@ -853,6 +858,120 @@ resource survives a release, and every privileged teardown appears in the audit 
 
 **If qualification shows an unresolved ownership gap** (e.g. a service under another identity,
 or an activation after termination), it is reported, and automatic reclamation stays disabled.
+
+### 12.5 Amendment: window 1 findings (pending review, 2027-01-02)
+
+**Where this comes from.** The first system-mode window of §12.4 ran on 2027-01-02 on macOS
+26.6.2 (25G83), with candidate 3bf4335. The record is
+`qual-74-3bf4335/mac-w1/RECORD-w1.md`, kept outside the repository. It ran:
+- 13 launches on the four real pool accounts, with the candidate's `hull-vm-sandbox --no-root`
+  and `hull-vm-vz`, started as the candidate starts them: 11 from a launchd job and 2 from an
+  operator's sudo session;
+- bootout pins, concurrent bootouts, bootout of a live VM, and the authorizer killed before
+  authorizing;
+- the candidate's own commands.
+
+Mark accepted the evidence and decided:
+- automatic release is enabled for the next qualification candidate (not for production);
+- a bounded retry of the transient result is approved;
+- this section is drafted.
+
+**What is observed, what is documented, what is assumed.**
+- *Documented* by Apple's launchctl(1) or POSIX, and relied on only for this:
+  - `launchctl bootout user/<uid>` removes that user domain's services;
+  - `kill(pid, 0)` and `ESRCH`;
+  - `waitpid` and its status encoding.
+- *Observed* on 26.6.2 in window 1 and the spikes (§12.1), and *not* documented by Apple:
+  - the VM service is `com.apple.Virtualization.VirtualMachine` in launchd's process-scoped
+    domain of the helper, `pid/<helper>`. It runs with the helper's uid, its parent is launchd,
+    and its responsible process is the helper. It is not in `user/<uid>`.
+  - When the helper exits, launchd tears down `pid/<helper>`, and the service ends ("exited
+    during teardown of process-scoped services after host exited"). In window 1 it was gone at
+    the first check, 1 s after the helper's exit, in every case: natural end ×4, helper SIGKILL
+    ×4, and the helper killed while bootout had been tried ×2.
+  - `launchctl bootout user/U` does **not** end a running VM. Twice, bootout of the pool
+    domain of a running VM exited 0. The helper and the service kept running, with the console
+    open, until the harness killed the helper 22 s later.
+  - What bootout does remove is the per-user agents that the helper's lookups start in
+    `user/U`: distnoted, lsd, trustd (and secd). They outlive the helper indefinitely. After
+    bootout, no uid-U process remained within 0.1 s.
+  - Bootout exits 0 whether it tore the domain down or the domain was absent. Of 38 bootouts
+    by the harness, 34 exited 0, including empty domains and domains booted out a second
+    earlier. The other 4 are described next. There is no separate "absent" result to pin.
+  - A bootout that arrives while launchd is still tearing the domain down exits 124, with the
+    output `Boot-out failed: 124: Domain is tearing down`.
+    - This happened to 4 of 7 second bootouts of the same domain issued at once or
+      concurrently. It also happened in the candidate's own admin command, which booted the
+      same domain out twice 3 ms apart and refused.
+    - One second later the result was 0 every time.
+  - No bootout took longer than 0.13 s.
+  - A helper started while the domain is still tearing down fails in Virtualization.framework
+    (the pre-ledger runner's experience; hence its 0.5 s settle, qualified in production
+    0002a4c).
+  - RunningBoard names a launchd-started helper by its pool uid (`anon<hull-vm-vz>(7100)`). A
+    helper started from an operator's sudo session is named by the operator's audit uid (501).
+    This explains §12.1's uid 501 observation, which came from a sudo session. Only
+    launchd-started runs represent production.
+- *Assumed* (trusted, not proved): §12.1's four assumptions, plus:
+  - 5. the observed exit codes and the 124 message stay as they are. A change makes every
+    teardown `failed` (fail closed), not wrongly `torn_down`;
+  - 6. the 0.5 s settle is enough for launchd to drop a domain. If it is not, a VM fails to
+    start, and its slot is fenced and reclaimed again; it is never released on weaker evidence.
+
+**Amended §12.2 classification** (replacing the `absent` rule):
+- `torn_down`: exit 0, an absent domain included;
+- `tearing_down`: exit 124 with exactly the output above. It is transient. It is retried every
+  100 ms, and no retry starts after 2 s from the first attempt (monotonic clock). If it is still
+  the result at the deadline, the teardown is `failed`;
+- `failed`: everything else. This includes the wrapper's own timeout, which is recorded as a
+  timeout and never read as an exit status, a signal, any other code, and 124 with any other
+  output.
+
+Only `torn_down` lets reclamation continue. Every run is audited, with its attempt number.
+
+**Amended §12.3:**
+- **Step 2** is the domain torn down (`torn_down` only). It is a precondition for step 3, not
+  evidence that the VM ended: the VM ends with its helper (step 1).
+- **Step 3** stays the final observation: a complete `proc_listpids` enumeration with no
+  uid-U process. After it, the sequencer waits 0.5 s for launchd to drop the domain, then takes
+  the enumeration again, which must also be complete and empty.
+  - The settle adds to the steps; it replaces none of them. So the rule that elapsed time never
+    stands in for a step still holds.
+  - The settle is a bound observed on macOS 26, not a signal from launchd.
+- **Within one operator command** (one process, the runner stopped), a teardown that succeeded
+  is recorded with its uid, slot, generation and the command's operation id. §10's quiet-host
+  check reuses exactly that teardown instead of booting the same domain out again at once, and
+  still takes its enumeration. Nothing is reused across commands, generations or uids, and the
+  runner's own probes record nothing.
+
+**Release:**
+- Report-only is superseded for the qualification candidate: every caller acts. That is the
+  re-probe schedule, the startup pass, and an operator's `ledger release` (§10).
+- Every caller needs the same evidence before the durable `releasing` and `released`:
+  - the slot and generation valid;
+  - the helper's termination established;
+  - the domain torn down (bounded);
+  - the complete empty enumerations;
+  - no ambiguity.
+- There is no force option, and no override for uncertain evidence.
+- Production keeps its qualified release until a candidate with this is qualified (window 2)
+  and approved.
+
+**What bootout is not.** Bootout does not terminate a VM, and it is not containment. The macOS
+evidence stays protocol-backed: the helper's identity, launchd's lifecycle, and the kernel's
+process accounting through `proc_listpids`. It is weaker than Linux's kernel-backed evidence,
+where the per-VM cgroup is empty and removed (§8). Nothing on macOS claims the Linux guarantee.
+
+**§12.4 status after window 1:**
+- Items 1-5 and 7 are observed, with the results above.
+- Item 6 (the reboot) is outstanding until Mark runs the post-reboot check. Window 1's
+  unchanged boot session ID says nothing about a reboot.
+- Left to window 2, with the new candidate:
+  - the runner-level cases (runner kill -9 with a VM live, pending authorization, repeated
+    recovery);
+  - the fault-injected cases (failed and persistent teardown, unexpected results, incomplete
+    enumeration, remaining processes);
+  - automatic reuse over many more lifecycles than there are pool accounts.
 
 ## 13. Implementation and qualification sequence
 
